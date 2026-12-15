@@ -26,7 +26,12 @@ void vertex() {
 	paint = CUSTOM0;
 }
 
+uniform sampler2D fort_sun_filter : filter_nearest, repeat_disable;
+
+varying vec3 sun_path;
+
 void fragment() {
+	sun_path = fort_optics ? textureLod(fort_sun_filter,SCREEN_UV,0.).rgb : vec3(1.);
 	// Linear distance across the leaf and along its midrib. Filter out veins
 	// smaller than a pixel so very fine blades don't sparkle in motion.
 	float width = abs(UV.x);
@@ -99,8 +104,11 @@ void fragment() {
 	BACKLIGHT = ALBEDO * (fan ? .31 : .44*soft)*(1.0-.7*root);
 	float weather_sky;
 	vec4 field = sample_probes(point,n,abs(tint.w),weather_sky);
-	AO = fortress_ao(field.a);
-	IRRADIANCE = fortress_ambient(field,n,ambient_scale);
-	RADIANCE = fortress_radiance(field);
+
+	IRRADIANCE = surface_diffuse(SCREEN_UV,fortress_ambient(field,n,ambient_scale));
+	RADIANCE = surface_gloss(SCREEN_UV,fortress_radiance(field));
 	weather(point,n,weather_sky,TIME,ALBEDO,ROUGHNESS);
+	EMISSION += local_direct(SCREEN_UV,ALBEDO,METALLIC,SPECULAR,dot(NORMAL,VIEW));
 }
+
+#include "res://shaders/fortress_light.gdshaderinc"

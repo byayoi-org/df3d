@@ -4,14 +4,15 @@ extends RefCounted
 # sections, TLAS slots name poses in a single published scene.
 const Sources = preload("res://scripts/ray_scene.gd")
 const INPUT := RenderingDevice.BUFFER_CREATION_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT | RenderingDevice.BUFFER_CREATION_DEVICE_ADDRESS_BIT
-const MAX_BYTES := 1024*1024*1024
-const MAX_UPLOAD := 8*1024*1024
+const MAX_BYTES := 896*1024*1024
+const MAX_UPLOAD := 1536*1024
 const STRIDE := 32
 const GRACE := 120
 var rd: RenderingDevice
 var tlas := RID()
 var records := RID()
 var pool := {}
+var retiring := []
 var membership := {}
 var moving := {}
 var actors := []
@@ -24,8 +25,6 @@ var pending := {}
 var additions := []
 var queue := []
 var estimate := 0
-var allowance := 0
-var sample_id := -1
 var frame := 0
 var rebuild := false
 var failed := false
@@ -55,7 +54,7 @@ func dispose() -> void:
 	if records.is_valid():
 		rd.free_rid(records)
 		records = RID()
-	for entry in pool.values():
+	for entry in pool.values()+retiring:
 		release(entry)
 	pool.clear()
 	active = 0
@@ -93,6 +92,11 @@ func commit(snapshot: Dictionary) -> void:
 	for row in actors:
 		var mesh: Dictionary = row[0]
 		moving[mesh.key] = true
+		# A slot names a pose, never writable memory. Keep the prior RID
+		# alive through TLAS replacement even when publications are skipped.
+		if pool.has(mesh.key) and pool[mesh.key].pose!=mesh.pose:
+			retiring.append(pool[mesh.key])
+			pool.erase(mesh.key)
 		if not pool.has(mesh.key):
 			queue.append(mesh)
 	limited = false
@@ -117,10 +121,10 @@ func build_blas(mesh: Dictionary, cost: int) -> bool:
 		shape.vertex_count = mesh.vertices.size()
 		shape.index_buffer = index
 		shape.index_count = mesh.indices.size()
-		shape.flags = 0 if mesh.flags&Sources.CUTOUT else RenderingDevice.ACCELERATION_STRUCTURE_GEOMETRY_OPAQUE_BIT
+		shape.flags = RenderingDevice.ACCELERATION_STRUCTURE_GEOMETRY_OPAQUE_BIT
 		var geometry: Array[RDAccelerationStructureGeometry] = [shape]
 		blas = rd.blas_create(geometry,RenderingDevice.ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT if mesh.flags&Sources.MOVING else RenderingDevice.ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT)
-	var entry := {"blas":blas,"vertices":vertex,"indices":index,"cost":cost,"last":frame}
+	var entry := {"pose":mesh.get("pose",-1),"blas":blas,"vertices":vertex,"indices":index,"cost":cost,"last":frame}
 	estimate += cost
 	if not blas.is_valid() or rd.blas_build(blas)!=OK:
 		release(entry)
@@ -182,10 +186,8 @@ func publish() -> void:
 	rebuild = false
 
 
-func advance(pressure: bool, busy: bool, reading: int, remaining: int) -> void:
-	if reading!=sample_id:
-		sample_id = reading
-		allowance = remaining
+func advance(pressure: bool, busy: bool, budget) -> void:
+	var limit := 16384 if busy or pressure or budget.ray_scale<1. or budget.idle_time<2. else 32768
 	frame += 1
 	triangles = 0
 	var bytes := 0
@@ -202,9 +204,9 @@ func advance(pressure: bool, busy: bool, reading: int, remaining: int) -> void:
 		var count: int = shape.indices.size()/3
 		# Include build scratch, device allocation alignment and the BVH.
 		var cost := 65536+input_bytes+count*160
-		if triangles+count>Sources.MAX_TRIANGLES or bytes+input_bytes>MAX_UPLOAD:
+		if triangles+count>limit or bytes+input_bytes>MAX_UPLOAD:
 			break
-		if estimate+cost>available or cost>allowance:
+		if estimate+cost>available or not budget.reserve(input_bytes,cost,2):
 			limited = true
 			break
 		queue.pop_back()
@@ -216,13 +218,23 @@ func advance(pressure: bool, busy: bool, reading: int, remaining: int) -> void:
 				shadows.track(row[6],-1)
 			additions.append_array(pending[shape.key])
 			pending.erase(shape.key)
-		allowance -= cost
 		triangles += count
 		bytes += input_bytes
 		groups += 1
 		rebuild = true
 	if rebuild:
+		# Godot takes the complete instance array even when only a short
+		# suffix of the material records needs writing.
+		var count := static_end+additions.size()+actors.size()
+		var upload := count*64+(additions.size()+actors.size())*STRIDE
+		if not budget.reserve(upload,0,0,true):
+			active = 0
+			return
 		publish()
+		if not failed:
+			for entry in retiring:
+				release(entry)
+			retiring.clear()
 	# The replacement TLAS has dropped all old references before the
 	# corresponding input buffers retire on the engine's frame timeline.
 	if (pressure or limited or frame%30==0) and pool.size()>moving.size()+membership.size()-queue.size():

@@ -86,7 +86,7 @@ func deform(parts: Array, matrices: Dictionary, id: int, near: bool, pose: int, 
 	var colors := PackedInt32Array()
 	for row in parts:
 		var part := reduce_part(row[0],near)
-		if indices.size()+part.faces.size()>32768*3:
+		if indices.size()+part.faces.size()>16384*3:
 			continue
 		var offset := vertices.size()
 		for i in part.points.size():
@@ -99,8 +99,7 @@ func deform(parts: Array, matrices: Dictionary, id: int, near: bool, pose: int, 
 			indices.append(index+offset)
 		for i in part.faces.size()/3:
 			colors.append(row[1])
-	result = {"id":id,"pose":pose,"epoch":epoch,"vertices":vertices,"indices":indices,"colors":colors,
-		"key":"actor/%d/%d" % [id,pose]}
+	result = {"id":id,"pose":pose,"epoch":epoch,"vertices":vertices,"indices":indices,"colors":colors}
 
 
 func take() -> Dictionary:

@@ -1,0 +1,14 @@
+[remap]
+
+importer="glsl"
+type="RDShaderFile"
+uid="uid://bbch0wk1qvwst"
+path="res://.godot/imported/scatter.glsl-84e86ca6fce4cbb5bf91dfdc2aecff59.res"
+
+[deps]
+
+source_file="res://shaders/scatter.glsl"
+dest_files=["res://.godot/imported/scatter.glsl-84e86ca6fce4cbb5bf91dfdc2aecff59.res"]
+
+[params]
+

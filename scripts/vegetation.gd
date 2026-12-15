@@ -7,6 +7,7 @@ const DRY_SHRUBS := ["dry_scrub", "dry_thicket"]
 const DRY_SAPLINGS := ["dry_whip", "dry_fork"]
 const GRASSES := ["fescue", "bentgrass", "ryegrass"]
 const HERBS := ["dock", "daisies"]
+const ROCK_SITES := ["rock_moss","hanging_root","bank_reeds","dripstone"]
 var material := ShaderMaterial.new()
 
 
@@ -19,9 +20,11 @@ func initialize(meshes: Dictionary) -> void:
 	var grain := noise.get_seamless_image(256, 256)
 	grain.generate_mipmaps()
 	material.set_shader_parameter("grain", ImageTexture.create_from_image(grain))
-	for key in SHRUBS + SAPLINGS + DRY_SHRUBS + DRY_SAPLINGS + GRASSES + HERBS:
+	for key in SHRUBS + SAPLINGS + DRY_SHRUBS + DRY_SAPLINGS + GRASSES + HERBS + ROCK_SITES:
 		var plant := PlantMesh.new(key)
-		if key in GRASSES:
+		if key in ROCK_SITES:
+			plant.rock_cluster(key)
+		elif key in GRASSES:
 			plant.tuft(key == "ryegrass", key == "fescue")
 		elif key in HERBS:
 			plant.rosette(key == "daisies")
@@ -57,6 +60,24 @@ func woody(batch, p: Vector3, seed_n: int, sapling: bool, dead: bool) -> void:
 
 # Stagger several small root clusters across the tile, with taller and
 # shorter patches extending across block boundaries. No mutable RNG state.
+# Candidate positions and priorities do not depend on the current LOD.
+# A 4x4 lattice needs just the eight neighbours, even across DF pages.
+static func candidate(cell: Vector3i) -> Vector3:
+	var h := absi(hash(cell))
+	return Vector3((cell.x+.09+.82*(h&255)/255.)*.25,cell.y,(cell.z+.09+.82*((h>>8)&255)/255.)*.25)
+
+
+static func spaced(cell: Vector3i, p: Vector3) -> bool:
+	var score := hash(cell)
+	for i in 9:
+		if i==4:
+			continue
+		var other := cell+Vector3i(i%3-1,0,i/3-1)
+		if hash(other)<score and p.distance_squared_to(candidate(other))<.0289:
+			return false
+	return true
+
+
 func ground(batch, p: Vector3, seed_n: int, material_name: String, slope: Vector2i, walls: int) -> void:
 	var dry := material_name in ["GRASS_DRY", "GRASS_DEAD"]
 	var faded := material_name == "GRASS_DEAD"
@@ -67,12 +88,13 @@ func ground(batch, p: Vector3, seed_n: int, material_name: String, slope: Vector
 	if undergrowth or dry:
 		count = 2 + seed_n % 3
 		height *= .72 if not faded else .43
-	var phase := (seed_n & 1023) * TAU/1024.0
 	for i in count:
 		var h := absi(hash(Vector2i(seed_n, i)))
-		var angle := phase + i*PlantMesh.GOLDEN_ANGLE
-		var radius := .45 * sqrt((i + .26) / count)
-		var at := p + Vector3(cos(angle), 0, sin(angle))*radius
+		var slot := (seed_n+7*i)&15
+		var cell := Vector3i(floori(p.x)*4+slot%4,roundi(p.y),floori(p.z)*4+slot/4)
+		var at := candidate(cell)
+		if not spaced(cell,at) or (walls and (at-p).length_squared()<.085):
+			continue
 		var offset := at-p
 		if slope != Vector2i.ZERO:
 			var rise := .5+offset.dot(Vector3(slope.x,0,slope.y))
@@ -96,3 +118,48 @@ func ground(batch, p: Vector3, seed_n: int, material_name: String, slope: Vector
 		var light := (.85 + .23*((h >> 21) & 255)/255.0)*lerpf(.65,1,smoothstep(.06,.26,edge))
 		var straw := (100 if faded else 48 + h % 44) if dry else 0
 		batch.put(key, at, size, straw, h % 101, light, 0, (h & 1023)/256.0)
+
+
+# A wall and its neighbour share a single directed contact. Seed in world
+# coordinates so approaching the same shore through another page keeps it.
+func rock_site(map, batch, at: Vector3i) -> void:
+	if map.building_tiles.has(at):
+		return
+	var h := absi(hash(at))
+	var wall: bool = map.tile_info(at.x,at.y,at.z)[0]=="WALL"
+	var center := Vector3(at.x+.5,at.z,at.y+.5)
+	for j in 4:
+		var side := (j+h)&3
+		var d: Vector2i = map.CARDINAL[side]
+		var normal := Vector3i(d.x,d.y,0)
+		var adj := at+normal
+		if not map.known(adj) or map.building_tiles.has(adj):
+			continue
+		var code: int = map.get_cell(adj.x,adj.y,adj.z)
+		var wet := (code>>16)&7
+		if code&(1<<19) or map.tile_info(adj.x,adj.y,adj.z)[0] not in ["EMPTY","FLOOR","PEBBLES","BOULDER"]:
+			continue
+		var axis := Vector3(d.x,0,d.y)
+		var extent := .75+float((h>>17)&127)*.004
+		var tangent := axis.cross(Vector3.UP)
+		var shift := tangent*(float((h>>9)&255)/255.-.5)*.62
+		if wall:
+			if map.engravings.on_wall(at,normal):
+				continue
+			var p := center+axis*.515+shift
+			var height: float = wet*map.water.DEPTH_STEP if wet else .08+float((h>>12)%31)*.01
+			if height<.62 and (wet or code&(1<<21)):
+				batch.put("rock_moss",p+Vector3.UP*height,Vector3.ONE*extent,0,h%67,.86,1,side)
+			var roof := adj+Vector3i.BACK
+			if map.known(roof) and not map.building_tiles.has(roof) and map.has_floor_slab(roof.x,roof.y,roof.z):
+				var top: Array = map.tile_info(roof.x,roof.y,roof.z)
+				if top[1] in ["STONE","MINERAL","FEATURE","SOIL","ROOT"] and not (code&(1<<20) or wet>=4):
+					var key := "hanging_root" if top[1] in ["SOIL","ROOT"] else "dripstone"
+					batch.put(key,p+axis*.064+Vector3.UP*(1.-map.SLAB_DEPTH+.02),Vector3.ONE*extent,0,h%59,.89,1,side)
+			return
+		if wet and code&(1<<20):
+			var cell := Vector3i(at.x*4+clampi(2+d.x*2,0,3),at.z,at.y*4+clampi(2+d.y*2,0,3))
+			var p := candidate(cell)
+			if spaced(cell,p):
+				batch.put("bank_reeds",p,Vector3.ONE*extent,0,h%91,.95,0,side)
+			return

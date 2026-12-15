@@ -24,7 +24,12 @@ float grain(vec3 p) {
 	return mix(mix(r.x,r.y,w.x),mix(r.z,r.w,w.x),w.y) - .5;
 }
 
+uniform sampler2D fort_sun_filter : filter_nearest, repeat_disable;
+
+varying vec3 sun_path;
+
 void fragment() {
+	sun_path = fort_optics ? textureLod(fort_sun_filter,SCREEN_UV,0.).rgb : vec3(1.);
 	// Coat details stay in object space. Fade out fibres below pixel size.
 	float coat = smoothstep(.64,.83,COLOR.a);
 	vec3 fibre = vec3(local.x,local.y-.53*local.z,local.z+.32*local.y);
@@ -43,8 +48,11 @@ void fragment() {
 	RIM_TINT = .64;
 	vec3 n = mat3(INV_VIEW_MATRIX)*NORMAL;
 	vec4 field = irradiance(point,n);
-	AO = fortress_ao(field.a);
-	IRRADIANCE = fortress_ambient(field,n,ambient_scale);
-	RADIANCE = fortress_radiance(field);
+
+	IRRADIANCE = surface_diffuse(SCREEN_UV,fortress_ambient(field,n,ambient_scale));
+	RADIANCE = surface_gloss(SCREEN_UV,fortress_radiance(field));
 	weather(point,n,field.a,TIME,ALBEDO,ROUGHNESS);
+	EMISSION += local_direct(SCREEN_UV,ALBEDO,METALLIC,SPECULAR,dot(NORMAL,VIEW));
 }
+
+#include "res://shaders/fortress_light.gdshaderinc"

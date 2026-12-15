@@ -8,7 +8,6 @@ var sky_pages := {}
 var craft := true
 var ambience := true
 const Batch = preload("res://scripts/batch.gd")
-const InteriorLight = preload("res://scripts/interior_light.gd")
 const TerrainLights = preload("res://scripts/terrain_lights.gd")
 const Stairs = preload("res://scripts/stairs.gd")
 const Ramps = preload("res://scripts/ramps.gd")
@@ -47,13 +46,18 @@ const SURFACE_SHAPES := ["FLOOR", "SHRUB", "SAPLING", "BOULDER", "PEBBLES", "RAM
 const CROWN_STEPS := [Vector3i.RIGHT, Vector3i.UP, Vector3i.LEFT, Vector3i.DOWN, Vector3i.FORWARD]
 enum Link { SHOOT, BRACE, STALK }
 var brushes
+var compaction
+var budget
 var blocks := {}
 var materials := Materials.new()
 var material_blocks := {}
 var nodes := {}
 var root := Node3D.new()
 var dirty := {}
-var openings := {}
+var sparse := {}
+var completed := {}
+var urgent := {}
+var ranges := {}
 var landing: Variant
 var counts := {}
 var canopy := true
@@ -69,12 +73,13 @@ var unexplored = preload("res://scripts/unexplored.gd").new()
 var engravings = preload("res://scripts/engravings.gd").new()
 const MAX_SECTIONS := 384
 const MAX_RESIDENT := 6144
-const MAX_RETIRED := 128
 var resident_limit := MAX_RESIDENT
 var detail_limit := MAX_SECTIONS
 var hold_detail := false
 var detailed := {}
-var retired := {} # hidden overlays in least-recently-used order
+var requested_level := {}
+var blends := {}
+var overview := preload("res://scripts/overview.gd").new()
 var view = preload("res://scripts/section_view.gd").new()
 signal uploaded
 signal object_surface_changed(block: Vector3i, withdraw: bool)
@@ -82,6 +87,8 @@ var surface = preload("res://scripts/voxel_surface.gd").new()
 var vegetation = preload("res://scripts/vegetation.gd").new()
 var trees := Trees.new()
 var building_tiles := {}
+var fittings := {}
+var landing_pages := {}
 var ramp_profiles := {}
 var stair_spans := {} # Bottom tile -> highest level using the same switchback
 
@@ -101,21 +108,29 @@ func initialize(library, fixtures) -> bool:
 
 func clear() -> void:
 	landing = null
+	landing_pages.clear()
 	engravings.clear()
 	unexplored.clear()
+	overview.clear()
 	for n in nodes.values():
+		n.visible = false
 		n.queue_free()
 	nodes.clear()
 	detailed.clear()
-	retired.clear()
+	blends.clear()
+	requested_level.clear()
+	for key in pending.keys():
+		cancel(key)
+	ranges.clear()
+	completed.clear()
+	sparse.clear()
 	view = preload("res://scripts/section_view.gd").new()
 	revision += 1
 	dirty.clear()
-	openings.clear()
+	urgent.clear()
 	blocks.clear()
 	observed.clear()
 	sky_pages.clear()
-	rooms.portals.close()
 	rooms = Rooms.new()
 	water.snapshots.clear()
 	trees.tokens = PackedStringArray()
@@ -135,58 +150,32 @@ func known(at: Vector3i) -> bool:
 
 
 func receive_page(data: PackedByteArray, mode: int) -> void:
-	var patch := mode == 0
-	if data.size() < 70:
-		return
-	var key := Vector3i(data.decode_u16(0), data.decode_u16(2), data.decode_u16(4))
-	var hidden := data.slice(38, 70)
+	var key := Vector3i(data.decode_u16(0),data.decode_u16(2),data.decode_u16(4))
+	overview.withdraw(key)
+	var xmin := data[6]
+	var ymin := data[7]
+	var xmax := data[8]
+	var ymax := data[9]
+	var topology := bool(data[10]&1)
+	var visibility := bool(data[10]&2)
+	var withdraw := bool(data[10]&4)
+	var mask := data[12]
+	var hidden := data.slice(13,45)
 	var cells := PackedInt32Array()
 	var ids := PackedByteArray()
-	if patch and blocks.has(key):
-		cells = blocks[key].duplicate()
-		ids = material_blocks[key].duplicate()
+	var occupied := bool(data[11]&2)
+	if data[11]:
+		cells = data.slice(45,1069).to_int32_array()
 	else:
-		if patch and sky_pages.has(key):
-			cells = sky_pages[key].duplicate()
+		cells.resize(256)
+	if occupied:
+		ids = data.slice(1069,1581)
+		if data.size()>1581:
+			sparse[key] = data.slice(1581)
 		else:
-			cells.resize(256)
-		ids.resize(512)
-	var offset := 70
-	var xmin := 15
-	var xmax := 0
-	var ymin := 15
-	var ymax := 0
-	var topology := not patch
-	var withdraw := mode == 2
-	var visibility := not patch
-	for y in 16:
-		var mask := data.decode_u16(6 + 2 * y)
-		var covered := hidden.decode_u16(2 * y)
-		for x in 16:
-			if not (mask & (1 << x)):
-				continue
-			xmin = mini(xmin,x)
-			xmax = maxi(xmax,x)
-			ymin = mini(ymin,y)
-			ymax = maxi(ymax,y)
-			var i := 16 * y + x
-			var is_hidden := bool(covered & (1 << x))
-			if patch and is_hidden != unexplored.contains(key.x*16+x,key.y*16+y,key.z):
-				visibility = true
-				withdraw = withdraw or is_hidden
-			if is_hidden:
-				cells[i] = 0
-				ids.encode_u16(i * 2, 0)
-				continue
-			if offset + 6 > data.size():
-				return
-			var raw := data.decode_u32(offset)
-			topology = topology or bool((cells[i]^raw)&0x10ffff)
-			cells[i] = raw
-			ids.encode_u16(i * 2, data.decode_u16(offset + 4))
-			offset += 10 if (raw >> 22) >= 16 else 6
-	if offset != data.size():
-		return
+			sparse.erase(key)
+	else:
+		sparse.erase(key)
 	var was_known := observed.has(key)
 	if mode == 2:
 		observed.erase(key)
@@ -196,9 +185,11 @@ func receive_page(data: PackedByteArray, mode: int) -> void:
 		rooms.invalidate(key)
 		object_surface_changed.emit(key,withdraw)
 		if nodes.has(key):
-			openings[key] = true
-	if withdraw and nodes.has(key):
-		evict(key)
+			urgent[key] = true
+	if (withdraw or topology) and nodes.has(key):
+		for q in 4:
+			if mask&(1<<q):
+				withdraw_range(key,q)
 	unexplored.set_mask(key, hidden, self)
 	var was_present := blocks.has(key)
 	changes[key] = true
@@ -209,15 +200,10 @@ func receive_page(data: PackedByteArray, mode: int) -> void:
 		engravings.dirty = true
 	light_sources.erase(key)
 	# Retain a known empty page for vertical passages, without reserving a mesh.
-	var occupied := false
-	for cell in cells:
-		if cell & 0xfffff:
-			occupied = true
-			break
 	sky_pages.erase(key)
 	if not occupied:
-		openings.erase(key)
-		if cells.count(0) != 256:
+		urgent.erase(key)
+		if data[11]&1:
 			sky_pages[key] = cells
 		blocks.erase(key)
 		material_blocks.erase(key)
@@ -227,6 +213,7 @@ func receive_page(data: PackedByteArray, mode: int) -> void:
 			counts[key.z] = counts.get(key.z, 1) - 1
 		if nodes.has(key):
 			evict(key)
+		cancel(key)
 		dirty.erase(key)
 	else:
 		blocks[key] = cells
@@ -234,7 +221,7 @@ func receive_page(data: PackedByteArray, mode: int) -> void:
 		if not was_present:
 			layout += 1
 			counts[key.z] = counts.get(key.z, 0) + 1
-		invalidate(key)
+		invalidate(key,mask)
 	if not was_known and not occupied and mode == 2:
 		return
 	if (topology or visibility) and not stair_spans.is_empty():
@@ -245,15 +232,33 @@ func receive_page(data: PackedByteArray, mode: int) -> void:
 				if not dx and not dy and not dz:
 					continue
 				var adjacent := key + Vector3i(dx, dy, dz)
-				if blocks.has(adjacent) and (nodes.has(adjacent) or pending.get("key") == adjacent):
-					invalidate(adjacent)
+				if blocks.has(adjacent) and (nodes.has(adjacent) or pending.has(adjacent)):
+					var changed := Rect2i(xmin-2,ymin-2,xmax-xmin+5,ymax-ymin+5)
+					var related := 0
+					for q in 4:
+						if changed.intersects(Rect2i(dx*16+8*(q&1),dy*16+8*(q>>1),8,8)):
+							related |= 1<<q
+							if withdraw or topology:
+								withdraw_range(adjacent,q)
+								urgent[adjacent] = true
+					if related:
+						invalidate(adjacent,related)
 
 
-func invalidate(key: Vector3i) -> void:
-	if pending.get("key")==key:
-		pending.clear()
+func cancel(key: Vector3i) -> void:
+	requested_level.erase(key)
+	if pending.has(key):
+		surface.cancel(pending[key])
+		pending.erase(key)
+	if completed.has(key) and completed[key][3]:
+		completed[key][3].free()
+	completed.erase(key)
+
+
+func invalidate(key: Vector3i, mask := 15) -> void:
+	cancel(key)
 	revision += 1
-	dirty[key] = revision
+	dirty[key] = dirty.get(key,0)|mask
 
 
 # A change to an entrance can turn a whole shaft, beyond the normal one-level
@@ -271,7 +276,7 @@ func invalidate_stairs(key: Vector3i) -> void:
 			if absi(key.z - z) <= 1:
 				continue # Already handled by the normal neighbour update.
 			var part := Vector3i(base.x >> 4, base.y >> 4, z)
-			if nodes.has(part) or pending.get("key") == part:
+			if nodes.has(part) or pending.has(part):
 				invalidate(part)
 
 
@@ -285,25 +290,45 @@ func update_building_tiles(footprints: Dictionary, kinds := {}) -> void:
 		if current[p] == "building_door" and footprints[p][1] <= 0:
 			current[p] = ""
 		if building_tiles.get(p) != current[p]:
-			changed[Vector3i(p.x >> 4, p.y >> 4, p.z)] = true
+			changed[p] = true
 		building_tiles.erase(p)
-	for p: Vector3i in building_tiles:
-		changed[Vector3i(p.x >> 4, p.y >> 4, p.z)] = true
+	changed.merge(building_tiles)
 	building_tiles = current
-	# A doorway can displace a mount in the neighbouring section.
+	# Fixtures compete for mounts within two steps. Invalidate the exact
+	# subpages reached by that footprint, including vertical supports.
 	var affected := {}
-	for key: Vector3i in changed:
-		for z in [-1,1]:
-			var vertical := key+Vector3i(0,0,z)
-			if nodes.has(vertical) or pending.get("key")==vertical:
-				affected[vertical] = true
-		for y in range(-1, 2):
-			for x in range(-1, 2):
-				var adjacent := key + Vector3i(x, y, 0)
-				if blocks.has(adjacent) and (nodes.has(adjacent) or pending.get("key") == adjacent):
-					affected[adjacent] = true
+	for p: Vector3i in changed:
+		for z in range(p.z-1,p.z+2):
+			var reach := 2 if z==p.z else 1
+			for y in range((p.y-reach)>>3,((p.y+reach)>>3)+1):
+				for x in range((p.x-reach)>>3,((p.x+reach)>>3)+1):
+					var key := Vector3i(x>>1,y>>1,z)
+					if blocks.has(key) and (nodes.has(key) or pending.has(key)):
+						var q := (x&1)+2*(y&1)
+						affected[key] = affected.get(key,0)|(1<<q)
 	for key in affected:
-		invalidate(key)
+		invalidate(key,affected[key])
+
+
+func fitted_changed(page: Vector3i) -> void:
+	# Rebuild only the dressings of nearby surfaces. Their supports and
+	# density meshes remain valid when a cabinet changes position.
+	for j in 9:
+		var x := page.x+j%3-1
+		var y := page.y+j/3-1
+		var key := Vector3i(x>>1,y>>1,page.z)
+		var q := (x&1)+2*(y&1)
+		var group: Node3D = ranges.get(key,{}).get(q)
+		if not group or not group.has_node("Detail") or group.get_meta(&"craft").is_empty():
+			continue
+		var overlay := group.get_node("Detail") as Node3D
+		var scatter := overlay.get_node_or_null("Dressing")
+		if scatter:
+			overlay.remove_child(scatter)
+			scatter.queue_free()
+		overlay.set_meta(&"ray_batches",[])
+		add_scatter(key,q,overlay)
+		group.set_meta(&"joint_revision",int(group.get_meta(&"joint_revision",0))+1)
 
 
 func get_cell(x: int, y: int, z: int) -> int:
@@ -325,22 +350,57 @@ func material_at(x: int, y: int, z: int) -> Dictionary:
 	return materials.entries.get(material_word(x, y, z) & MATERIAL_ID, {})
 
 
+func fade(group: Node3D, weight: float) -> void:
+	for child in group.get_children():
+		if child is MeshInstance3D:
+			child.set_instance_shader_parameter(&"lod_coverage",weight)
+
+
+func finish_transition(group: Node3D) -> void:
+	if not blends.has(group):
+		return
+	var old: Node3D = blends[group][0]
+	old.visible = false
+	old.queue_free()
+	blends.erase(group)
+
+
+func transition(part: Node3D, overlay: Node3D, levels: int) -> void:
+	var old := part.get_node_or_null("Detail") as Node3D
+	finish_transition(part)
+	if old:
+		old.name = "Previous_"+str(old.get_instance_id())
+		var dressing := old.get_node_or_null("Dressing") as Node3D
+		if dressing:
+			old.remove_child(dressing)
+			dressing.free()
+		blends[part] = [old,overlay,0]
+		fade(old,-.125)
+		fade(overlay,.125)
+	part.add_child(overlay)
+	part.set_meta(&"refinement",levels)
+	part.set_meta(&"joint_revision",int(part.get_meta(&"joint_revision",0))+1)
+	part.get_node("Proxy").visible = false
+
+
 func plan(camera: Camera3D, focus: Vector3) -> void:
+	for part in blends.keys():
+		if not is_instance_valid(part) or part.is_queued_for_deletion():
+			blends.erase(part)
+			continue
+		var change: Array = blends[part]
+		change[2] += 1
+		var amount := float(change[2]+1)/8.
+		fade(change[1],amount)
+		if amount>=1.:
+			finish_transition(part)
+		else:
+			fade(change[0],-amount)
 	view.refresh(self,camera,focus,lower,upper)
-	# The collision grid already contains this change. Replace the nearby
-	# proxy and its occluder together, even if the voxel worker is busy.
-	for key: Vector3i in openings:
-		var center := Vector3(key.x*16+8,key.z+.5,key.y*16+8)
-		var gap := ((center-focus).abs()-Vector3(8,.5,8)).max(Vector3.ZERO)
-		if gap.length_squared()<=3.75*3.75 and view.wanted.has(key):
-			publish(key,distant_section(key))
-			if not view.detail.has(key):
-				view.detail.append(key)
-	openings.clear()
-	while detailed.size()>detail_limit and not view.victims.is_empty():
-		var key: Vector3i = view.victims.pop_back()
-		if detailed.has(key):
-			demote(key)
+	for key in urgent:
+		if view.wanted.has(key) and dirty.has(key):
+			view.coverage.append(key)
+	urgent.clear()
 
 
 func set_pressure(high: bool, critical: bool) -> void:
@@ -351,135 +411,181 @@ func set_pressure(high: bool, critical: bool) -> void:
 		resident_limit = MAX_RESIDENT/2
 		detail_limit = MAX_SECTIONS/4
 	if high:
-		for section in retired.values():
-			section.queue_free()
-		retired.clear()
+		for key in pending.keys():
+			cancel(key)
 	layout += 1
 
 
-func publish_pages(deadline: int, capacity: int) -> int:
-	if capacity<4 or surface.child.is_empty():
-		return 0
-	var submitted := 0
-	if landing!=null and blocks.has(landing) and (not nodes.has(landing) or dirty.has(landing)):
-		var key: Vector3i = landing
-		publish(key,distant_section(key))
-		nodes[key].visible = key.z>=lower and key.z<=upper
-		return 4
-	if surface.collect():
-		if not hold_detail and not pending.is_empty() and nodes.has(pending.key) and view.fine.has(pending.key):
-			var key: Vector3i = pending.key
-			var overlay := finish(pending)
-			nodes[key].add_child(overlay)
-			promote(key,overlay)
-			uploaded.emit()
-			submitted = 4
-		pending.clear()
-		surface.response = []
-	while not hold_detail and surface.task<0 and not view.detail.is_empty() and submitted+4<=capacity:
-		if submitted and Time.get_ticks_usec()>=deadline:
-			break
-		var key: Vector3i = view.detail.pop_back()
-		if detailed.has(key) and not dirty.has(key):
-			continue
-		if retired.has(key) and not dirty.has(key):
-			var cached: Node3D = retired[key]
-			retired.erase(key)
-			promote(key,cached)
-			if Time.get_ticks_usec()>=deadline:
-				break
-			continue
-		# Publish an edited wall's new silhouette before fitting the field.
-		if not nodes.has(key) or dirty.has(key):
-			publish(key,distant_section(key))
-			submitted += 4
-		pending = snapshot(key)
-		surface.dispatch(pending.ground,engravings.relief.get(key,PackedByteArray()))
-	while submitted+4<=capacity and not view.coverage.is_empty() and Time.get_ticks_usec()<deadline:
-		var key: Vector3i = view.coverage.pop_back()
-		if nodes.has(key) and not dirty.has(key):
-			continue
-		publish(key,distant_section(key))
-		submitted += 4
-	return submitted
-
-
-func publish(key: Vector3i, section: Node3D) -> void:
-	if nodes.has(key):
-		nodes[key].visible = false
-		nodes[key].queue_free()
-		retired.erase(key)
-	nodes[key] = section
-	root.add_child(section)
+func withdraw_range(key: Vector3i, q: int) -> void:
+	if not ranges.has(key) or not ranges[key].has(q):
+		return
+	var node: Node3D = ranges[key][q]
+	finish_transition(node)
+	node.visible = false
+	node.queue_free()
+	ranges[key].erase(q)
 	detailed.erase(key)
-	dirty.erase(key)
+
+
+func replace_range(key: Vector3i, q: int) -> void:
+	var next := distant_section(key,q)
+	if not nodes.has(key):
+		var parent := Node3D.new()
+		parent.visible = key.z>=lower and key.z<=upper
+		root.add_child(parent)
+		nodes[key] = parent
+		ranges[key] = {}
+	withdraw_range(key,q)
+	next.visible = rooms.portals.terrain_range(key,q)
+	nodes[key].add_child(next)
+	ranges[key][q] = next
+	overview.replace(key,q)
+	dirty[key] = int(dirty.get(key,15))&~(1<<q)
+	if not dirty[key]:
+		dirty.erase(key)
+	var emitters := {}
+	for node: Node3D in ranges[key].values():
+		emitters.merge(node.get_meta(&"sources"))
+	publish_lights(key,emitters)
 	uploaded.emit()
 
 
-# Keep the base and its instancing buffers for the whole residency of a
-# section. Only the proxy and the high resolution overlay are exclusive.
-func promote(key: Vector3i, overlay: Node3D) -> void:
-	while detailed.size() >= detail_limit and not view.victims.is_empty():
-		var victim: Vector3i = view.victims.pop_back()
-		if detailed.has(victim): # A map edit may already have replaced it.
-			demote(victim)
-	nodes[key].get_node("Proxy").visible = false
-	overlay.set_meta(&"ray_skip",true)
-	overlay.visible = true
-	detailed[key] = overlay
+func publish_pages(deadline: int, capacity: int) -> int:
+	if capacity<=0 or not surface.ready:
+		return 0
+	var submitted := 0
+	for target in landing_pages:
+		if blocks.has(target) and (not nodes.has(target) or dirty.has(target)) and target not in view.coverage:
+			view.coverage.append(target)
+	while submitted<capacity and not view.coverage.is_empty():
+		var key: Vector3i = view.coverage.back()
+		if not blocks.has(key) or (nodes.has(key) and not dirty.has(key)):
+			view.coverage.pop_back()
+			continue
+		var mask: int = dirty.get(key,15)
+		for q in 4:
+			if mask&(1<<q):
+				var warm: bool = view.preheat.has(key) and not landing_pages.has(key)
+				if not budget.reserve(16384,16384,int(warm),not warm):
+					return submitted
+				replace_range(key,q)
+				submitted += 1
+				break
+		if not dirty.has(key):
+			view.coverage.pop_back()
+		if Time.get_ticks_usec()>=deadline or submitted>=maxi(1,capacity*3/5):
+			break
+	while not hold_detail and pending.size()<8 and not view.detail.is_empty():
+		var key: Vector3i = view.detail.back()
+		if pending.has(key) or not view.fine.has(key) or detailed.get(key,-1)==view.fine[key] or not blocks.has(key):
+			view.detail.pop_back()
+			continue
+		if not nodes.has(key) or dirty.has(key):
+			break
+		view.detail.pop_back()
+		var mask := 0
+		var levels: int = view.fine[key]
+		for q in 4:
+			if not ranges[key][q].has_node("Detail") or ranges[key][q].get_meta(&"refinement",-1)!=levels:
+				mask |= 1<<q
+		if mask:
+			var organic := vegetation_cells(key)
+			requested_level[key] = levels
+			pending[key] = surface.dispatch(key,lower,upper,mask,levels,organic,engravings.relief.get(key,PackedByteArray()))
+		if Time.get_ticks_usec()>=deadline:
+			break
+	while submitted<capacity and Time.get_ticks_usec()<deadline:
+		if completed.is_empty():
+			var packet: PackedByteArray = surface.collect()
+			if packet.size()<20:
+				break
+			var owner := Vector3i(packet.decode_s32(4),packet.decode_s32(8),packet.decode_s32(12))
+			if pending.get(owner)!=packet.decode_s32(0):
+				continue
+			if not packet.decode_u32(16):
+				cancel(owner)
+				continue
+			completed[owner] = [packet,20,packet.decode_u32(16),null,0]
+		var key: Vector3i = completed.keys()[0]
+		var job: Array = completed[key]
+		if hold_detail or not view.fine.has(key) or not nodes.has(key):
+			cancel(key)
+			continue
+		for q in 4:
+			if job[2]&(1<<q):
+				var packet: PackedByteArray = job[0]
+				if not job[3]:
+					job[3] = Node3D.new()
+					job[3].name = "Detail"
+					job[3].position = Vector3(key.x*16,key.z,key.y*16)
+					job[4] = packet.decode_u32(job[1])
+					job[1] += 4
+				var overlay: Node3D = job[3]
+				if job[4]:
+					var bytes := packet.decode_u32(job[1])*48+packet.decode_u32(job[1]+4)*4
+					if not budget.reserve(bytes,bytes,1 if view.preheat.has(key) else 2):
+						return submitted
+					job[1] = surface.upload(job[0],job[1],overlay)
+					job[4] -= 1
+					if job[4]:
+						break
+				job[3] = null
+				add_scatter(key,q,overlay)
+				var part: Node3D = ranges[key][q]
+				transition(part,overlay,requested_level[key])
+				job[2] &= ~(1<<q)
+				submitted += 1
+				uploaded.emit()
+				break
+		if not job[2]:
+			detailed[key] = requested_level[key]
+			requested_level.erase(key)
+			if detailed[key]!=view.fine[key]:
+				view.detail.append(key)
+			completed.erase(key)
+			pending.erase(key)
+	return submitted
 
 
 func demote(key: Vector3i) -> void:
-	var overlay: Node3D = detailed[key]
-	overlay.visible = false
+	for part: Node3D in ranges[key].values():
+		finish_transition(part)
+		var overlay := part.get_node_or_null("Detail")
+		if overlay:
+			part.get_node("Proxy").visible = true
+			part.remove_child(overlay)
+			overlay.queue_free()
 	detailed.erase(key)
-	nodes[key].get_node("Proxy").visible = true
-	if detail_limit<MAX_SECTIONS:
-		overlay.queue_free()
-		return
-	retired[key] = overlay
-	if retired.size() > MAX_RETIRED:
-		var oldest: Vector3i = retired.keys().front()
-		retired[oldest].queue_free()
-		retired.erase(oldest)
 
 
 func evict(key: Vector3i) -> void:
-	if pending.get("key")==key:
-		pending.clear()
+	cancel(key)
 	nodes[key].visible = false
 	nodes[key].queue_free()
 	nodes.erase(key)
+	ranges.erase(key)
 	detailed.erase(key)
-	retired.erase(key)
 	light_sources.erase(key)
-	dirty[key] = revision
+	dirty[key] = 15
 
 
-# The same tile decoder places stairs, construction, foliage and props at
-# both distances. Batch the natural ground, walls and wood together using
-# the post's box instead of sampling the continuous density field. Keep
-# constructed slabs in their own batch so they can still cast shadows.
-func distant_section(key: Vector3i) -> Node3D:
-	var batches := []
-	var proxies := []
-	for quadrant in 4:
-		batches.append(Batch.new(brushes))
-		proxies.append(Batch.new(brushes))
+func distant_section(key: Vector3i, quadrant: int) -> Node3D:
+	var batch := Batch.new(brushes)
+	var proxy := Batch.new(brushes)
 	var wood := {}
 	var cells: PackedInt32Array = blocks[key]
 	var lamps := TerrainLights.new()
 	var wet := false
-	for i in cells.size():
+	var surfaces := 0
+	var sites: Array[Vector3i] = []
+	for local in 64:
+		var i := (quadrant&1)*8+(quadrant>>1)*128+(local&7)+(local>>3)*16
 		var code := cells[i]
 		if not (code & 0xfffff):
 			continue
 		var x := key.x * 16 + (i & 15)
 		var y := key.y * 16 + (i >> 4)
 		var p := Vector3(x + .5, key.z, y + .5)
-		var quadrant := ((i>>3)&1) + ((i>>6)&2)
-		var batch: Batch = batches[quadrant]
-		var proxy: Batch = proxies[quadrant]
 		var entry := tile(batch, x, y, key.z, code, true, false, wood)
 		if code & (7 << 16):
 			wet = true
@@ -487,8 +593,13 @@ func distant_section(key: Vector3i) -> Node3D:
 		var form := entry & 15
 		if not form:
 			continue
+		if form in [1,2] and not (entry&48):
+			var at := Vector3i(x,y,key.z)
+			if absi(hash(at))%4==0 and brushes.tiles[code&65535][1] in ["STONE","MINERAL","FEATURE","SOIL","LAVA_STONE"]:
+				sites.append(at)
 		var mat := (entry >> 8) & 31
 		var side := (entry >> 16) & 31
+		surfaces |= (1<<mat)|(1<<side) if form<STEM or form==BUILT_SLAB else 1<<M.BARK
 		proxy.finish_id = finish_from_entry(entry)
 		var tint := 0 if proxy.finish_id else (entry >> 24) & 15
 		if form == Stone.BOULDER or form == Stone.PEBBLES:
@@ -506,7 +617,7 @@ func distant_section(key: Vector3i) -> Node3D:
 				var turn := 0
 				while turn < 3 and not (walls & (1 << turn)):
 					turn += 1
-				proxy.put("ramp", p, Vector3.ONE, M.BARK, -1, 1, slot, turn)
+				proxy.put(Ramps.mesh_key(brushes,3,SLAB_DEPTH), p, Vector3.ONE, M.BARK, -1, 1, slot, turn)
 			else:
 				proxy.put("post", p, Vector3.ONE, M.BARK, -1, 1, slot)
 			continue
@@ -548,30 +659,30 @@ func distant_section(key: Vector3i) -> Node3D:
 		proxy.put("post", p + Vector3.DOWN * SLAB_DEPTH, Vector3(1, SLAB_DEPTH, 1), mat, side, 1, tint | FLOOR_TOP)
 	var section := Node3D.new()
 	var simplified := Node3D.new()
-	for quadrant in 4:
-		var batch: Batch = batches[quadrant]
-		var proxy: Batch = proxies[quadrant]
-		for mesh in ["far_leaves","far_leaf_stems"]:
-			if batch.buffers.has(mesh):
-				proxy.buffers[mesh] = batch.buffers[mesh]
-				batch.buffers.erase(mesh)
-		batch.make(section)
-		proxy.make(simplified)
-	Rooms.occluder(self,key,section)
+	for kind in batch.buffers:
+		if not brushes.sizes.has(kind):
+			continue
+		var rows: PackedFloat32Array = batch.buffers[kind]
+		for i in range(12,rows.size(),16):
+			surfaces |= (1<<(int(rows[i])&31))|(1<<(int(rows[i+1])&31))
+	section.set_meta(&"layers",surfaces)
+	section.set_meta(&"craft",batch.craft_jobs)
+	section.set_meta(&"sites",sites)
+	batch.make(section)
+	proxy.make(simplified)
+	section.set_meta(&"ray_proxy",simplified.get_meta(&"ray_batches"))
+	Rooms.occluder(self,key,section,quadrant)
 	lamps.add_stains(section)
 	simplified.name = "Proxy"
-	simplified.set_meta(&"ray_skip",true)
 	section.add_child(simplified)
 	# Keep direct shadows on the detailed neighbourhood and built structures.
 	# Avoid resubmitting distant terrain and foliage for every shadow cascade.
 	for instance: MultiMeshInstance3D in simplified.get_children():
-		if instance.multimesh.mesh in [brushes.meshes.far_leaves, brushes.meshes.far_leaf_stems,
-				brushes.meshes.far_stem, brushes.meshes.far_cap]:
+		if instance.multimesh.mesh in [brushes.meshes.far_stem, brushes.meshes.far_cap]:
 			instance.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 	if wet:
-		water.add_to(section, key, self)
-	publish_lights(key, lamps.sources)
-	InteriorLight.assign_storey(section, key.z)
+		water.add_to(section,key,self,quadrant)
+	section.set_meta(&"sources",lamps.sources)
 	return section
 
 
@@ -591,58 +702,80 @@ func publish_lights(key: Vector3i, emitters: Dictionary) -> void:
 		light_sources[key] = emitters
 
 
-func snapshot(key: Vector3i) -> Dictionary:
-	var batch = Batch.new(brushes)
+# Density, material decoding and the 18×18×3 halo belong to the native
+# worker. Only sparse authored tree joints need the species catalog.
+func vegetation_cells(key: Vector3i) -> PackedInt32Array:
+	var result := PackedInt32Array()
 	var wood := {}
-	var ground := PackedInt32Array()
-	ground.resize(3 * 324)
-	for dz in range(-1, 2):
-		var z := key.z + dz
-		# Only displayed boundary sections need new caps. Lighting uses uncut blocks.
-		if z < lower or z > upper:
+	for dz in range(-1,2):
+		if key.z+dz<lower or key.z+dz>upper:
 			continue
-		for row in 18:
-			for col in 18:
-				var x := key.x * 16 + col - 1
-				var y := key.y * 16 + row - 1
-				var code := get_cell(x, y, z)
-				if not (code & 0xfffff):
+		for dy in range(-1,2):
+			for dx in range(-1,2):
+				var block := key+Vector3i(dx,dy,dz)
+				if not sparse.has(block):
 					continue
-				var inside := dz == 0 and row > 0 and row < 17 and col > 0 and col < 17
-				var entry := tile(batch if inside else null, x, y, z, code, false, true, wood)
-				# A halo tile cannot see its far neighbour inside the native stack.
-				# Grounded stems have no parent, so their direction bits are free.
-				if (entry & 31) == (STEM | GROUND) and (row == 0 or row == 17 or col == 0 or col == 17):
-					entry |= base_edges(x, y, z) << 24
-				ground[(dz + 1) * 324 + row * 18 + col] = entry
-	return {"ground":ground, "batch":batch, "key":key}
+				for i in sparse[block]:
+					var col: int = dx*16+(i&15)+1
+					var row: int = dy*16+(i>>4)+1
+					if col<0 or col>17 or row<0 or row>17:
+						continue
+					var code: int = blocks[block][i]
+					if tile_info(block.x*16+(i&15),block.y*16+(i>>4),block.z)[1] not in ["TREE","ROOT","MUSHROOM"]:
+						continue
+					var x := key.x*16+col-1
+					var y := key.y*16+row-1
+					var entry := tile(null,x,y,block.z,code,false,true,wood)
+					if (entry&31)==(STEM|GROUND) and (row==0 or row==17 or col==0 or col==17):
+						entry |= base_edges(x,y,block.z)<<24
+					result.append((dz+1)*324+row*18+col)
+					result.append(entry)
+	return result
 
 
-func finish(job: Dictionary) -> Node3D:
-	var section: Node3D = job.batch.make()
-	var node: Node3D = surface.upload(job.key)
-	if node:
-		section.add_child(node)
-	InteriorLight.assign_storey(section,job.key.z)
-	return section
+func add_scatter(key: Vector3i, quadrant: int, overlay: Node3D) -> void:
+	var batch := Batch.new(brushes)
+	var wood := {}
+	var records: Array = ranges[key][quadrant].get_meta(&"craft")
+	for slot in records:
+		batch.finish_id = slot[5]
+		Masonry.place(self,batch,slot[0],slot[1],slot[2],slot[3],slot[4])
+	batch.finish_id = 0
+	for site: Vector3i in ranges[key][quadrant].get_meta(&"sites"):
+		vegetation.rock_site(self,batch,site)
+	for i in sparse.get(key,[]):
+		if ((i>>3)&1)+((i>>6)&2)!=quadrant:
+			continue
+		tile(batch,key.x*16+(i&15),key.y*16+(i>>4),key.z,blocks[key][i],false,true,wood)
+	if not batch.buffers.is_empty():
+		var scatter := Node3D.new()
+		if compaction:
+			var origin := Vector3(key.x*16+(quadrant&1)*8,key.z,key.y*16+(quadrant>>1)*8)
+			var box := AABB(origin,Vector3(8,1,8)).grow(.62)
+			for kind in compaction.FINE:
+				if batch.buffers.has(kind):
+					compaction.attach(scatter,batch,kind,box)
+		batch.make(scatter)
+		overlay.set_meta(&"ray_batches",scatter.get_meta(&"ray_batches"))
+		scatter.name = "Dressing"
+		scatter.position = -overlay.position
+		overlay.add_child(scatter)
 
 
 func update_visibility(low: int, high: int) -> void:
 	unexplored.update_visibility(low, high, unexplored.immersive)
+	for p in overview.groups:
+		overview.groups[p].visible = p.z>=low and p.z<=high
 	for key: Vector3i in nodes:
 		nodes[key].visible = key.z >= low and key.z <= high
 		if key.z in [lower, upper, low, high] and (lower != low or upper != high):
 			invalidate(key)
-	if not pending.is_empty() and blocks.has(pending.key) and (lower != low or upper != high):
-		invalidate(pending.key)
 	lower = low
 	upper = high
 
 
 func toggle_trees() -> void:
 	canopy = not canopy
-	if not pending.is_empty() and blocks.has(pending.key):
-		invalidate(pending.key)
 	for key in nodes:
 		invalidate(key)
 
@@ -1078,7 +1211,7 @@ func tile(batch, x: int, y: int, z: int, code: int, distant := false, overlay :=
 		if not canopy and not brace:
 			return entry
 		var style := trees.profile(code, dead)
-		if overlay and (not canopy or style.crown != "leaves"):
+		if overlay:
 			return entry
 		var joint := tree_joint(at, entry)
 		if not entry and (not style.crown or style.fungus or shape not in ["BRANCH", "TWIG"]):
@@ -1158,7 +1291,8 @@ func tile(batch, x: int, y: int, z: int, code: int, distant := false, overlay :=
 		if shape == "RAMP":
 			form = 3 + climb(x, y, z)
 		elif shape in ["BOULDER", "PEBBLES"]:
-			form = (Stone.BOULDER if shape == "BOULDER" else Stone.PEBBLES) | ((seed_n & 3) << 4)
+			var orientation := (x*73856093 ^ y*19349663 ^ z*83492791)&3
+			form = (Stone.BOULDER if shape == "BOULDER" else Stone.PEBBLES) | (orientation << 4)
 		entry = form | (mat << 8) | (side << 16)
 		# These are process and moisture flags, independent of the stone species.
 		if shape in ["WALL","FLOOR","RAMP"]:
@@ -1195,17 +1329,8 @@ func tile(batch, x: int, y: int, z: int, code: int, distant := false, overlay :=
 			vegetation.ground(batch,p,seed_n,"GRASS_DRY" if woody and dead else material,slope,wall_edges(x,y,z))
 	if overlay:
 		return entry
-	if z < upper and building_tiles.get(Vector3i(x,y,z)) == "building_door":
-		# The fitted door is .68 high. Bridge the gap to the underside
-		# of the displayed ceiling without expanding the walk collider.
-		var above := tile_info(x,y,z+1)
-		if above[0] not in OPEN_SHAPES and above[1] not in ["TREE","ROOT","MUSHROOM"]:
-			var turn := int(tile_info(x,y-1,z)[0]=="WALL" and tile_info(x,y+1,z)[0]=="WALL")
-			var trim := material_at(x,y,z+1)
-			batch.use_material(trim)
-			var height := 1.0 - SLAB_DEPTH if above[1]=="CONSTRUCTION" else .98
-			batch.put("stone_lintel",p+Vector3.UP*.68,Vector3(1,(height-.68)/.12,1),M.CASTLE,M.MASONRY,1,0,turn)
-			batch.use_material({})
+	if building_tiles.get(Vector3i(x,y,z)) == "building_door":
+		Masonry.head(self,batch,Vector3i(x,y,z))
 	batch.finish_id = finish
 	if artificial and materials.calibrated:
 		shade = 1.0
@@ -1215,6 +1340,8 @@ func tile(batch, x: int, y: int, z: int, code: int, distant := false, overlay :=
 	if stairs:
 		var flight := Stairs.new(mat, side, shade, tint)
 		flight.draw(self, batch, p, Vector3i(x, y, z), shape, artificial)
+	if craft and not artificial and shape in ["WALL","FLOOR"] and entry&48:
+		batch.craft_jobs.append([Vector3i(x,y,z),shape=="WALL",mat,side,1. if shape=="WALL" else 0.,finish])
 	if shape == "WALL":
 		if artificial:
 			# The solid brush already fills both corners, including the jambs.
@@ -1223,8 +1350,8 @@ func tile(batch, x: int, y: int, z: int, code: int, distant := false, overlay :=
 			var covered: bool = above[0] not in OPEN_SHAPES
 			var bounds := Vector3(1, wall_height(z, above, contacts != 0), 1)
 			var cut := covered and z == upper
-			if craft and raw.get("family",Family.STONE) in STONEWORK:
-				Masonry.place(self,batch,Vector3i(x,y,z),true,mat,side,bounds.y-SLAB_DEPTH)
+			if craft and (raw.get("family",Family.STONE) in STONEWORK or raw.get("family")==Family.WOOD):
+				batch.craft_jobs.append([Vector3i(x,y,z),true,mat,side,bounds.y-SLAB_DEPTH,finish])
 			var mask := 0 if covered else (exposed_edges(x, y, z, true) & ~contacts)
 			mask |= upright_corners(x, y, z, 15 ^ (wall_edges(x, y, z) | contacts), true)
 			batch.put("wall", p + Vector3.DOWN * SLAB_DEPTH, bounds, mat, side,
@@ -1237,8 +1364,8 @@ func tile(batch, x: int, y: int, z: int, code: int, distant := false, overlay :=
 			batch.put(ramp, p, Vector3.ONE, mat, side, shade, tint)
 	elif shape not in OPEN_SHAPES:
 		if artificial:
-			if craft and shape == "FLOOR" and raw.get("family",Family.STONE) in STONEWORK:
-				Masonry.place(self,batch,Vector3i(x,y,z),false,mat,side,0.0)
+			if craft and shape == "FLOOR" and (raw.get("family",Family.STONE) in STONEWORK or raw.get("family")==Family.WOOD):
+				batch.craft_jobs.append([Vector3i(x,y,z),false,mat,side,0.,finish])
 			var mask := exposed_edges(x,y,z,false)
 			batch.put("floor", p + Vector3.DOWN * SLAB_DEPTH, Vector3(1, SLAB_DEPTH, 1), mat, side,
 				shade, tint | FLOOR_TOP, 0, mask | upright_corners(x,y,z,mask,false))

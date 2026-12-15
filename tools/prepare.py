@@ -1,13 +1,11 @@
-"""Build the local Enshrouded brush / material library and DF tile dictionary."""
+"""Build data exclusively for the independent local world browser."""
 
 from pathlib import Path
 from functools import lru_cache
 from struct import Struct, unpack_from, pack
-from xml.etree import ElementTree
 import os
 import json
 from render_assets import RenderAssets
-from voxels import extract_models
 from worlds import build_worlds
 from material_tables import import_tables
 
@@ -22,7 +20,6 @@ OUT = ROOT / ".local"
 GAME = Path(
     os.environ.get("ENSHROUDED_DIR", Path.home() / ".local/share/Steam/steamapps/common/Enshrouded")
 )
-DFCN = Path(os.environ.get("DFCN_DIR", Path.home() / "workspace/dfcn"))
 
 
 def u32(data, pos):
@@ -142,22 +139,6 @@ class Archive:
 
 
 # These are native resource identifiers, in byte order as stored by KFC.
-BRUSHES = {
-    "rock": "7f4988d48941d24087db43cdf4b6c9c4",
-    "soil": "b208f9285e6df64e996e45a5ce3bb68b",
-    "ramp": "df2afee06b4f7c47b498c72aa1d1f693",
-    "stone": "5710afd7545e3f4dae1843d13d9a2ffd",
-    "bank": "b013f0a7a6acde4db3e8c8389e3e4ed7",
-    "steps": "208cc27a05ff3349a76b3123a510c8b6",
-    "floor": "03c6625cf391a041b9c7f863f35fc057",
-    "wall": "d677a467c54ae44faae02b2e473bdea3",
-    "window": "a5b83a6be4b3944ba99c42022c2c5b95",
-    "gate": "a7d9f834eb2e2848b9340a4c8809749f",
-    "post": "83f6670b5199694ebcbdcb6770706a9d",
-    "block": "3517e8fcc7b3564ebaf58540e0b54a7e",
-    "slab": "38ddc44d6d8b174bacb91a7733945a18",
-    "beam": "42a4731508ced34c814c659170b7e222",
-}
 MATERIALS = [
     "PbrMaterial_env_" + key + "_albedo"
     for key in (
@@ -200,13 +181,6 @@ def build():
     worlds = build_worlds(archive)
     from scene_assets import load
     load(worlds['source'],archive)
-    xml = ElementTree.parse(DFCN / "data/upstream/df-structures/df.d_basics.xml")
-    tiles = []
-    for element in xml.findall(".//enum-type[@type-name='tiletype']/enum-item"):
-        fields = {a.get("name"): a.get("value") for a in element.findall("item-attr")}
-        tiles.append([fields.get(key, "") for key in ("shape", "material", "special", "caption")])
-    if not tiles:
-        raise ValueError("DF tile dictionary is empty")
     temp = OUT / f"assets.{os.getpid()}.tmp"
     manifest = OUT / f"library.{os.getpid()}.tmp"
     try:
@@ -214,10 +188,9 @@ def build():
             assets = RenderAssets(archive, output)
             materials = assets.terrain(MATERIALS)
             props = assets.props()
-            models = extract_models(archive, assets, BRUSHES)
             tables = import_tables(assets, worlds, materials)
             length = output.tell()
-        result = dict(worlds=worlds['source'], rig=assets.rig, models=models, brushes=BRUSHES, materials=materials, tiles=tiles,
+        result = dict(worlds=worlds['source'], materials=materials,
                       props=props, surfaces=assets.materials, textures=assets.textures, world_materials=tables,
                       bytes=length, sha256=assets.digest.hexdigest())
         manifest.write_text(json.dumps(result, separators=(",", ":")), encoding="utf-8")
@@ -227,9 +200,6 @@ def build():
         temp.unlink(missing_ok=True)
         manifest.unlink(missing_ok=True)
     print(f"LOD0 模型 {len(props)} 个，原始贴图 {len(assets.textures)} 张，缓存 {length/1048576:.1f} MiB")
-    matched = sum(bool(model["blueprints"]) for model in models.values())
-    print(f"体素模型 {len(models)} 个（{matched} 个匹配原生蓝图），{len(BRUSHES)} 个场景别名，"
-          f"{len(materials)} 套材质和 {len(tiles)} 个地格定义")
 
 
 if __name__ == "__main__":

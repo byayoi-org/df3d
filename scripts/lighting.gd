@@ -20,11 +20,8 @@ var history_frames := 0
 var frames := 0
 var region_updates := 0
 var reflection: ReflectionProbe
-var wide_reflection: ReflectionProbe
-var wide_delay := 0
 var reflection_anchor := Vector3.INF
 var reflection_room := false
-var wide_enabled := "--far-reflections" in OS.get_cmdline_user_args()
 var fortress := false
 var reflection_dirty := false
 var reflection_delay := 0
@@ -47,6 +44,7 @@ var fog_light: ShaderMaterial
 var automatic := false
 var history:CompositorEffect
 var rays
+var optics
 var distance := 0.0
 var clouds:MeshInstance3D
 var cloud_level:=0.
@@ -102,10 +100,15 @@ func configure(v:Viewport, c:Camera3D, light:DirectionalLight3D, environment:Env
 		if RenderingServer.get_rendering_device():
 			var effects: Array[CompositorEffect] = []
 			if fortress:
+				optics = preload("res://scripts/optics.gd").new()
+				effects.append(optics)
 				rays = preload("res://scripts/ray_lighting.gd").new()
+				rays.optics = optics
 				effects.append(rays)
-			if "--no-history-filter" not in args:
-				history=preload("res://scripts/history.gd").new()
+				effects.append(optics.after_queries())
+				effects.append(optics.after_sky())
+				history = preload("res://scripts/history.gd").new()
+				history.optics = optics
 				effects.append(history)
 			camera.compositor=Compositor.new()
 			camera.compositor.compositor_effects=effects
@@ -130,20 +133,20 @@ func configure(v:Viewport, c:Camera3D, light:DirectionalLight3D, environment:Env
 	env.tonemap_mode = Environment.TONE_MAPPER_FILMIC
 	env.tonemap_exposure = clampf(float(option("exposure",".93")),.05,6)
 	env.tonemap_white = 5.0
-	env.ssao_enabled = true
+	env.ssao_enabled = world
 	env.ssao_radius = .55
 	env.ssao_intensity = 1.25
 	env.ssao_light_affect = .0
 	screenspace_reflections=high and "--no-ssr" not in args
-	env.ssr_enabled = screenspace_reflections
-	env.ssil_enabled = high and indirect
+	env.ssr_enabled = not fortress and screenspace_reflections
+	env.ssil_enabled = world and high and indirect
 	env.sdfgi_enabled = static_gi
 	env.sdfgi_use_occlusion = true
 	env.sdfgi_read_sky_light = true
 	env.glow_enabled = high
 	env.glow_intensity = .28
 	env.glow_hdr_threshold = 1.35
-	env.fog_enabled = "--no-fog" not in args
+	env.fog_enabled = world and "--no-fog" not in args
 	env.fog_density = .0006 + climate.z*.001
 	env.fog_height_density = .007
 	env.fog_aerial_perspective = .22
@@ -157,7 +160,7 @@ func configure(v:Viewport, c:Camera3D, light:DirectionalLight3D, environment:Env
 	sky.prepare(sun.transform.basis.z,daylight,climate.z)
 	env.sky.sky_material = sky
 	sun.light_color = Color("#ffb975").lerp(Color("#fff1d8"),daylight)
-	sun.light_energy = 1.34 * daylight * (1.0-.59*climate.z)
+	sun.light_energy = 1.34 * daylight * (1. if fortress else 1.0-.59*climate.z)
 	sun.shadow_enabled = shadows
 	sun.shadow_bias = .035
 	# Keep the GL shadow filter off the sunlit face of the fortress walls.
@@ -167,13 +170,9 @@ func configure(v:Viewport, c:Camera3D, light:DirectionalLight3D, environment:Env
 	sun.directional_shadow_max_distance = 340
 	if high:
 		sun.shadow_contact_shadows_allow = shadows
-		if fortress and shadows:
-			viewport.positional_shadow_atlas_size = 4096
-			viewport.positional_shadow_atlas_quad_0 = Viewport.SHADOW_ATLAS_QUADRANT_SUBDIV_4
-			viewport.positional_shadow_atlas_quad_1 = Viewport.SHADOW_ATLAS_QUADRANT_SUBDIV_16
-			viewport.positional_shadow_atlas_quad_2 = Viewport.SHADOW_ATLAS_QUADRANT_SUBDIV_64
-			viewport.positional_shadow_atlas_quad_3 = Viewport.SHADOW_ATLAS_QUADRANT_SUBDIV_64
-	if "--no-clouds" not in args:
+		if fortress:
+			viewport.positional_shadow_atlas_size = 0
+	if world and "--no-clouds" not in args:
 		clouds=MeshInstance3D.new()
 		var plane:=PlaneMesh.new()
 		plane.size=Vector2(1024,1024)
@@ -276,7 +275,7 @@ func fort_environment(focus: Vector3, probes) -> void:
 		return
 	var covered: bool = probes.base[i*4+3] == 0 and (probes.below_cut or probes.immersive)
 	var anchor := Vector3(cell) + Vector3(.5,.46,.5)
-	var move: bool = not reflection or reflection_room != covered or anchor.y != reflection_anchor.y
+	var move: bool = not reflection_anchor.is_finite() or reflection_room != covered or anchor.y != reflection_anchor.y
 	if not move and anchor != reflection_anchor:
 		move = anchor.distance_squared_to(reflection_anchor) >= (4.0 if covered else 16.0) or not probes.clear_line(reflection_anchor,anchor)
 	if move and not probes.accepts_lamp(anchor):
@@ -284,53 +283,14 @@ func fort_environment(focus: Vector3, probes) -> void:
 	if move:
 		reflection_anchor = anchor
 		reflection_room = covered
-		reflection_dirty = true
-		reflection_delay = frames
-	if not reflection:
-		reflection = make_reflection()
-	if reflection_dirty and frames >= reflection_delay:
-		reflection_dirty = false
-		reflection_delay = frames + (12 if covered else 24)
-		reflection.size = Vector3(10,2.4,10) if covered else Vector3.ONE * 16.0
-		reflection.max_distance = 9.0 if covered else 18.0
-		reflection.interior = covered
-		reflection.intensity = .85 if covered else .7
-		refresh_capture(reflection, reflection_anchor)
-	if wide_enabled:
-		if not wide_reflection:
-			wide_reflection = make_reflection()
-			wide_reflection.size = Vector3.ONE*56.0
-			wide_reflection.max_distance = 60.0
-			wide_reflection.intensity = .48
-			wide_reflection.blend_distance = 6.0
-		wide_reflection.visible = not covered
-		if not covered and frames >= wide_delay and (wide_reflection.position.distance_to(anchor) >= 8.0 or frames >= wide_delay+120 or wide_delay == 0):
-			wide_delay = frames+60
-			refresh_capture(wide_reflection,anchor)
 
-
-func make_reflection() -> ReflectionProbe:
-	var probe := ReflectionProbe.new()
-	probe.ambient_mode = ReflectionProbe.AMBIENT_DISABLED
-	probe.box_projection = true
-	probe.enable_shadows = shadows
-	viewport.add_child(probe)
-	return probe
-
-
-func refresh_capture(probe: ReflectionProbe, anchor: Vector3) -> void:
-	probe.position = anchor + Vector3.UP*(.001 if probe.position == anchor else 0.0)
 
 
 func local_environment(center:Vector3,span:float) -> void:
-	if fortress and reflection_anchor.is_finite():
-		reflection_anchor = Vector3.INF
-		reflection.interior = false
-		reflection.size = Vector3.ONE * span
-		reflection.max_distance = span
-		reflection.intensity = .7
-		if wide_reflection:
-			wide_reflection.visible = false
+	if fortress:
+		reflection_anchor = center
+		reflection_room = false
+		return
 	if not indirect or "--no-reflections" in OS.get_cmdline_user_args() or DisplayServer.get_name()=="headless":
 		return
 	if not reflection:
@@ -358,8 +318,8 @@ func local_environment(center:Vector3,span:float) -> void:
 func region_changed(box:=AABB()) -> void:
 	if rays and box.has_volume():
 		rays.invalidate(box)
-	if history and box.has_volume():
-		history.reject(box.grow(.5))
+	if optics and box.has_volume():
+		optics.invalidate_region(box)
 	# Geometry writes fresh depth and motion vectors. Keep unrelated screen history alive.
 	region_updates+=1
 	reflection_dirty=true
@@ -370,6 +330,8 @@ func invalidate() -> void:
 		return
 	if history:
 		history.reject()
+	if optics:
+		optics.invalidate()
 	reset = 2
 	viewport.use_taa = false
 	env.volumetric_fog_temporal_reprojection_enabled = false
@@ -446,7 +408,7 @@ func advance_weather(dt:float) -> void:
 		clouds.visible=climate.z>.001 and env.background_mode==Environment.BG_SKY
 		clouds.material_override.set_shader_parameter("cover",climate.z)
 	var daylight:=clampf(sin((time-6.)*PI/12.),0,1)
-	sun.light_energy=1.34*daylight*(1.-.59*climate.z)
+	sun.light_energy=1.34*daylight*(1. if fortress else 1.-.59*climate.z)
 	sky.prepare(sun.transform.basis.z,daylight,climate.z)
 	for id in bound.keys():
 		var mat=bound[id].get_ref()
@@ -481,7 +443,7 @@ func tick(span:float) -> void:
 	if clouds:
 		var height:=eye.origin.y+36. if fortress else cloud_level
 		clouds.position=Vector3(eye.origin.x,height,eye.origin.z)
-		clouds.visible=climate.z>.001 and env.background_mode==Environment.BG_SKY and env.fog_enabled
+		clouds.visible=climate.z>.001 and env.background_mode==Environment.BG_SKY and (fortress or env.fog_enabled)
 	var turn := eye.basis.z.dot(last.basis.z)
 	if eye.origin.distance_to(last.origin)>maxf(3,span*.4):
 		invalidate()
@@ -489,13 +451,12 @@ func tick(span:float) -> void:
 		reset -= 1
 		if not reset:
 			viewport.use_taa = true
-			env.ssr_enabled = screenspace_reflections
+			env.ssr_enabled = not fortress and screenspace_reflections
 			env.volumetric_fog_temporal_reprojection_enabled = true
 	if history:
 		if turn<.93:
 			history.reject()
-		var weight:=.24 if env.background_mode==Environment.BG_SKY and camera.projection==Camera3D.PROJECTION_PERSPECTIVE and not automatic else 0.
-		history.update(camera,env.tonemap_exposure,weight*smoothstep(.93,.999,turn),fortress and not automatic and camera.projection==Camera3D.PROJECTION_PERSPECTIVE)
+		history.update(not automatic)
 	frames+=1
 	history_frames+=int(high and not viewport.use_taa)
 	last=eye

@@ -150,17 +150,21 @@ class Surface:
 		return result
 
 
-func add_to(section: Node3D, key: Vector3i, terrain) -> void:
+func add_to(section: Node3D, key: Vector3i, terrain, quadrant: int) -> void:
 	var cells: PackedInt32Array = terrain.blocks[key]
 	for hot: bool in [false, true]:
 		var surface := Surface.new(key.z, hot)
-		for i in cells.size():
+		for local in 64:
+			var i := (quadrant&1)*8+(quadrant>>1)*128+(local&7)+(local>>3)*16
 			if surface.matches(cells[i]):
 				surface.add_tile(terrain, Vector2i(key.x * 16 + i % 16, key.y * 16 + (i >> 4)))
 		if surface.points.is_empty():
 			continue
 		var node := MeshInstance3D.new()
 		node.mesh = surface.mesh()
+		if not hot:
+			section.set_meta(&"water_geometry",{"key":"water/%d" % node.get_instance_id(),"vertices":surface.points,
+				"indices":surface.indices,"flags":0})
 		node.material_override = lava if hot else water
 		node.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 		section.add_child(node)

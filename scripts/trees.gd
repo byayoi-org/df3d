@@ -9,24 +9,24 @@ const CAP_FLOOR := 14
 # the smaller structures inside a single DF tile are artistic approximations.
 # Label, bark/stipe pigment, diameter %, crown mesh, optional cap pigment.
 const SPECIES := {
-	"": ["", "785f46", 100, "leaves"],
-	"OAK": ["橡树", "64513d", 119, "leaves"],
-	"ASH": ["白蜡树", "968573", 99, "leaves"],
-	"ALDER": ["桤木", "715949", 93, "leaves"],
-	"BIRCH": ["桦树", "ddd3c1", 81, "leaves"],
-	"MAPLE": ["枫树", "8c7157", 101, "leaves"],
-	"WALNUT": ["胡桃树", "594138", 108, "leaves"],
-	"CHESTNUT": ["栗树", "614a39", 114, "leaves"],
+	"": ["", "785f46", 100, "roundleaf"],
+	"OAK": ["橡树", "64513d", 119, "roundleaf"],
+	"ASH": ["白蜡树", "968573", 99, "roundleaf"],
+	"ALDER": ["桤木", "715949", 93, "roundleaf"],
+	"BIRCH": ["桦树", "ddd3c1", 81, "roundleaf"],
+	"MAPLE": ["枫树", "8c7157", 101, "roundleaf"],
+	"WALNUT": ["胡桃树", "594138", 108, "roundleaf"],
+	"CHESTNUT": ["栗树", "614a39", 114, "roundleaf"],
 	"APPLE": ["苹果树", "795041", 91, "orchard"],
-	"PEAR": ["梨树", "948269", 98, "leaves"],
-	"SAND_PEAR": ["砂梨树", "88684c", 92, "leaves"],
+	"PEAR": ["梨树", "948269", 98, "roundleaf"],
+	"SAND_PEAR": ["砂梨树", "88684c", 92, "roundleaf"],
 	"CHERRY": ["樱桃树", "854e40", 88, "orchard"],
 	"APRICOT": ["杏树", "785343", 86, "orchard"],
 	"PEACH": ["桃树", "76534b", 83, "orchard"],
 	"PLUM": ["李树", "593f36", 87, "orchard"],
 	"PERSIMMON": ["柿树", "50453a", 99, "orchard"],
 	"ALMOND": ["扁桃树", "816454", 94, "orchard"],
-	"PECAN": ["碧根果树", "796c5c", 110, "leaves"],
+	"PECAN": ["碧根果树", "796c5c", 110, "roundleaf"],
 	"HAZEL": ["榛树", "91755c", 82, "roundleaf"],
 	"BAYBERRY": ["杨梅树", "655048", 86, "roundleaf"],
 	"PINE": ["松树", "925133", 90, "needles"],
@@ -35,7 +35,7 @@ const SPECIES := {
 	"WILLOW": ["柳树", "655a3f", 109, "catkins"],
 	"GINKGO": ["银杏", "98836a", 104, "fans"],
 	"FEATHER": ["羽木", "ded3b6", 78, "plumes"],
-	"HIGHWOOD": ["高木", "68402f", 124, "leaves"],
+	"HIGHWOOD": ["高木", "68402f", 124, "roundleaf"],
 	"GLUMPRONG": ["暗枝木", "472d52", 93, "thorns"],
 	"PALM": ["棕榈", "a17d52", 83, "fronds"],
 	"DATE_PALM": ["海枣", "997050", 86, "fronds"],
@@ -46,10 +46,10 @@ const SPECIES := {
 	"CASHEW": ["腰果树", "805142", 101, "roundleaf"],
 	"COFFEE": ["咖啡树", "725a42", 74, "citrus"],
 	"TEA": ["茶树", "84725d", 78, "citrus"],
-	"DURIAN": ["榴莲树", "655344", 118, "leaves"],
+	"DURIAN": ["榴莲树", "655344", 118, "roundleaf"],
 	"GUAVA": ["番石榴树", "ab8260", 82, "roundleaf"],
-	"PARADISE_NUT": ["天堂坚果树", "6e5036", 121, "leaves"],
-	"RAMBUTAN": ["红毛丹树", "733e32", 103, "leaves"],
+	"PARADISE_NUT": ["天堂坚果树", "6e5036", 121, "roundleaf"],
+	"RAMBUTAN": ["红毛丹树", "733e32", 103, "roundleaf"],
 	"AVOCADO": ["牛油果树", "5f503b", 96, "roundleaf"],
 	"LIME": ["青柠树", "746041", 87, "citrus"],
 	"POMELO": ["柚树", "736349", 97, "citrus"],
@@ -61,18 +61,18 @@ const SPECIES := {
 	"DESERT_LIME": ["沙漠青柠树", "997c54", 81, "citrus"],
 	"KUMQUAT": ["金橘树", "786240", 76, "citrus"],
 	"CUSTARD_APPLE": ["番荔枝树", "8b7757", 89, "roundleaf"],
-	"LYCHEE": ["荔枝树", "88574c", 105, "leaves"],
-	"MACADAMIA": ["澳洲坚果树", "85644c", 102, "leaves"],
-	"OLIVE": ["橄榄树", "9a9482", 112, "leaves"],
+	"LYCHEE": ["荔枝树", "88574c", 105, "roundleaf"],
+	"MACADAMIA": ["澳洲坚果树", "85644c", 102, "roundleaf"],
+	"OLIVE": ["橄榄树", "9a9482", 112, "roundleaf"],
 	"POMEGRANATE": ["石榴树", "755539", 81, "orchard"],
 	"CANDLENUT": ["石栗树", "796c5e", 113, "roundleaf"],
-	"MANGO": ["芒果树", "765745", 111, "leaves"],
+	"MANGO": ["芒果树", "765745", 111, "roundleaf"],
 	"RUBBER": ["橡胶树", "9f9281", 100, "roundleaf"],
 	"CACAO": ["可可树", "685444", 84, "roundleaf"],
-	"MANGROVE": ["红树", "6a4b39", 110, "leaves"],
-	"ACACIA": ["金合欢", "86563e", 98, "leaves"],
-	"KAPOK": ["木棉", "91836c", 116, "leaves"],
-	"MAHOGANY": ["桃花心木", "69382c", 115, "leaves"],
+	"MANGROVE": ["红树", "6a4b39", 110, "roundleaf"],
+	"ACACIA": ["金合欢", "86563e", 98, "roundleaf"],
+	"KAPOK": ["木棉", "91836c", 116, "roundleaf"],
+	"MAHOGANY": ["桃花心木", "69382c", 115, "roundleaf"],
 	"SAGUARO": ["巨柱仙人掌", "56814c", 112, ""],
 	"BLOOD_THORN": ["血棘", "992433", 84, "thorns"],
 	"FUNGIWOOD": ["菌木", "edbd51", 116, "shelves", "d98b2d"],
@@ -216,7 +216,7 @@ static func shoot(batch, start: Vector3, end: Vector3, girth: float, style: Dict
 			BARK, -1, 1, style.slot)
 
 
-func crown(batch, p: Vector3, shape: String, style: Dictionary, seed_n: int, distant: bool, overlay: bool) -> void:
+func crown(batch, p: Vector3, shape: String, style: Dictionary, seed_n: int, _distant: bool, overlay: bool) -> void:
 	var key: String = style.crown
 	if not key:
 		return
@@ -225,13 +225,6 @@ func crown(batch, p: Vector3, shape: String, style: Dictionary, seed_n: int, dis
 	var variation := (seed_n % 101) / 100.0
 	var shade := .91 + variation * .18
 	var width := (1.02 if shape == "BRANCH" else 1.16) + variation * .22
-	if key == "leaves":
-		if spray:
-			var warm: int = style.warm
-			var scale := Vector3(width, .76 + .004 * warm, width)
-			batch.put("far_leaves" if distant else "leaves", p, scale, warm, 0, shade, 1, turn)
-			batch.put("far_leaf_stems" if distant else "leaf_stems", p, scale, BARK, -1, 1, style.slot, turn)
-		return
 	# Procedural crowns have their own mesh LODs. The persistent base
 	# section owns them at both distances, never the fine overlay as well.
 	if overlay:
@@ -252,7 +245,7 @@ func crown(batch, p: Vector3, shape: String, style: Dictionary, seed_n: int, dis
 
 func sapling(batch, p: Vector3, code: int, seed_n: int, dead: bool) -> bool:
 	var style := profile(code, dead)
-	if not style.fungus and (dead or style.crown in ["", "leaves"]):
+	if not style.fungus and (dead or style.crown == ""):
 		return false
 	var size := (.58 + .004 * (seed_n % 101)) * (.64 if dead else 1.0)
 	var key: String = "bud_" + ("_DRY" if dead else species(code)) if style.fungus else "young_" + style.crown

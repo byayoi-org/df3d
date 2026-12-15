@@ -1,8 +1,8 @@
 extends RefCounted
 
-const Assets = preload("res://scripts/assets.gd")
+const Joinery = preload("res://scripts/buildings/joinery.gd")
 
-# Each material number is the layer in tools/prepare.py MATERIALS.
+# Each material number is the layer in tools/fortress_assets.py RECIPES.
 enum Mat {
 	ROCK,
 	DIRT,
@@ -35,82 +35,62 @@ var sizes := {}
 var tiles: Array
 var shader := ShaderMaterial.new()
 var glass := ShaderMaterial.new()
-var assets := Assets.new()
+var assets := preload("res://scripts/resident_mips.gd").new()
 var resident = preload("res://scripts/resident.gd").new()
 
 
-func load_local() -> bool:
-	var path := "res://.local/library.json"
+func load_local(fixtures) -> bool:
+	var path := "res://.local/fortress.json"
 	if not FileAccess.file_exists(path):
 		return false
 	var data = JSON.parse_string(FileAccess.get_file_as_string(path))
-	if not data is Dictionary or not data.has_all(["bytes", "models", "brushes", "tiles", "rig"]):
-		push_error("请运行 python tools/prepare.py 重建体素缓存")
+	if not data is Dictionary or not data.has_all(["bytes","recipes","tiles"]):
 		return false
 	shader.shader = preload("res://shaders/voxel.gdshader")
-	var file := FileAccess.open("res://.local/assets.bin", FileAccess.READ)
-	if not file or file.get_length() != int(data.bytes) or not load_voxels(data, file):
+	if not assets.initialize(data,shader):
 		return false
-	file.close()
-	# Place the glazing at the mid-plane of the existing voxel frame.
-	# Its opaque parts clip the pane in the scene depth buffer.
+	tiles = data.tiles
+	fixtures.prepare_grain()
+	for key in Joinery.STRUCTURE+Joinery.GOODS+["bed_carved","chair_carved","table_carved"]:
+		var model := Joinery.new()
+		model.draw(key)
+		var structural: bool = key in Joinery.STRUCTURE
+		meshes[key] = model.finish(key,shader if structural else fixtures.material)
+		if structural:
+			sizes[key] = Vector3.ONE
+	sizes.steps = Vector3(8,8,1)
+	sizes.stone = Vector3(6,7,6)
+	density("soil",Vector3i(8,2,8))
+	density("rock",Vector3i(8,8,8))
+	density("ramp",Vector3i(8,8,8))
+	density("stone",Vector3i(6,7,6))
 	glass.shader = preload("res://shaders/window.gdshader")
 	var pane := QuadMesh.new()
 	pane.size = Vector2(.992,.992)
 	pane.material = glass
+	pane.set_meta(&"ray_geometry",[{"key":"glass","vertices":PackedVector3Array([Vector3(-.496,-.496,0),Vector3(.496,-.496,0),
+		Vector3(.496,.496,0),Vector3(-.496,.496,0)]),"indices":PackedInt32Array([0,1,2,0,2,3]),"flags":0}])
 	meshes["glazing"] = pane
-	tiles = data.tiles
-	return assets.load_into(data, meshes, shader) and resident.initialize(data.rig, meshes)
-
-
-func load_voxels(data: Dictionary, file: FileAccess) -> bool:
-	if data.get("models", {}).is_empty() or data.get("brushes", {}).is_empty():
-		return false
-	for guid in data.models:
-		var model: Dictionary = data.models[guid]
-		var size := Vector3i(model.size[0], model.size[1], model.size[2])
-		var count := size.x * size.y * size.z
-		var vertices := int(model.vertices)
-		var indices := int(model.indices)
-		var offset := int(model.offset)
-		var length := count + 32 * vertices + 4 * indices
-		if size[size.min_axis_index()] <= 0 or vertices <= 0 or indices <= 0 or indices % 3 != 0:
-			return false
-		if offset < 0 or offset + length > file.get_length():
-			return false
-		file.seek(offset)
-		var raw := file.get_buffer(length)
-		var digest := HashingContext.new()
-		digest.start(HashingContext.HASH_SHA256)
-		digest.update(raw)
-		if raw.size() != length or digest.finish().hex_encode() != model.sha256:
-			push_error("体素数据损坏：" + guid)
-			return false
-		var arrays := []
-		arrays.resize(Mesh.ARRAY_MAX)
-		var normal_start := count + 12 * vertices
-		var uv_start := count + 24 * vertices
-		var index_start := count + 32 * vertices
-		arrays[Mesh.ARRAY_VERTEX] = raw.slice(count, normal_start).to_vector3_array()
-		arrays[Mesh.ARRAY_NORMAL] = raw.slice(normal_start, uv_start).to_vector3_array()
-		arrays[Mesh.ARRAY_TEX_UV] = raw.slice(uv_start, index_start).to_vector2_array()
-		arrays[Mesh.ARRAY_INDEX] = raw.slice(index_start).to_int32_array()
-		Assets.round_directions(arrays)
-		var mesh := ArrayMesh.new()
-		mesh.resource_name = guid
-		mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays)
-		if mesh.get_surface_count() != 1:
-			return false
-		mesh.surface_set_material(0, shader)
-		preload("res://scripts/ray_scene.gd").retain(mesh,arrays)
-		voxels[guid] = {"cells": raw.slice(0, count), "size": size, "density": model.density,
-			"blueprints": model.blueprints}
-		meshes[guid] = mesh
-		sizes[guid] = Vector3(size)
-	for key in data.brushes:
-		var guid: String = data.brushes[key]
-		if not voxels.has(guid):
-			return false
-		meshes[key] = meshes[guid]
-		sizes[key] = sizes[guid]
+	resident.initialize()
 	return true
+
+
+func density(key: String, size: Vector3i) -> void:
+	var cells := PackedByteArray()
+	for z in size.z:
+		for y in size.y:
+			for x in size.x:
+				var seam := sin(x*1.72+z*.91+y*.65)*cos(y*.74-z*.57)
+				var fill := 225.+28.*seam
+				match key:
+					"soil":
+						fill = 247.+7.*seam
+					"rock":
+						fill -= 47.*maxf(0.,cos(y*2.1+.57*seam))
+					"ramp":
+						fill = 128.+(z-y)*184.+seam*19.
+					"stone":
+						var p := (Vector3(x,y,z)+Vector3.ONE*.5)/Vector3(size)*2.-Vector3.ONE
+						fill = 128.+(1.-p.length()+.084*seam)*412.
+				cells.append(clampi(roundi(fill),0,255))
+	voxels[key] = {"size":size,"density":true,"cells":cells}

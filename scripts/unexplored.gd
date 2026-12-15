@@ -15,12 +15,10 @@ var immersive := false
 func initialize(brushes) -> void:
 	var material := ShaderMaterial.new()
 	material.shader = preload("res://shaders/unexplored.gdshader")
-	var slots: Vector4 = brushes.shader.get_shader_parameter("surface")[CAVE]
-	for channel in ["albedo", "normal"]:
-		var slot := int(slots.x if channel == "albedo" else slots.y)
-		var array: String = channel + ("2048" if slot < 128 else "1024")
-		material.set_shader_parameter(channel + "_map", brushes.shader.get_shader_parameter(array))
-		material.set_shader_parameter(channel + "_layer", slot % 128)
+	for channel in ["albedo","normal"]:
+		var source := "pigment_tail" if channel=="albedo" else "finish_tail"
+		material.set_shader_parameter(channel + "_map", brushes.shader.get_shader_parameter(source))
+		material.set_shader_parameter(channel + "_layer", CAVE)
 	cube.material = material
 
 

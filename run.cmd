@@ -5,7 +5,7 @@ cd /d "%~dp0" || exit /b 1
 if not defined GODOT for %%F in (godot.exe) do set "GODOT=%%~$PATH:F"
 if not defined GODOT for %%F in ("%~d0\godot\Godot_v4*_win64.exe") do set "GODOT=%%~fF"
 if not defined GODOT (
-    echo Set GODOT to the path of Godot 4.8, or open project.godot in the editor.
+    echo Set GODOT to the path of Godot 4.8.
     goto failed
 )
 set "NEED_HEAP="
@@ -18,14 +18,14 @@ if errorlevel 1 (
     if errorlevel 1 goto failed
     popd
 )
-powershell.exe -NoProfile -NonInteractive -Command "$dll=Get-Item '.local\bin\heap.dll' -ErrorAction SilentlyContinue; if (!$dll -or (Get-Item 'native\heap.cpp','.local\bin\gdextension_interface.h' | Where-Object LastWriteTimeUtc -gt $dll.LastWriteTimeUtc)) { exit 1 }"
+powershell.exe -NoProfile -NonInteractive -Command "$dll=Get-Item '.local\bin\heap.dll' -ErrorAction SilentlyContinue; if (!$dll -or (Get-Item 'native\heap.cpp','native\*.hpp','native\*.inc','.local\bin\gdextension_interface.h' | Where-Object LastWriteTimeUtc -gt $dll.LastWriteTimeUtc)) { exit 1 }"
 if errorlevel 1 set "NEED_HEAP=1"
 copy /y "native\heap.gdextension.in" ".local\bin\heap.gdextension" >nul || goto failed
 set "NEED_READER="
 set "NEED_VOXEL="
 powershell.exe -NoProfile -NonInteractive -Command "$exe=Get-Item '.local\reader.exe' -ErrorAction SilentlyContinue; if (!$exe -or (Get-ChildItem native -Include reader.cpp,*.hpp,*.inc -Recurse | Where-Object LastWriteTimeUtc -gt $exe.LastWriteTimeUtc)) { exit 1 }"
 if errorlevel 1 set "NEED_READER=1"
-powershell.exe -NoProfile -NonInteractive -Command "$exe=Get-Item '.local\bin\voxel.exe' -ErrorAction SilentlyContinue; if (!$exe -or (Get-ChildItem 'native\voxel*' | Where-Object LastWriteTimeUtc -gt $exe.LastWriteTimeUtc)) { exit 1 }"
+powershell.exe -NoProfile -NonInteractive -Command "$exe=Get-Item '.local\bin\voxel.exe' -ErrorAction SilentlyContinue; if (!$exe -or (Get-Item 'native\voxel.cpp','native\*.hpp' | Where-Object LastWriteTimeUtc -gt $exe.LastWriteTimeUtc)) { exit 1 }"
 if errorlevel 1 set "NEED_VOXEL=1"
 if not defined NEED_HEAP if not defined NEED_READER if not defined NEED_VOXEL goto built
 
@@ -45,7 +45,7 @@ set "OLD_PATH=%PATH%"
 for %%F in ("%CXX%") do set "PATH=%%~dpF;%PATH%"
 if not defined NEED_HEAP goto voxel
 set "OUTPUT=.local\heap.%RANDOM%.dll"
-"%CXX%" -std=c++20 -O2 -shared -static -s -I.local\bin native\heap.cpp -o "%OUTPUT%"
+"%CXX%" -std=c++20 -O3 -pthread -shared -static -s -I.local\bin native\heap.cpp -o "%OUTPUT%"
 if errorlevel 1 goto failed
 move /y "%OUTPUT%" ".local\bin\heap.dll" >nul || goto failed
 :voxel
@@ -67,23 +67,16 @@ move /y "%OUTPUT%" ".local\reader.exe" >nul || (
 )
 :built
 if defined OLD_PATH set "PATH=%OLD_PATH%"
-powershell.exe -NoProfile -NonInteractive -Command "foreach ($name in 'fortress_rays','history') { $shader=Get-ChildItem ('.godot\imported\'+$name+'.glsl-*.res') -ErrorAction SilentlyContinue | Select-Object -First 1; if (!$shader -or $shader.LastWriteTimeUtc -lt (Get-Item ('shaders\'+$name+'.glsl')).LastWriteTimeUtc) { exit 1 } }"
+powershell.exe -NoProfile -NonInteractive -Command "foreach ($name in 'fortress_rays','fortress_optics','fortress_depth','scatter','history') { $shader=Get-ChildItem ('.godot\imported\'+$name+'.glsl-*.res') -ErrorAction SilentlyContinue | Select-Object -First 1; if (!$shader -or $shader.LastWriteTimeUtc -lt (Get-Item ('shaders\'+$name+'.glsl')).LastWriteTimeUtc) { exit 1 } }"
 if errorlevel 1 (
     "%GODOT%" --headless --path "%CD%" --import --quiet
     if errorlevel 1 goto failed
 )
-if /i "%~1"=="-BuildOnly" exit /b 0
-
-:launch
-if exist ".local\library.json" if exist ".local\assets.bin" goto godot
-if not defined ENSHROUDED_DIR (
-    echo Missing or outdated voxel cache. Set ENSHROUDED_DIR and DFCN_DIR. See README.md.
-    goto failed
-)
 if not defined DFCN_DIR set "DFCN_DIR=%~dp0..\dfcn"
 if not defined PYTHON set "PYTHON=python"
-"%PYTHON%" tools\prepare.py
+"%PYTHON%" tools\fortress_assets.py
 if errorlevel 1 goto failed
+if /i "%~1"=="-BuildOnly" exit /b 0
 
 :godot
 "%GODOT%" --path "%CD%" %*

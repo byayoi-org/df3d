@@ -19,6 +19,8 @@ func build(key: String, material: ShaderMaterial, cut := 0) -> ArrayMesh:
 		headwear(kind.trim_prefix("ITEM_HELM_"),layer)
 	elif kind.begins_with("ITEM_SHOES_") or kind == "foot":
 		foot(kind.trim_prefix("ITEM_SHOES_"),side,upper)
+	elif kind=="hand":
+		hand(side)
 	elif kind == "arms" or kind.begins_with("ITEM_GLOVES_"):
 		for s in [-1,1]:
 			if side == 0 or side == s:
@@ -68,10 +70,24 @@ func torso(kind: String, lower: int, layer: int) -> void:
 			[1430,212+pad,148+pad,-36],[1489,180+pad,115+pad,-45]],CLOTH)
 
 
+func hand(s: int) -> void:
+	joint = shoulder(s)+2
+	cord([Vector4(505*s,1064,-82,32),Vector4(530*s,1025,-79,34),
+		Vector4(557*s,986,-76,31),Vector4(572*s,974,-76,22)],CLOTH,18,1.64)
+	for finger in 5:
+		for j in 3:
+			joint = shoulder(s)+3+3*finger+j
+			var a := digit(s,finger,j)
+			var b := digit(s,finger,j+1)
+			var r := (15. if finger==0 else 12.)-j*1.25
+			cord([Vector4(a.x,a.y,a.z,r),Vector4(b.x,b.y,b.z,r-1.)],CLOTH,9)
+			bead(b,Vector3.ONE*(r-.6),CLOTH,8)
+
+
 func arm(s: int, kind: String, upper: int, layer: int) -> void:
-	joint = 40 if s < 0 else 70
+	joint = shoulder(s)
 	if kind.begins_with("ITEM_GLOVES_"):
-		joint += 2
+		joint += 1
 		var start := 394 if upper > 0 else 487
 		var y := 1182 if upper > 0 else 1080
 		var z := -111 if upper > 0 else -87
@@ -93,7 +109,7 @@ func arm(s: int, kind: String, upper: int, layer: int) -> void:
 		cord(points,CLOTH,22)
 		cord([Vector4(333*s,1262,-110,69+pad),Vector4(348*s,1241,-114,69+pad)],SEAM,22)
 		return
-	second = joint+2
+	second = joint+1
 	points.append_array([Vector4(366*s,1210,-112,59+pad),Vector4(389*s,1185,-110,66+pad),
 		Vector4(432*s,1140,-99,62+pad),Vector4(468*s,1103,-89,60+pad),Vector4(482*s,1081,-85,57+pad),
 		Vector4(510*s,1055,-82,48+pad),
@@ -101,7 +117,7 @@ func arm(s: int, kind: String, upper: int, layer: int) -> void:
 	cord(points,SKIN if bare else CLOTH,22)
 	second = -1
 	if not bare:
-		joint += 2
+		joint += 1
 		cord([Vector4(473*s,1099,-87,69),Vector4(482*s,1089,-85,72),
 			Vector4(508*s,1059,-82,70),Vector4(524*s,1040,-79,69),
 			Vector4(527*s,1036,-78,50)],SEAM,28)

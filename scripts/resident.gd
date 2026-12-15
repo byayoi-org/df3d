@@ -3,43 +3,47 @@ extends RefCounted
 const Wardrobe = preload("res://scripts/wardrobe.gd")
 const Accessory = preload("res://scripts/accessory.gd")
 const Embroidery = preload("res://scripts/embroidery.gd")
-const ARM_ROTATIONS := {40: 22.0, 70: -22.0}
+const ARM_ROTATIONS := {13: 22.0, 31: -22.0}
 const CHILD := 103
 const BABY := 104
 var trim_material := ShaderMaterial.new()
 var trim_meshes := {}
 var skin := Skin.new()
 var rest: Array[Transform3D] = []
-var rig: Dictionary
-var meshes: Dictionary
+var parents := PackedInt32Array()
+var names := PackedStringArray()
 
 
-func set_toon(enabled: bool) -> void:
-	trim_material.shader = preload("res://shaders/resident_toon.gdshader") if enabled else preload("res://shaders/resident_trim.gdshader")
+func bone(label: String, parent: int, pivot: Vector3) -> void:
+	var absolute := Transform3D(Basis.IDENTITY,pivot*.001)
+	skin.add_bind(rest.size(),absolute.inverse())
+	rest.append(skin.get_bind_pose(parent)*absolute if parent>=0 else absolute)
+	parents.append(parent)
+	names.append(label)
 
 
-func initialize(data: Dictionary, library: Dictionary) -> bool:
-	set_toon(false)
-	rig = data
-	meshes = library
-	var count: int = rig.parents.size()
-	if rig.binds.size() != count or rig.names.size() != count:
-		return false
-	for index in count:
-		var rows: Array = rig.binds[index]
-		var axes: Array[Vector3] = []
-		for row in rows:
-			axes.append(Vector3(row[0], row[1], row[2]))
-		var inverse_bind := Transform3D(axes[0], axes[1], axes[2], axes[3])
-		var parent := int(rig.parents[index])
-		if parent >= index or parent < -1 or not inverse_bind.is_finite() or inverse_bind.basis.determinant() == 0:
-			return false
-		skin.add_bind(index, inverse_bind)
-		var relative := inverse_bind.affine_inverse()
-		if parent >= 0:
-			relative = skin.get_bind_pose(parent) * relative
-		rest.append(relative)
-	return true
+func initialize() -> void:
+	trim_material.shader = preload("res://shaders/resident_trim.gdshader")
+	bone("root",-1,Vector3.ZERO)
+	bone("pelvis",0,Vector3(0,963,-15))
+	for s in [-1,1]:
+		var side := "left_" if s<0 else "right_"
+		bone(side+"hip",1,Vector3(101*s,913,-16))
+		bone(side+"knee",rest.size()-1,Vector3(152*s,528,-15))
+		bone(side+"ankle",rest.size()-1,Vector3(152*s,115,-65))
+		bone(side+"toe",rest.size()-1,Vector3(152*s,37,83))
+	bone("spine",1,Vector3(0,1070,-18))
+	bone("chest",10,Vector3(0,1334,-24))
+	bone("head",11,Vector3(0,1536,-38))
+	for s in [-1,1]:
+		var side := "left_" if s<0 else "right_"
+		bone(side+"shoulder",11,Vector3(183*s,1430,-68))
+		bone(side+"elbow",rest.size()-1,Vector3(365*s,1210,-112))
+		bone(side+"wrist",rest.size()-1,Vector3(513*s,1052,-81))
+		var palm := rest.size()-1
+		for finger in 5:
+			for j in 3:
+				bone(side+"digit_%d_%d"%[finger,j],palm if j==0 else rest.size()-1,Wardrobe.digit(s,finger,j))
 
 
 func add_part(skeleton: Skeleton3D, key: String, mesh: Mesh) -> MeshInstance3D:
@@ -62,13 +66,13 @@ func turn(skeleton: Skeleton3D, bone: int, axis: Vector3, degrees: float) -> voi
 func relax(skeleton: Skeleton3D) -> void:
 	# Neutral resting pose for every resident.
 	for side in 2:
-		var offset := side*30
+		var offset := side*18
 		var sign_x := 1 if side == 0 else -1
 		var bend := 17
-		turn(skeleton, 40+offset, Vector3.BACK, 3*sign_x)
-		turn(skeleton, 40+offset, Vector3.RIGHT, bend*.36)
-		turn(skeleton, 42+offset, Vector3.RIGHT, -bend)
-		for first in [49,53,57,61]:
+		turn(skeleton, 13+offset, Vector3.BACK, 3*sign_x)
+		turn(skeleton, 13+offset, Vector3.RIGHT, bend*.36)
+		turn(skeleton, 14+offset, Vector3.RIGHT, -bend)
+		for first in [19,22,25,28]:
 			turn(skeleton, first+offset, Vector3.BACK, 9*sign_x)
 			turn(skeleton, first+offset+1, Vector3.BACK, 22*sign_x)
 			turn(skeleton, first+offset+2, Vector3.BACK, 14*sign_x)
@@ -232,9 +236,7 @@ func dress(skeleton: Skeleton3D, look: Dictionary, complexion: Vector4) -> void:
 	for side in [-1,1]:
 		if not feet.has(side):
 			part(skeleton,"foot_%s"%side,"foot|0|0|0|%d"%side).set_instance_shader_parameter("skin_tone",complexion)
-		var hand := add_part(skeleton,"hand_%s"%side,meshes.hands)
-		hand.material_override = trim_material
-		hand.set_instance_shader_parameter("hand",float(side))
+		var hand := part(skeleton,"hand_%s"%side,"hand|0|0|0|%d"%side)
 		if hands.has(side):
 			cloth(hand,hands[side])
 		else:
@@ -246,8 +248,8 @@ func make(short_body: bool, look := {}) -> Node3D:
 	var skeleton := Skeleton3D.new()
 	figure.add_child(skeleton)
 	for index in rest.size():
-		skeleton.add_bone("joint_%08x" % int(rig.names[index]))
-		skeleton.set_bone_parent(index, int(rig.parents[index]))
+		skeleton.add_bone(names[index])
+		skeleton.set_bone_parent(index, parents[index])
 		skeleton.set_bone_rest(index, rest[index])
 	skeleton.reset_bone_poses()
 	for index in ARM_ROTATIONS:
@@ -266,13 +268,13 @@ func make(short_body: bool, look := {}) -> Node3D:
 	var depth := (.34 if short_body else .314)*pow(bulk,.20)
 	skeleton.scale = Vector3(width*(1.+fit*.047),minf(.335,tall),depth)*growth
 	skeleton.set_bone_pose_scale(10,Vector3(1.07 if short_body else 1.0,1,1))
-	var lift := skin.get_bind_pose(skeleton.get_bone_parent(17)).basis * Vector3.UP
-	skeleton.set_bone_pose_position(17,rest[17].origin+lift.normalized()*.055)
+	var lift := skin.get_bind_pose(skeleton.get_bone_parent(12)).basis * Vector3.UP
+	skeleton.set_bone_pose_position(12,rest[12].origin+lift.normalized()*.055)
 	var head_size := Vector3(1.65,1.19,1.22) if short_body else Vector3(1.29,1.23,1.20)
 	if look.has("contour"):
 		head_size.x *= look.contour[5]*.01
 		head_size.y *= look.contour[4]*.01
-	skeleton.set_bone_pose_scale(17,head_size*(1.0+.35*(1-growth)))
+	skeleton.set_bone_pose_scale(12,head_size*(1.0+.35*(1-growth)))
 	relax(skeleton)
 	var complexion := tint(look.get("skin",-1))
 	head(skeleton,look,complexion)
@@ -302,13 +304,13 @@ func stride(actor: Dictionary, distance: float, dt: float, lod_distance: float) 
 	actor.pose_age = 0.0
 	if not actor.has("neutral"):
 		actor.neutral = {}
-		for joint in [2,3,4,6,7,8,40,42,70,72]:
+		for joint in [2,3,4,6,7,8,13,14,31,32]:
 			actor.neutral[joint] = rig_node.get_bone_pose_rotation(joint)
 	for joint in actor.neutral:
 		rig_node.set_bone_pose_rotation(joint,actor.neutral[joint])
 	for side in 2:
 		var hip := 2+4*side
-		var shoulder := 40+30*side
+		var shoulder := 13+18*side
 		var a := phase+PI*side
 		var swing := sin(a)
 		var bend := maxf(0.0,cos(a))
@@ -318,5 +320,5 @@ func stride(actor: Dictionary, distance: float, dt: float, lod_distance: float) 
 		turn(rig_node,hip+1,Vector3.RIGHT,knee)
 		turn(rig_node,hip+2,Vector3.RIGHT,-thigh-knee+6*bend*weight)
 		turn(rig_node,shoulder,Vector3.RIGHT,17*swing*weight)
-		turn(rig_node,shoulder+2,Vector3.RIGHT,-8*bend*weight)
+		turn(rig_node,shoulder+1,Vector3.RIGHT,-8*bend*weight)
 	rig_node.position.y = rig_node.scale.y*(.008-.036*sin(phase)*sin(phase)*weight)

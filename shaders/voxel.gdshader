@@ -5,50 +5,45 @@ render_mode specular_schlick_ggx;
 #include "res://shaders/df_material.gdshaderinc"
 #include "res://shaders/engravings.gdshaderinc"
 
-// Each sampler contains only layers of the original dimensions and BC format.
-uniform sampler2DArray albedo2048 : source_color, filter_linear_mipmap_anisotropic, repeat_enable;
-uniform sampler2DArray albedo1024 : source_color, filter_linear_mipmap_anisotropic, repeat_enable;
-uniform sampler2DArray normal2048 : filter_linear_mipmap_anisotropic, repeat_enable;
-uniform sampler2DArray normal1024 : filter_linear_mipmap_anisotropic, repeat_enable;
-uniform sampler2DArray scalar2048 : filter_linear_mipmap_anisotropic, repeat_enable;
-uniform sampler2DArray scalar1024 : filter_linear_mipmap_anisotropic, repeat_enable;
-uniform sampler2DArray scalar512 : filter_linear_mipmap_anisotropic, repeat_enable;
-uniform sampler2DArray scalar256 : filter_linear_mipmap_anisotropic, repeat_enable;
-uniform sampler2DArray scalar16 : filter_linear_mipmap, repeat_enable;
-uniform sampler2DArray emissive2048 : source_color, filter_linear_mipmap, repeat_enable;
-uniform sampler2DArray emissive1024 : source_color, filter_linear_mipmap, repeat_enable;
-uniform vec4 surface[23];
-uniform vec4 extra[23];
+uniform sampler2DArray pigment_tail : source_color, filter_linear_mipmap_anisotropic, repeat_enable;
+uniform sampler2DArray orientation_tail : filter_linear_mipmap_anisotropic, repeat_enable;
+uniform sampler2DArray orientation_pages : filter_linear, repeat_disable;
+uniform sampler2DArray finish_tail : filter_linear_mipmap_anisotropic, repeat_enable;
+uniform sampler2DArray pigment_pages : source_color, filter_linear, repeat_disable;
+uniform sampler2DArray finish_pages : filter_linear, repeat_disable;
+uniform sampler2D material_pages : filter_nearest, repeat_disable;
+uniform float relief[23];
 uniform float ambient_scale = .5;
 uniform bool continuous = false;
+instance uniform float lod_coverage = 1.;
 // Signed focal length in render pixels. The same eye drives shadow passes.
 uniform vec4 bevel_view = vec4(0.0);
-uniform sampler2D bark_albedo : source_color, filter_linear_mipmap_anisotropic, repeat_enable;
-uniform sampler2D bark_normal : hint_normal, filter_linear_mipmap_anisotropic, repeat_enable;
-uniform sampler2D bark_material : filter_linear_mipmap_anisotropic, repeat_enable;
 // RGB is sRGB pigment. A selects bark (1), fibrous stipe (2) or cap (3).
 uniform vec4 tree_paint[128];
 uniform sampler2D tree_grain : filter_linear_mipmap, repeat_enable;
 varying vec4 wood_paint;
-uniform sampler2D displacement_bytes : filter_nearest, repeat_disable;
-uniform vec4 displacement_slots[46];
-uniform vec2 displacement_factors[46];
 varying vec3 pos;
 varying vec4 face;
 varying vec4 df_finish;
 varying vec3 norm;
 
-varying vec4 layer_weights[12];
+varying vec4 layer_weights[5];
+varying vec4 specials;
+varying flat vec2 active_layers;
 uniform bool visual_displacement = true;
 
 uniform bool multiscale = true;
 
-float scalar_layer(float index, vec2 uv, vec2 dx, vec2 dy) {
-	if (index < 128.0) { return textureGrad(scalar2048,vec3(uv,index),dx,dy).r; }
-	if (index < 256.0) { return textureGrad(scalar1024,vec3(uv,index-128.0),dx,dy).r; }
-	if (index < 384.0) { return textureGrad(scalar512,vec3(uv,index-256.0),dx,dy).r; }
-	if (index < 512.0) { return textureGrad(scalar256,vec3(uv,index-384.0),dx,dy).r; }
-	return textureGrad(scalar16,vec3(uv,index-512.0),dx,dy).r;
+// Up to nine real layers per projection. Interpolate only their weights.
+// The flat bit sets give both corners of a shared edge the same lookup.
+int palette_index(int mask, int layer) {
+	int before = mask & ((1 << layer) - 1);
+	int index = 0;
+	while (before != 0) {
+		before &= before-1;
+		index++;
+	}
+	return index;
 }
 
 struct SampleSet {
@@ -58,18 +53,33 @@ struct SampleSet {
 	float occ;
 };
 
-// All four channels use the same tangent frame, coordinates and gradients.
-// In the distance sample one broader layer, with overlap only in transition.
-SampleSet sample_set(vec4 ids, vec2 uv, vec2 du, vec2 dv) {
-	SampleSet s;
-	s.base = ids.x < 128.0 ? textureGrad(albedo2048,vec3(uv,ids.x),du,dv).rgb : textureGrad(albedo1024,vec3(uv,ids.x-128.0),du,dv).rgb;
-	s.rg = ids.y < 128.0 ? textureGrad(normal2048,vec3(uv,ids.y),du,dv).rg : textureGrad(normal1024,vec3(uv,ids.y-128.0),du,dv).rg;
-	s.rough = scalar_layer(ids.z,uv,du,dv);
-	s.occ = scalar_layer(ids.w,uv,du,dv);
-	return s;
+SampleSet sample_set(int layer, vec2 uv, vec2 du, vec2 dv) {
+	float level = max(0.,log2(max(length(du),length(dv))*1024.+.00001));
+	vec4 pigment = vec4(0.);
+	vec4 finish = vec4(0.);
+	float remaining = 1.;
+	for (int i = int(floor(level)); i < 3; i++) {
+		int size = 8 >> i;
+		vec2 page = fract(uv)*float(size);
+		int offset = i == 0 ? 0 : (i == 1 ? 64 : 80);
+		vec2 entry = texelFetch(material_pages,ivec2(offset+int(page.x)+size*int(page.y),layer),0).rg;
+		int slot = int(entry.x)-1;
+		if (slot < 0) { continue; }
+		vec3 address = vec3((fract(page)*128.+4.)/136.,float(slot));
+		float amount = entry.y*min(remaining,clamp(float(i+1)-level,0.,1.));
+		pigment += amount*textureLod(pigment_pages,address,0.);
+		finish += amount*vec4(textureLod(orientation_pages,address,0.).rg,textureLod(finish_pages,address,0.).rg);
+		remaining -= amount;
+		if (remaining <= .001) { break; }
+	}
+	if (remaining>.001) {
+		pigment += remaining*textureGrad(pigment_tail,vec3(uv,float(layer)),du,dv);
+		finish += remaining*vec4(textureGrad(orientation_tail,vec3(uv,float(layer)),du,dv).rg,textureGrad(finish_tail,vec3(uv,float(layer)),du,dv).rg);
+	}
+	return SampleSet(pigment.rgb, finish.rg, finish.b, finish.a);
 }
 
-SampleSet terrain_set(vec4 ids, vec2 uv, vec2 du, vec2 dv, float fade) {
+SampleSet terrain_set(int ids, vec2 uv, vec2 du, vec2 dv, float fade) {
 	if (fade <= 0.0) { return sample_set(ids,uv,du,dv); }
 	SampleSet far_set = sample_set(ids,uv*.237+vec2(.32,.77),du*.237,dv*.237);
 	far_set.rg = mix(vec2(.5),far_set.rg,.46);
@@ -103,6 +113,8 @@ void vertex() {
 	pos = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz;
 	norm = normalize(transpose(inverse(mat3(MODEL_MATRIX))) * NORMAL);
 	face = vec4(mod(INSTANCE_CUSTOM.xy,32.0), INSTANCE_CUSTOM.zw);
+	specials = vec4(0.);
+	active_layers = continuous ? CUSTOM1.xy : vec2(0.);
 	df_finish = vec4(0.0);
 	wood_paint = vec4(0.0);
 	// The two mesh paths have no vertex paint. Use Godot's reserved colour
@@ -112,7 +124,7 @@ void vertex() {
 		face = vec4(0.0);
 		int treatment = int(CUSTOM0.w) >> 16;
 		UV = vec2(float(treatment & 3), float((treatment >> 2) & 1));
-		for (int group = 0; group < 12; group++) { layer_weights[group] = vec4(0.0); }
+		for (int group = 0; group < 5; group++) { layer_weights[group] = vec4(0.0); }
 		vec2 secondary = vec2(int(CUSTOM0.w) & 255, (int(CUSTOM0.w) >> 8) & 255) / 256.0;
 		vec3 weights = vec3(1.0 - secondary.x - secondary.y, secondary);
 		float horizontal = smoothstep(.36,.94,abs(norm.y));
@@ -131,32 +143,26 @@ void vertex() {
 				df_finish += vec4(raw.rgb, df_roughness(family)) * w;
 				face += df_pattern_weights(family) * w;
 				style_factors.w += w;
-				// Both wood projections share slot 15. Reuse the spare side
-				// weight for host rock without adding another varying.
-				if (df_rock(family)) { layer_weights[9].w += w; }
+				if (df_rock(family)) { specials.w += w; }
 			} else {
 				style_factors.xyz += vec3(float(tint == 6), float(tint == 2), float((key >> 14) & 15)/15.0) * weights[i];
 			}
 			for (int axis = 0; axis < 2; axis++) {
 				int id = (key >> (axis*5)) & 31;
 				float w = weights[i] * (axis == 0 ? horizontal : 1.0-horizontal);
-				// The two spare weight components (layer 23) carry triplanar
-				// ROCK and CAVE separately from adjacent walls and floors.
-				if ((key & (1 << 18)) != 0 && (id == 0 || id == 9) && all(lessThan(surface[id],vec4(128.0)))) {
-					layer_weights[id == 0 ? 5 : 11].w += w;
+				if ((key & (1 << 18)) != 0 && (id == 0 || id == 9)) {
+					specials[id==0 ? 1 : 2] += w;
 					continue;
 				}
-				if (id == 15) { layer_weights[3].w += w; }
-				else { layer_weights[axis*6+id/4][id%4] += w; }
-				int slot = id*2 + axis;
-				vec4 record = displacement_slots[slot];
-				if (visual_displacement && record.x > 0.0 && w > 0.0) {
-					vec2 coord = fract(projected(pos * 4.0, norm, axis==1) * record.w);
-					ivec2 cell = ivec2(floor(coord * record.yz));
-					int addr = int(record.x) + cell.y * int(record.y) + cell.x;
-					float value = texelFetch(displacement_bytes, ivec2(addr % 256, addr / 256), 0).r;
-					vec2 factors = displacement_factors[slot];
-					shift += (value - factors.y) * factors.x * w * .25;
+				if (id == 15) { specials.x += w; }
+				else if (w > .0) {
+					int slot = axis*9+palette_index(int(active_layers[axis]),id);
+					layer_weights[slot/4][slot%4] += w;
+					if (visual_displacement && (key & (1<<18)) == 0 && treatment == 0) {
+						vec2 coord = projected(pos,norm,axis==1)*(id>=11 ? 1.6 : .92);
+						float height = textureLod(pigment_tail,vec3(coord,float(id)),0.).a;
+						shift += (height-.5)*relief[id]*w;
+					}
 				}
 			}
 		}
@@ -171,13 +177,23 @@ void vertex() {
 	COLOR = style_factors;
 }
 
+uniform sampler2D fort_sun_filter : filter_nearest, repeat_disable;
+
+varying vec3 sun_path;
+
 void fragment() {
+	// Complementary masks are identical in depth and opaque passes.
+	if (lod_coverage<1.) {
+		float rank = fract(52.982*fract(dot(floor(FRAGCOORD.xy),vec2(.06711056,.00583715))));
+		if ((lod_coverage>=0.) == (rank>=abs(lod_coverage))) { discard; }
+	}
+	sun_path = fort_optics ? textureLod(fort_sun_filter,SCREEN_UV,0.).rgb : vec3(1.);
 	vec4 style_factors = COLOR;
 	vec3 n = normalize(norm);
 	// Material 15 is bark on both the horizontal and vertical wood surfaces.
-	float wood = continuous ? layer_weights[3].w : float(wood_paint.a > .5);
+	float wood = continuous ? specials.x : float(wood_paint.a > .5);
 	vec4 paint = wood_paint / max(wood,.0001);
-	vec2 stone_weights = continuous ? vec2(layer_weights[5].w,layer_weights[11].w) : vec2(0.0);
+	vec2 stone_weights = continuous ? specials.yz : vec2(0.0);
 	float detail = clamp(wood + stone_weights.x + stone_weights.y,0.0,1.0);
 	if (continuous && visual_displacement) {
 		vec3 displaced = (INV_VIEW_MATRIX * vec4(VERTEX,1.0)).xyz;
@@ -189,7 +205,7 @@ void fragment() {
 	bool top = abs(n.y) + (continuous ? 0.0 : .0001) >= max(abs(n.x),abs(n.z));
 	vec3 c = vec3(0.0);
 	vec3 mapped = vec3(0.0);
-	vec3 glow = vec3(0.0);
+	
 	float rough = 0.0;
 	float occ = 0.0;
 	float metal = 0.0;
@@ -220,7 +236,7 @@ void fragment() {
 			for (int layer = 0; layer < 2; layer++) {
 				float amount = blend[plane] * stone_weights[layer];
 				if (amount < .0001) { continue; }
-				vec4 channels = surface[layer == 0 ? 0 : 9];
+				int channels = layer == 0 ? 0 : 9;
 				SampleSet stone = terrain_set(channels,coord,du,dv,far_mix);
 				c += amount * stone.base;
 				mapped += amount * normal_layer(n,u,v,stone.rg);
@@ -245,16 +261,14 @@ void fragment() {
 				spec += w * .36;
 				continue;
 			}
-			vec3 mra = textureGrad(bark_material,coord,du,dv).rgb;
-			vec2 rg = textureGrad(bark_normal,coord,du,dv).rg;
-			rg += .23 * (textureGrad(bark_normal,coord*2.7,du*2.7,dv*2.7).rg - .5);
-			vec3 bark = df_srgb(textureGrad(bark_albedo,coord,du,dv).rgb);
+			SampleSet bark_set = terrain_set(15,coord,du,dv,far_mix);
+			vec2 rg = bark_set.rg;
+			vec3 bark = df_srgb(bark_set.base);
 			float value = dot(bark,vec3(.3,.59,.11));
 			c += w * df_output(mix(paint.rgb * clamp(.16+value*2.2,.23,1.57),bark,.15));
 			mapped += w * normal_layer(n,u,v,rg);
-			metal += w * mra.r;
-			rough += w * mra.g;
-			occ += w * mra.b;
+			rough += w * bark_set.rough;
+			occ += w * bark_set.occ;
 			spec += w * .5;
 		}
 	}
@@ -262,26 +276,22 @@ void fragment() {
 		bool side = axis == 1;
 		vec3 u = side && abs(n.x)>abs(n.z) ? vec3(0,0,1) : vec3(1,0,0);
 		vec3 v = side ? vec3(0,-1,0) : vec3(0,0,1);
-		for (int layer = 0; layer < 23; layer++) {
-			float w = continuous ? layer_weights[axis*6+layer/4][layer%4] : float(top != side && layer == int(round(face[axis])));
+		int remaining = continuous ? int(active_layers[axis]) : (top != side ? (1 << int(round(face[axis]))) : 0);
+		int slot = axis*9;
+		while (remaining != 0) {
+			int bit = remaining & -remaining;
+			int layer = int(round(log2(float(bit))));
+			remaining = remaining & (remaining - 1);
+			float w = continuous ? layer_weights[slot/4][slot%4] : 1.0;
+			slot++;
 			if (w <= .0001) { continue; }
 			if (layer == 15 && (continuous || wood > .5)) { continue; }
-			vec4 channels = surface[layer];
-			vec4 other = extra[layer];
-			float freq = continuous ? displacement_slots[layer*2+axis].w : 0.0;
 			vec3 tangent = u;
-			if (side && freq>0.0 && ((abs(n.x)>abs(n.z)) != (n.z+n.x>0.0))) { tangent = -u; }
-			// Building layers start at Mat.CASTLE. Anchor the joints to the wall
-			// instead of shifting the UVs and their mip gradients with the eye.
 			bool building = layer >= 11;
-			float scale = freq>0.0 ? 4.0*freq : (building ? .49 : .30);
+			float scale = building ? 1.6 : .92;
 			vec2 coord = vec2(dot(pos,tangent), dot(pos,v)) * scale;
 			vec2 duv = vec2(dot(dx,tangent),dot(dx,v))*scale;
 			vec2 dvv = vec2(dot(dy,tangent),dot(dy,v))*scale;
-			if (!continuous && !building && !multiscale) {
-				vec3 view = mat3(INV_VIEW_MATRIX)*VIEW;
-				coord += vec2(dot(view,u),dot(view,v))*(scalar_layer(other.x,coord,duv,dvv)-.5)*.012;
-			}
 			float fade = building ? 0.0 : far_mix;
 			if (side && multiscale && continuous && !building) {
 				tangent = abs(n.x)>abs(n.z) ? vec3(0,0,sign(n.x)) : vec3(-sign(n.z),0,0);
@@ -289,7 +299,7 @@ void fragment() {
 				duv.x = dot(dx,tangent)*scale;
 				dvv.x = dot(dy,tangent)*scale;
 			}
-			SampleSet s = terrain_set(channels,coord,duv,dvv,fade);
+			SampleSet s = terrain_set(layer,coord,duv,dvv,fade);
 			vec3 base = s.base;
 			vec2 rg = s.rg;
 			// Blend the second side only along oblique natural faces.
@@ -298,7 +308,7 @@ void fragment() {
 				float blend = .5*smoothstep(.32,1.0,ratio);
 				if (blend > .001) {
 					vec3 alt = abs(n.x)>abs(n.z) ? vec3(-sign(n.z),0,0) : vec3(0,0,sign(n.x));
-					SampleSet t = terrain_set(channels,vec2(dot(pos,alt)*scale,coord.y),
+					SampleSet t = terrain_set(layer,vec2(dot(pos,alt)*scale,coord.y),
 						vec2(dot(dx,alt)*scale,duv.y),vec2(dot(dy,alt)*scale,dvv.y),fade);
 					base = mix(base,t.base,blend);
 					s.rough = mix(s.rough,t.rough,blend);
@@ -312,27 +322,22 @@ void fragment() {
 				vec2 fine = pos.xz * .76;
 				vec2 du = dx.xz * .76;
 				vec2 dv = dy.xz * .76;
-				vec2 ids = surface[4].xy;
-				vec3 litter = ids.x < 128.0 ? textureGrad(albedo2048,vec3(fine,ids.x),du,dv).rgb : textureGrad(albedo1024,vec3(fine,ids.x-128.0),du,dv).rgb;
-				vec2 blades = ids.y < 128.0 ? textureGrad(normal2048,vec3(fine,ids.y),du,dv).rg : textureGrad(normal1024,vec3(fine,ids.y-128.0),du,dv).rg;
-				base = mix(base, litter, .37*(1.0-far_mix));
-				rg = mix(rg, blades, .48*(1.0-far_mix));
+				SampleSet litter = sample_set(4,fine,du,dv);
+				base = mix(base, litter.base, .37*(1.0-far_mix));
+				rg = mix(rg, litter.rg, .48*(1.0-far_mix));
 			}
 			c += w * base;
 			mapped += w * normal_layer(n,tangent,v,rg);
 			rough += w * s.rough;
 			occ += w * s.occ;
-			metal += w * (other.y < 0.0 ? 0.0 : scalar_layer(other.y,coord,duv,dvv));
-			spec += w * (other.z < 0.0 ? .5 : scalar_layer(other.z,coord,duv,dvv));
-			if (other.w >= 0.0) {
-				glow += w * (other.w < 128.0 ? texture(emissive2048,vec3(coord,other.w)).rgb : texture(emissive1024,vec3(coord,other.w-128.0)).rgb);
-			}
+			metal += w * float(layer == 17 || layer == 18)*.96;
+			spec += w * .5;
 		}
 	}
 	NORMAL = normalize(mat3(VIEW_MATRIX)*mapped);
 	METALLIC = metal;
 	SPECULAR = spec;
-	EMISSION = glow;
+	EMISSION = vec3(0.);
 	ROUGHNESS = rough;
 	int edges = continuous ? 0 : (int(round(face.w)) >> 4) & 15;
 	float material_occ = occ;
@@ -350,7 +355,7 @@ void fragment() {
 	}
 	float coverage = continuous ? style_factors.w : float(df_finish.w >= 0.0);
 	if (!continuous && top && has_cover(int(round(face.x)),int(round(face.y)))) { coverage = 0.0; }
-	float host = continuous ? layer_weights[9].w : float(df_rock(int(round(df_finish.w)))) * coverage;
+	float host = continuous ? specials.w : float(df_rock(int(round(df_finish.w)))) * coverage;
 	float body = df_body(df_srgb(c), material_occ, length(mapped-n));
 	float rock_mask = clamp(host,0.0,1.0)*body;
 	if (coverage > .0001) {
@@ -434,7 +439,7 @@ void fragment() {
 			vec3 v = top ? vec3(0,0,1) : vec3(0,-1,0);
 			vec3 a = (.84*u-.54*v)*1.63;
 			vec3 b = (.54*u+.84*v)*1.63;
-			SampleSet fine = sample_set(surface[0],vec2(dot(pos,a),dot(pos,b)),
+			SampleSet fine = sample_set(0,vec2(dot(pos,a),dot(pos,b)),
 				vec2(dot(dx,a),dot(dx,b)),vec2(dot(dy,a),dot(dy,b)));
 			float w = close*wear;
 			tone *= clamp(1.0+.57*w*(df_srgb(fine.base)-.43),vec3(.80),vec3(1.18));
@@ -495,8 +500,11 @@ void fragment() {
 		c = mix(c,vec3(dot(c,vec3(.21,.72,.07))),.48)*(.79+.13*score+.15*smoothstep(.0,.022,inset));
 		ROUGHNESS = .88;
 	}
-	AO = occ * fortress_ao(light_field.a);
-	IRRADIANCE = fortress_ambient(light_field,n,ambient_scale);
-	RADIANCE = room_reflection(pos,normalize(mat3(INV_VIEW_MATRIX)*NORMAL),CAMERA_POSITION_WORLD,ROUGHNESS,light_field);
+	AO = occ;
+	IRRADIANCE = surface_diffuse(SCREEN_UV,fortress_ambient(light_field,n,ambient_scale));
+	RADIANCE = surface_gloss(SCREEN_UV,room_reflection(pos,normalize(mat3(INV_VIEW_MATRIX)*NORMAL),CAMERA_POSITION_WORLD,ROUGHNESS,light_field));
 	ALBEDO = c;
+	EMISSION += local_direct(SCREEN_UV,ALBEDO,METALLIC,SPECULAR,dot(NORMAL,VIEW));
 }
+
+#include "res://shaders/fortress_light.gdshaderinc"

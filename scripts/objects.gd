@@ -22,9 +22,8 @@ var piles := {}
 var emitter_pages := {}
 var page_statues := {}
 var inlays := {}
-var host_bounds := {}
+var assembled := {}
 const Batch = preload("res://scripts/batch.gd")
-const InteriorLight = preload("res://scripts/interior_light.gd")
 const Buildings = preload("res://scripts/buildings.gd")
 const MAX_HEIGHT := Buildings.MAX_HEIGHT
 const Stairs = preload("res://scripts/stairs.gd")
@@ -59,7 +58,7 @@ var object_rows := {}
 var gates := {}
 var joints := {}
 var page_joints := {}
-const DOOR_PIVOT := Vector3(-.773,0,0)
+const DOOR_PIVOT := Vector3(-.5,0,0)
 var objects_dirty := false
 var animals := preload("res://scripts/animals.gd").new()
 var fixtures := Buildings.new()
@@ -85,9 +84,11 @@ var high := 0
 
 func clear() -> void:
 	for n in root.get_children():
+		n.visible = false
 		n.queue_free()
 	actors.clear()
 	object_rows.clear()
+	assembled.clear()
 	products = Products.new()
 	pages.clear()
 	updated.clear()
@@ -149,9 +150,12 @@ func focus_piles(point: Vector3, walking: bool, selected: Variant, tracked: Dict
 			queued[page] = true
 			reschedule = true
 	var moving: bool = generation!=room_generation or pile_anchor.distance_squared_to(point)>=.25 or selected!=pile_selection
-	if not moving and (not walking or portal_revision==rooms.portals.revision):
+	if not moving and portal_revision==rooms.portals.revision:
 		return
-	portal_revision = rooms.portals.revision
+	if portal_revision!=rooms.portals.revision:
+		portal_revision = rooms.portals.revision
+		for page: Vector3i in stationary:
+			stationary[page].visible = page.z>=low and page.z<=high and rooms.portals.admits(page)
 	var recent := visible_pages
 	visible_pages = rooms.portals.visible if walking and rooms.enclosed else {}
 	if not moving:
@@ -186,7 +190,7 @@ func visibility(lo: int, hi: int) -> void:
 	low = lo
 	high = hi
 	for page: Vector3i in stationary:
-		stationary[page].visible = page.z >= lo and page.z <= hi
+		stationary[page].visible = page.z >= lo and page.z <= hi and terrain.rooms.portals.admits(page)
 	for actor in actors.values():
 		actor.node.visible = actor.target.y >= lo and actor.target.y <= hi
 
@@ -248,8 +252,6 @@ func update_unit(data: PackedByteArray, off: int) -> void:
 		a = {"node": figure, "dwarf": native_race, "race": token, "profession": profession, "look": look}
 		actors[id] = a
 	a.profession = profession
-	if not a.has("target") or a.target.y != pos.y:
-		InteriorLight.assign_storey(a.node, int(pos.y))
 	a.target = pos
 	a.node.visible = pos.y >= low and pos.y <= high
 	a.row = data.slice(off, off + 16)
@@ -309,6 +311,8 @@ func terrain_changed(block: Vector3i, withdraw: bool) -> void:
 	for i in 4:
 		var page := Vector3i(block.x*2+(i&1),block.y*2+(i>>1),block.z)
 		if pages.has(page):
+			for key in pages[page]:
+				assembled.erase(key)
 			if withdraw:
 				urgent[page] = true
 			mark(page)
@@ -328,6 +332,7 @@ func refresh_statues() -> void:
 
 func mark_hosts(keys: Array) -> void:
 	for id in keys:
+		assembled.erase(id)
 		if object_rows.has(id):
 			mark(page_for(object_rows[id]))
 
@@ -340,6 +345,7 @@ func detach(id: int) -> void:
 	if pages[page].is_empty():
 		pages.erase(page)
 	object_rows.erase(id)
+	assembled.erase(id)
 	urgent[page] = true
 	if id>=0:
 		structures.erase(id)
@@ -354,6 +360,7 @@ func receive_objects(data: PackedByteArray, patch: bool) -> void:
 		pages.clear()
 		structures.clear()
 		object_rows.clear()
+		assembled.clear()
 		indexed = false
 	var off := 0
 	while off+23 <= data.size():
@@ -364,6 +371,9 @@ func receive_objects(data: PackedByteArray, patch: bool) -> void:
 		var id := row.decode_s32(0)
 		var kind := row.slice(21,length-2).get_string_from_ascii()
 		var key := ~id if kind.begins_with("item_") else id
+		if object_rows.get(key)==row:
+			off += length
+			continue
 		detach(key)
 		var page := page_for(row)
 		object_rows[key] = row
@@ -398,7 +408,7 @@ func receive_gates(data: PackedByteArray) -> void:
 			var gate_page := Vector3i(at.x>>3,at.y>>3,at.z)
 			urgent[gate_page] = true
 			mark(gate_page)
-		terrain.rooms.invalidate(Vector3i(at.x>>4,at.y>>4,at.z))
+		terrain.rooms.fixture_changed(at,self)
 		geometry_revision += 1
 
 
@@ -429,18 +439,15 @@ func bind_joint(b, handles: Dictionary, page: Vector3i, id: int, kind: String, s
 func move_joint(part: Dictionary, closed: bool) -> void:
 	const Rays = preload("res://scripts/ray_scene.gd")
 	if stationary.has(part.page):
-		stationary[part.page].set_meta(&"joint_revision",geometry_revision+1)
+		var host: Node3D = stationary[part.page]
+		host.set_meta(&"joint_revision",int(host.get_meta(&"joint_revision",0))+1)
 	var mesh: MultiMesh = part.buffers[part.kind]
 	part.shut = closed
-	if part.kind=="door":
-		var data: Color = part.data
-		var code := -int(data.a)-1
-		data.a = float(-1-(code&~1)-int(not closed)) if code>=0 else float(int(not closed))
-		mesh.set_instance_custom_data(part.index,data)
-		Rays.hinge(mesh,part.index,not closed)
-	else:
-		mesh.set_instance_transform(part.index,part.down if closed else part.up)
-		Rays.hinge(mesh,part.index,part.down if closed else part.up)
+	var pose: Transform3D = part.frame if part.kind=="door" else part.down
+	if not closed:
+		pose = part.swing*pose
+	mesh.set_instance_transform(part.index,pose)
+	Rays.hinge(mesh,part.index,pose)
 	for mount in part.trim:
 		var attached: MultiMesh = part.buffers[mount.key]
 		var transform: Transform3D = mount.fixed if closed else part.swing*mount.fixed
@@ -451,17 +458,7 @@ func move_joint(part: Dictionary, closed: bool) -> void:
 
 
 func leaf_bounds() -> AABB:
-	if not host_bounds.has("door"):
-		var mesh: Mesh = brushes.meshes.door
-		var leaf := AABB()
-		for i in mesh.get_surface_count():
-			var surface := mesh.surface_get_material(i) as ShaderMaterial
-			if surface and surface.get_shader_parameter("is_leaf"):
-				var vertices: PackedVector3Array = mesh.surface_get_arrays(i)[Mesh.ARRAY_VERTEX]
-				for v in vertices:
-					leaf = leaf.expand(v) if leaf.has_surface() else AABB(v,Vector3.ONE*.00001)
-		host_bounds.door = leaf
-	return host_bounds.door
+	return brushes.meshes.door.get_aabb()
 
 
 func gate_hit(at: Vector3i, origin: Vector3, ray: Vector3) -> float:
@@ -556,10 +553,12 @@ func index_structures() -> void:
 		if details[p]!=previous.get(p):
 			changed[p] = true
 	for p: Vector3i in changed:
-		terrain.rooms.invalidate(Vector3i(p.x>>4,p.y>>4,p.z))
+		terrain.rooms.fixture_changed(p,self)
 		for d: Vector3i in [Vector3i.ZERO,Vector3i.RIGHT,Vector3i.LEFT,Vector3i.UP,Vector3i.DOWN,Vector3i.BACK,Vector3i.FORWARD]:
 			var q := p+d
 			var page := Vector3i(q.x>>3,q.y>>3,q.z)
+			if details.has(q):
+				assembled.erase(details[q][0])
 			if pages.has(page):
 				mark(page)
 	home = Vector3.ZERO
@@ -621,8 +620,14 @@ func publish_pages(focus: Vector3, deadline: int, capacity: int) -> int:
 	var count := 0
 	while not schedule.is_empty() and count<capacity:
 		var page: Vector3i = schedule.pop_back()
-		if not queued.erase(page):
+		if not queued.has(page):
 			continue
+		var amount := clampi(pages.get(page,{}).size()*768,1024,256*1024)
+		var primary: bool = page_distance(page)<16. or terrain.landing_pages.has(Vector3i(page.x>>1,page.y>>1,page.z))
+		if not terrain.budget.reserve(amount,amount if not stationary.has(page) else 0,0 if primary else 1,primary):
+			schedule.append(page)
+			break
+		queued.erase(page)
 		build_page(page)
 		count += 1
 		if Time.get_ticks_usec()>=deadline:
@@ -636,6 +641,8 @@ func build_page(page: Vector3i) -> void:
 	if obstacles.has(page):
 		obstacles_changed[page] = true
 	for id in page_joints.get(page,[]):
+		if joints[id].has("occluder"):
+			Batch.retire(joints[id].occluder)
 		joints.erase(id)
 	page_joints.erase(page)
 	var handles := {}
@@ -650,13 +657,14 @@ func build_page(page: Vector3i) -> void:
 	obstacles.erase(page)
 	emitter_pages.erase(page)
 	page_statues.erase(page)
+	var prior: Node3D = stationary.get(page)
+	var old_base: Node3D = loose.get(page)
+	var old_outer: Node3D = expanded.get(page)
 	loose.erase(page)
 	expanded.erase(page)
-	if stationary.has(page):
-		stationary[page].visible = false
-		stationary[page].queue_free()
-		stationary.erase(page)
 	if not pages.has(page):
+		Batch.retire(prior)
+		stationary.erase(page)
 		return
 	var structure := Batch.new(brushes)
 	var base := Batch.new(brushes)
@@ -711,18 +719,32 @@ func build_page(page: Vector3i) -> void:
 				break
 		var raw: Dictionary = terrain.materials.entries.get(finish,{})
 		var slot_index: int = display.get(key,MAX_VISIBLE_ITEMS_PER_TILE)
+		locations[at] = true
+		var reusable: bool = key>=0 and kind not in ["building_door","building_hatch","building_statue","building_gear_assembly",
+			"building_axle_horizontal","building_axle_vertical","building_windmill","building_workshop","building_furnace"]
+		if reusable and assembled.has(key):
+			var host: Array = assembled[key]
+			structure.append_host(host[0],key)
+			if not host[1].is_empty():
+				obstacles.get_or_add(page,[]).append_array(host[1])
+			continue
 		var b := structure if key>=0 or products.mounted.has(key) else (base if slot_index<2 else outer)
+		if reusable:
+			b = Batch.new(brushes)
+		else:
+			b.host_key = key
 		var pos := Vector3(at.x+span.x*.5,at.z,at.y+span.y*.5)
 		b.offset = pos
 		b.factor = .59 if stage<=0 else 1.0
 		b.use_material(raw)
+		b.craftsmanship = 0
 		for part in parts:
-			if part.slot==1:
+			if part.slot==1 or (kind=="building_workshop" and part.slot==2):
+				b.craftsmanship = clampi(part.quality,0,7)+8*clampi(part.wear,0,3)
 				for trim in part.trim:
 					if trim.type==6 and trim.dye>=0:
 						b.dye = trim.dye
 		b.obstacles = null
-		locations[at] = true
 		if key<0 and products.mounted.has(key):
 			var parent: int = products.mounted[key]
 			var slot: int = mounts.get(parent,0)
@@ -751,8 +773,9 @@ func build_page(page: Vector3i) -> void:
 			item(b,kind.trim_prefix("item_"),slot_index,id,sculpture)
 			continue
 		kind = kind.trim_prefix("building_")
+		var fitted_boxes := []
 		if stage>0 and kind not in ["hatch","bridge","grate_floor","bars_floor","tradedepot","windmill"]:
-			b.obstacles = obstacles.get_or_add(page,[])
+			b.obstacles = fitted_boxes if reusable else obstacles.get_or_add(page,[])
 		if stage>0 and (kind=="furnace" or (kind=="workshop" and sub in [5,6,19])):
 			emitter_pages.get_or_add(page,[]).append(pos+Vector3(0,.45,-.30 if kind=="workshop" else 0))
 		if kind in ["gear_assembly","axle_vertical","windmill"]:
@@ -768,31 +791,55 @@ func build_page(page: Vector3i) -> void:
 		if not parts.is_empty():
 			b.obstacles = null
 			decorate(b,kind,at,parts,joint)
+		if reusable:
+			assembled[key] = [b,fitted_boxes]
+			structure.append_host(b,key)
+			if not fitted_boxes.is_empty():
+				obstacles.get_or_add(page,[]).append_array(fitted_boxes)
 	contents[page] = locations.keys()
 	if obstacles.has(page):
 		obstacles_changed[page] = true
 	if not used.is_empty():
 		page_statues[page] = used
 	if structure.buffers.is_empty() and base.buffers.is_empty() and outer.buffers.is_empty():
+		Batch.retire(prior)
+		stationary.erase(page)
 		return
-	var node := structure.make(null,handles)
+	var node := structure.make(prior,handles)
+	node.set_meta(&"joint_revision",int(node.get_meta(&"joint_revision",0))+1)
+	var payload: Array = node.get_meta(&"ray_batches")
 	add_gate_occluders(page,node)
+	for id in page_joints.get(page,[]):
+		if not joints[id].shut:
+			move_joint(joints[id],false)
 	if not base.buffers.is_empty() or not outer.buffers.is_empty():
-		loose[page] = base.make()
-		node.add_child(loose[page])
+		loose[page] = base.make(old_base)
+		payload.append_array(loose[page].get_meta(&"ray_batches"))
+		if not old_base:
+			node.add_child(loose[page])
 		if not outer.buffers.is_empty():
-			expanded[page] = outer.make()
-			expanded[page].visible = false
-			loose[page].add_child(expanded[page])
+			expanded[page] = outer.make(old_outer)
+			payload.append_array(expanded[page].get_meta(&"ray_batches"))
+			if not old_outer:
+				expanded[page].visible = false
+				loose[page].add_child(expanded[page])
+		else:
+			Batch.retire(old_outer)
 		show_pile(page)
-	InteriorLight.assign_storey(node,page.z)
-	root.add_child(node)
-	node.visible = page.z>=low and page.z<=high
+	else:
+		Batch.retire(old_base)
+	if not prior:
+		root.add_child(node)
+	node.visible = page.z>=low and page.z<=high and terrain.rooms.portals.admits(page)
 	stationary[page] = node
 
 
 func mount_item(b, kind: String, parent: int, slot: int, at: Vector3i) -> void:
 	var host: String = structures.get(parent,"")
+	if object_rows.has(parent):
+		var row: PackedByteArray = object_rows[parent]
+		at = Vector3i(row.decode_s16(4),row.decode_s16(6),row.decode_s16(8))
+		b.offset = Vector3((at.x+row.decode_s16(10)+1)*.5,at.z,(at.y+row.decode_s16(12)+1)*.5)
 	var key: String = GOODS.get(kind,kind)
 	if not brushes.meshes.has(key):
 		if not GOODS.has(kind):
@@ -807,6 +854,8 @@ func mount_item(b, kind: String, parent: int, slot: int, at: Vector3i) -> void:
 		var p := Vector3((slot%2-.5)*.21,height,(slot/2-.5)*.16)
 		if host=="building_workshop":
 			p.z += .73
+		elif host=="building_table":
+			p = p.rotated(Vector3.UP,table_axis(at)*PI*.5)
 		b.prop(key,p,Vector3(.19,.19,.15))
 
 
@@ -914,6 +963,10 @@ func prop(b,key:String,limit:Vector3,turn:=0,center:=Vector3.ZERO,state:=0) -> v
 	# The platform or wagon bed already uses part of the storey's clearance.
 	limit.y = minf(limit.y, MAX_HEIGHT - center.y)
 	var keep_width := key in ["door","table","chair"]
+	if key in ["table","bed","chair"] and b.finish_id:
+		var raw: Dictionary = terrain.materials.entries.get(b.finish_id,{})
+		if raw.get("family",1)!=1:
+			key += "_carved"
 	b.prop(key,center,limit,turn,6 if key == "stone" and not b.finish_id else state,keep_width)
 
 
@@ -934,6 +987,18 @@ func wall_at(x: int, y: int, z: int) -> bool:
 		return false
 	var id: int = terrain.get_cell(x, y, z) & 65535
 	return id < brushes.tiles.size() and brushes.tiles[id][0] == "WALL"
+
+
+func table_axis(at: Vector3i) -> int:
+	var score := 0
+	for d: Vector3i in [Vector3i.RIGHT,Vector3i.DOWN,Vector3i.LEFT,Vector3i.UP]:
+		var neighbour: String = objects.get(at+d,"")
+		var axis := 1 if d.x else -1
+		if neighbour=="building_chair":
+			score += axis
+		elif neighbour=="building_table":
+			score -= 2*axis
+	return int(score>0)
 
 
 func facing(at: Vector3i, preferred: int) -> int:
@@ -958,7 +1023,7 @@ func building(b, kind: String, span: Vector2, mat: int, sub: int, at: Vector3i, 
 		"gear_assembly","axle_horizontal":
 			fixtures.place(b,kind,span,mat,0,at,drives)
 		"bed":
-			prop(b,"bed",Vector3(.97,MAX_HEIGHT,.97),1)
+			prop(b,"bed",Vector3(.97,MAX_HEIGHT,.97),facing(at,1))
 		"door","floodgate","grate_wall","bars_vertical":
 			var turn := int(wall_at(at.x, at.y - 1, at.z) and wall_at(at.x, at.y + 1, at.z))
 			if kind=="door":
@@ -968,23 +1033,21 @@ func building(b, kind: String, span: Vector2, mat: int, sub: int, at: Vector3i, 
 					b.put("post",offset,Vector3(.17,MAX_HEIGHT,.28),M.MASONRY,M.MASONRY,1,0,turn,0xc0 if side > 0 else 0x30)
 				# The tour uses the current door state for the leaf collider.
 				b.obstacles = null
-				prop(b,"door",Vector3(.85,MAX_HEIGHT,.48),turn,Vector3.ZERO,int((sub&16)==0))
+				prop(b,"door",Vector3(.722,.68,.32),turn)
 			else:
 				fixtures.place(b,kind,span,mat,turn)
 		"hatch":
 			Stairs.hatch(b, (sub & 16) != 0, MAX_HEIGHT)
 		"table":
-			prop(b,"table",Vector3(.63,.30,.47))
+			prop(b,"table",Vector3(.63,.30,.47),table_axis(at))
 		"chair":
-			var turn := 0
-			var center := Vector3.ZERO
+			var turn := facing(at,0)
 			for i in 4:
 				var dir := Vector3(0,0,1).rotated(Vector3.UP,i*PI/2).round()
 				if objects.get(at+Vector3i(int(dir.x),int(dir.z),0))=="building_table":
 					turn=i
-					center=dir*.39
 					break
-			prop(b,"chair",Vector3(.22,.42,.22),turn,center)
+			prop(b,"chair",Vector3(.22,.42,.22),turn)
 		"well":
 			prop(b,"well",Vector3(.97,MAX_HEIGHT,.97))
 		"workshop":

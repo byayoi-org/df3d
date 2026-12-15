@@ -18,6 +18,7 @@ var hud
 var camera_pivot := Node3D.new()
 var camera := Camera3D.new()
 var tour: Tour
+var lens_mix := 0.
 var entering: Tour
 var free_view := {}
 var tour_notice_until := 0
@@ -55,7 +56,6 @@ var sun := DirectionalLight3D.new()
 var env := Environment.new()
 var background := CanvasLayer.new()
 var marker := MeshInstance3D.new()
-var lights := Node3D.new()
 var lighting := Lighting.new()
 var frame_budget := preload("res://scripts/frame_budget.gd").new()
 var interior: InteriorLight
@@ -65,7 +65,6 @@ var lamp_timer := 0.0
 var lamp_limit:=int(Lighting.option("lamp-budget","-1"))
 var pool := {}
 var fire_sources := {}
-var spare_lights := []
 var deferred_lamps := {}
 var flame_time := 0.0
 var disable_view_light := false
@@ -84,7 +83,6 @@ func _ready() -> void:
 	DisplayServer.window_set_min_size(Vector2i(830, 540))
 	add_child(terrain.root)
 	add_child(entities.root)
-	add_child(lights)
 	add_child(air)
 	create_world()
 	create_camera()
@@ -94,33 +92,35 @@ func _ready() -> void:
 	add_child(overlay)
 	overlay.add_child(hud)
 	hud.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
-	ready_assets = brushes.load_local()
+	ready_assets = brushes.load_local(entities.fixtures)
 	if not ready_assets:
-		offline = "本地资源缺失或过期，请运行 python tools/prepare.py"
+		offline = "本地资源缺失或过期，请运行 python tools/fortress_assets.py"
 		return
+	terrain.budget = frame_budget
+	if lighting.optics:
+		terrain.compaction = lighting.optics.scatter
 	if not terrain.initialize(brushes, entities.fixtures):
 		ready_assets = false
-		offline = "体素生成器启动失败，请重新运行启动脚本"
+		offline = "场景编译扩展加载失败，请重新运行启动脚本"
 		return
-	var shaders: Array = [brushes.shader,terrain.surface.material]+brushes.assets.props.values()
+	var shaders: Array = [brushes.shader,terrain.surface.material]
 	shaders.append(terrain.vegetation.material)
 	shaders.append(terrain.water.water)
 	shaders.append(brushes.glass)
 	shaders.append(brushes.resident.trim_material)
 	shaders.append(entities.animals.material)
 	shaders.append(entities.fixtures.material)
-	terrain.materials.bind([brushes.shader, brushes.glass, terrain.surface.material, entities.fixtures.material] + brushes.assets.props.values())
+	terrain.materials.bind([brushes.shader, brushes.glass, terrain.surface.material, entities.fixtures.material])
 	for material in shaders:
 		lighting.bind(material)
 	probes.initialize(self,shaders)
 	interior = InteriorLight.new()
-	interior.configure(lighting.high, lighting.shadows)
-	add_child(interior)
 	terrain.uploaded.connect(section_uploaded)
 	terrain.object_surface_changed.connect(entities.terrain_changed)
 	terrain.object_surface_changed.connect(geometry_changed)
 	entities.brushes = brushes
 	entities.terrain = terrain
+	terrain.fittings = entities.obstacles
 	brushes.bevels.update(camera,brushes.shader)
 	stream.committed.connect(commit_batch)
 	stream.message.connect(packet)
@@ -135,8 +135,6 @@ func toggle_rendering(index: int) -> void:
 			ambience = not ambience
 			terrain.ambience = ambience
 			air.enabled = ambience and lighting.high and "--no-fog" not in OS.get_cmdline_user_args()
-			env.volumetric_fog_enabled = air.enabled
-			env.fog_enabled = air.enabled
 		2:
 			action("immersion")
 		3:
@@ -174,7 +172,7 @@ func create_world() -> void:
 	lighting.configure(get_viewport(),camera,sun,env)
 	frame_budget.configure(get_viewport(),Lighting.option("scale","").is_empty())
 	air.exposure = env.tonemap_exposure
-	air.enabled = env.volumetric_fog_enabled
+	air.enabled = lighting.high and "--no-fog" not in OS.get_cmdline_user_args()
 	env.volumetric_fog_anisotropy = .45
 	env.volumetric_fog_ambient_inject = 0.0
 	env.volumetric_fog_sky_affect = 0.0
@@ -230,21 +228,17 @@ func clear_map() -> void:
 	tour_notice_until = 0
 	air.clear()
 	if lighting.rays:
-		lighting.rays.clear_scene()
+		lighting.rays.clear_scene(self)
 	tracked.clear()
 	terrain.clear()
 	pool.clear()
 	fire_sources.clear()
-	spare_lights.clear()
 	deferred_lamps.clear()
 	probes.clear()
 	if interior:
 		interior.visible = false
 	lighting.invalidate()
 	entities.clear()
-	for light in lights.get_children():
-		light.visible=false
-		light.queue_free()
 	need_home = true
 	reload_map = true
 	marker.visible = false
@@ -312,7 +306,7 @@ func packet(kind: int, mode: int, d: PackedByteArray) -> void:
 			air.receive(d,mode)
 		68:  # D
 			terrain.receive_page(d, mode)
-			if d.size()>=70:
+			if d.size()>=45:
 				air.prune(terrain,Vector3i(d.decode_u16(0),d.decode_u16(2),d.decode_u16(4)))
 			block_updates += 1
 			reload_map = true
@@ -420,7 +414,7 @@ func update_lamps() -> void:
 		var projected := minf(1.,probes.lamp_range*probes.lamp_range/maxf(.25,eye_d))
 		var coverage := .35+.65*sqrt(projected)
 		ranks[p]=(score+1.)*(.8 if pool.has(p) else 1.)/(coverage*maxf(.12,energy)*(1.+.32*waited))
-	var direct_limit := (16 if frame_budget.pressure else 24) if lighting.high else 8
+	var direct_limit := (48 if frame_budget.pressure else 64) if lighting.optics else 0
 	var cells := {}
 	if lamp_limit>=0:
 		direct_limit=mini(direct_limit,lamp_limit)
@@ -443,7 +437,6 @@ func update_lamps() -> void:
 		if not chosen.has(p) and not deferred_lamps.has(p):
 			deferred_lamps[p] = now
 	# A change of ranking alone leaves the injection set unchanged.
-	chosen.sort()
 	var generation:int=probes.generation
 	probes.illuminate(emitters if lamp_limit!=0 else [],colors,chosen)
 	if generation!=probes.generation:
@@ -452,30 +445,10 @@ func update_lamps() -> void:
 		lighting.fort_environment(focus, probes)
 	else:
 		lighting.local_environment(focus,16)
-	for p in pool.keys():
-		if p not in chosen:
-			pool[p].visible=false
-			spare_lights.append(pool[p])
-			pool.erase(p)
-	for p:Vector3 in chosen:
-		if not pool.has(p):
-			var lamp: OmniLight3D = OmniLight3D.new() if spare_lights.is_empty() else spare_lights.pop_back()
-			lamp.omni_attenuation=2.0
-			lamp.light_size=.034
-			lamp.light_volumetric_fog_energy=.68
-			lamp.omni_shadow_mode=OmniLight3D.SHADOW_CUBE
-			lamp.shadow_bias=.025
-			lamp.shadow_normal_bias=.14
-			lamp.position=p
-			if not lamp.get_parent():
-				lights.add_child(lamp)
-			pool[p]=lamp
-		var lamp:OmniLight3D=pool[p]
-		lamp.light_color = colors.get(p, probes.lamp_color)
-		lamp.omni_range = probes.lamp_range
-		lamp.set_meta("power",probes.lamp_power*multiplicity[p])
-		lamp.shadow_enabled=lighting.shadows
-		lamp.visible=true
+	pool.clear()
+	for p: Vector3 in chosen:
+		var power: float = probes.lamp_power*multiplicity[p]
+		pool[p] = {"light_color":colors.get(p,probes.lamp_color),"radius":probes.lamp_range,"power":power,"light_energy":power}
 
 
 func animate_lamps(dt: float) -> void:
@@ -483,9 +456,9 @@ func animate_lamps(dt: float) -> void:
 		flame_time += dt
 	entities.fixtures.material.set_shader_parameter("flame_time",flame_time)
 	for p: Vector3 in pool:
-		var lamp: OmniLight3D = pool[p]
+		var lamp: Dictionary = pool[p]
 		var phase := p.x*3.1+p.z*5.7
-		var power: float = lamp.get_meta("power")
+		var power: float = lamp.power
 		if lamp.light_color.r>lamp.light_color.g:
 			power *= 1.0+.047*sin(flame_time*8.3+phase)+.029*sin(flame_time*13.7-phase)
 		lamp.light_energy = power
@@ -595,6 +568,11 @@ func enter_tour() -> void:
 	tour_notice_until = 0
 	entering = visitor
 	terrain.landing = Vector3i(floori(visitor.spawn.x/16.),floori(visitor.spawn.z/16.),floori(visitor.spawn.y))
+	var p := Vector3i(visitor.spawn.floor())
+	for z in range(p.y-1,p.y+2):
+		for x in range((p.x-3)>>4,((p.x+3)>>4)+1):
+			for y in range((p.z-3)>>4,((p.z+3)>>4)+1):
+				terrain.landing_pages[Vector3i(x,y,z)] = true
 	prepare_landing()
 
 
@@ -603,6 +581,7 @@ func cancel_landing() -> void:
 		entering.free()
 		entering = null
 	terrain.landing = null
+	terrain.landing_pages.clear()
 
 
 func prepare_landing() -> void:
@@ -610,16 +589,21 @@ func prepare_landing() -> void:
 		return
 	var p := entering.spawn
 	var at := Vector3i(floori(p.x),floori(p.z),floori(p.y))
-	var key: Vector3i = terrain.landing
 	if not entering.can_land(at):
 		cancel_landing()
 		tour_notice_until = Time.get_ticks_msec()+3500
 		return
-	if not terrain.nodes.has(key) or terrain.dirty.has(key) or entities.queued.has(terrain.rooms.page_key(at)):
-		return
+	for key in terrain.landing_pages:
+		if terrain.blocks.has(key) and (not terrain.nodes.has(key) or terrain.dirty.has(key)):
+			return
+	for y in range((at.y-3)>>3,((at.y+3)>>3)+1):
+		for x in range((at.x-3)>>3,((at.x+3)>>3)+1):
+			if entities.queued.has(Vector3i(x,y,at.z)):
+				return
 	var visitor := entering
 	entering = null
 	terrain.landing = null
+	terrain.landing_pages.clear()
 	free_view = {
 		"selected":selected,"tracked":tracked.duplicate(),"position": camera_pivot.position, "yaw": yaw, "pitch": pitch,
 		"size": size, "target_size": target_size, "offset": frame_offset,
@@ -627,6 +611,8 @@ func prepare_landing() -> void:
 		"immersion": immersion, "inspect_room": inspect_room, "disable_view_light": disable_view_light
 	}
 	tracked.clear()
+	if perspective:
+		visitor.arrival_path(camera_pivot.position,EYE_HEIGHT)
 	tour = visitor
 	if probes.filtered:
 		immersion = true
@@ -637,12 +623,13 @@ func prepare_landing() -> void:
 	follow = false
 	mode = 0
 	perspective = true
-	camera.fov = Tour.FOV
 	size = 1.5
 	target_size = size
 	frame_offset = Vector3.ZERO
 	pitch = clampf(pitch, -.12, .12)
-	camera_pivot.position = tour.position + Vector3.UP * EYE_HEIGHT
+	if tour.arrival.is_empty():
+		camera_pivot.position = tour.position + Vector3.UP * EYE_HEIGHT
+		lighting.invalidate()
 	update_projection()
 	update_camera()
 	set_level(floori(tour.position.y))
@@ -667,8 +654,9 @@ func leave_tour(restore := true) -> void:
 	immersion = free_view.immersion
 	inspect_room = free_view.inspect_room
 	disable_view_light = free_view.disable_view_light
-	probes.set_fill(0.0)
-	camera.fov = CAMERA_FOV
+	if not restore:
+		lens_mix = 0.
+		camera.fov = CAMERA_FOV
 	update_projection()
 	if restore:
 		set_level(free_view.level)
@@ -683,6 +671,11 @@ func leave_tour(restore := true) -> void:
 
 func _physics_process(dt: float) -> void:
 	if not tour or not focused or frozen:
+		return
+	if not tour.arrival.is_empty():
+		camera_pivot.position = tour.approach_eye(camera_pivot.position,dt,EYE_HEIGHT)
+		if tour.arrival.is_empty() and camera_pivot.position.distance_squared_to(tour.position+Vector3.UP*EYE_HEIGHT)>.25:
+			lighting.invalidate()
 		return
 	var direction := horizontal_input().rotated(Vector3.UP, yaw) if looking else Vector3.ZERO
 	tour.walk(dt, direction, Input.is_key_pressed(KEY_SHIFT))
@@ -735,7 +728,6 @@ func action(key: String) -> void:
 		"immersion":
 			inspect_room = false
 			disable_view_light = false
-			probes.set_fill(0.0)
 			immersion=not immersion
 			update_lamps()
 			lamp_timer=0.0
@@ -1080,6 +1072,7 @@ func update_camera() -> void:
 func _process(dt: float) -> void:
 	if not ready_assets:
 		return
+	frame_budget.begin()
 	stream.poll()
 	terrain.engravings.refresh(terrain, entities.catalog, dims)
 	if pid == 0:
@@ -1102,47 +1095,52 @@ func _process(dt: float) -> void:
 			var span := lerpf(size, target_size, 1.0 - exp(-13 * dt))
 			apply_zoom(target_size if is_equal_approx(span, target_size) else span)
 	update_tracking()
+	lens_mix = move_toward(lens_mix,1. if tour else 0.,dt/.32)
+	var aperture := lerpf(tan(deg_to_rad(CAMERA_FOV*.5)),tan(deg_to_rad(Tour.FOV*.5)),smoothstep(0.,1.,lens_mix))
+	camera.fov = rad_to_deg(atan(aperture))*2.
 	var pressure_before := frame_budget.pressure
 	frame_budget.tick(get_viewport(),terrain,dt)
 	if pressure_before!=frame_budget.pressure:
 		lamp_timer = 0.
-		if lighting.high and lighting.shadows:
-			get_viewport().positional_shadow_atlas_size = 2048 if frame_budget.pressure else 4096
-	brushes.assets.mips.tick(frame_budget)
+	brushes.assets.tick(frame_budget,terrain,detail_center(),1.0 / maxf(absf(brushes.bevels.focal),.01) * (1.0 if brushes.bevels.ortho or tour else size*DISTANCE_PER_TILE))
 	update_camera()
 	terrain.water.tick(dt)
 	terrain.rooms.refresh(terrain,entities,detail_center())
-	if tour and terrain.rooms.enclosed:
-		terrain.rooms.portals.update(camera)
-	else:
-		terrain.rooms.portals.collect()
-	sun.visible = not tour or not terrain.rooms.enclosed or not immersion
+	terrain.rooms.portals.update(camera,tour!=null,terrain.rooms.enclosed,terrain.upper)
 	air.advance(self,dt)
 	var destination: Variant = selected
 	if entering:
 		var p := entering.spawn
 		destination = Vector3i(floori(p.x),floori(p.z),floori(p.y))
 	stream.focus(detail_center(), ceili(size), destination, terrain.rooms)
+	if destination!=null:
+		terrain.view.pin(Vector3i(destination.x>>4,destination.y>>4,destination.z))
+	if stream.corridor.is_finite():
+		terrain.view.preload_route(detail_center(),stream.corridor)
 	entities.focus_piles(detail_center(),tour!=null,selected,tracked)
 	var focus := detail_center()
 	terrain.plan(camera,focus)
+	stream.coverage(terrain)
 	if entering:
 		focus = entering.spawn
-	var deadline := Time.get_ticks_usec()+550
+	var deadline := frame_budget.publication_deadline()
+	var slots := frame_budget.slots
 	var count := 0
 	# Alternate the first slot. Even an expensive single edit cannot
 	# permanently starve the other queue. Both share the same frame quota.
 	if Engine.get_process_frames()&1 and not entities.queued.is_empty():
-		count = entities.publish_pages(focus,deadline,32)
+		count = entities.publish_pages(focus,deadline,slots)
 		if Time.get_ticks_usec()<deadline:
-			terrain.publish_pages(deadline,32-count)
+			terrain.publish_pages(deadline,slots-count)
 	else:
-		var submitted: int = terrain.publish_pages(deadline,32)
+		var submitted: int = terrain.publish_pages(deadline,slots)
 		if Time.get_ticks_usec()<deadline:
-			count = entities.publish_pages(focus,deadline,32-submitted)
+			count = entities.publish_pages(focus,deadline,slots-submitted)
+	terrain.overview.publish(terrain,deadline+300)
 	if entering:
 		prepare_landing()
 	for page: Vector3i in entities.obstacles_changed:
+		terrain.fitted_changed(page)
 		var center := Vector3(page.x*8+4,page.z+.5,page.y*8+4)
 		if lighting.rays and (center-camera_pivot.position).length_squared()<400:
 			lighting.region_changed(AABB(center-Vector3(4,.5,4),Vector3(8,1,8)))
@@ -1155,8 +1153,6 @@ func _process(dt: float) -> void:
 		lamp_timer = 0.0
 		reload_map = true
 	if probes.roof and probes.roof.is_inside_tree():
-		if probes.transition_fill > 0.0:
-			probes.set_fill(move_toward(probes.transition_fill,0.0,dt*2.2))
 		lamp_timer-=dt
 		if lamp_timer<=0 or not terrain.changes.is_empty() or probes.origin.y + 1 != lighting_level():
 			update_lamps()
@@ -1170,6 +1166,9 @@ func _process(dt: float) -> void:
 	entities.move(dt,camera_pivot.position,tour!=null,EYE_HEIGHT)
 	if lighting.rays:
 		lighting.rays.submit(self)
+	if lighting.optics:
+		lighting.optics.scatter.publish(camera.global_position,frame_budget)
+		lighting.optics.submit(self,dt)
 	elapsed += dt
 	if elapsed > .08:
 		if reload_map and (map_level != level or Time.get_ticks_msec() - last_map_build >= 650):
@@ -1180,15 +1179,17 @@ func _process(dt: float) -> void:
 		hud.queue_redraw()
 		elapsed = 0
 
+	frame_budget.finish()
+
 
 func _exit_tree() -> void:
 	cancel_landing()
-	brushes.assets.mips.close()
-	terrain.rooms.portals.close()
+	brushes.assets.close()
 	if lighting.rays:
 		camera.compositor = null
 		lighting.rays.source.skin.close()
 		RenderingServer.call_on_render_thread(lighting.rays.dispose)
+		RenderingServer.call_on_render_thread(lighting.optics.close)
 	end_look(false)
 	stream.close()
 	terrain.surface.close()

@@ -1,11 +1,9 @@
 extends "res://scripts/room_cell.gd"
 
-# DF coordinates. A page is small enough that a single edit can relabel it
-# without traversing the entire cavern. Door leaves are edges, never walls.
-var pages := {}
+const Compiler = preload("res://scripts/scene_compiler.gd")
 var exits := []
 var reached := {}
-var reached_pages := {}
+var passable := {}
 var near_cells := []
 var center := Vector3i(-100,-100,-100)
 var dirty := true
@@ -14,145 +12,76 @@ var enclosed := false
 var ventilated := {}
 var generation := 0
 var portals = preload("res://scripts/portals.gd").new()
+var fixtures := {}
 
 
-func invalidate(block: Vector3i) -> void:
-	for i in 4:
-		pages.erase(Vector3i(block.x*2+(i&1),block.y*2+(i>>1),block.z))
-	if absi(block.x-(center.x>>4))<=2 and absi(block.y-(center.y>>4))<=2 and absi(block.z-center.z)<=4:
-		dirty = true
+func invalidate(_block: Vector3i) -> void:
+	dirty = true
+	portals.last.clear()
+
+
+func fixture_changed(p: Vector3i, entities) -> void:
+	var flags := 0
+	var fixture: Array = entities.details.get(p,[])
+	if not fixture.is_empty() and fixture[1]>0:
+		match entities.objects[p]:
+			"building_door","building_floodgate":
+				flags = LEAF
+				if fixture[2]&16 or entities.objects[p]=="building_floodgate":
+					flags |= SHUT
+			"building_hatch": flags = 128 if fixture[2]&16 else 0
+			"building_window_glass","building_window_gemstone": flags = GLASS
+			"building_bars_vertical","building_grate_wall": flags = GRILLE
+	fixtures[p] = flags
+	dirty = true
+	portals.last.clear()
 
 
 func page_key(p: Vector3i) -> Vector3i:
 	return Vector3i(p.x>>3,p.y>>3,p.z)
 
 
-func classify(map, entities, p: Vector3i) -> int:
-	if not map.known(p):
-		return 0
-	var tile: Array = map.tile_info(p.x,p.y,p.z)
-	if tile[0] == "WALL":
-		return 0
-	var flags := AIR
-	if tile[0] in map.OPEN_SHAPES:
-		flags |= SHAFT
-	if tile[0] == "FORTIFICATION":
-		flags |= GRILLE
-	if map.get_cell(p.x,p.y,p.z) & (1<<20):
-		flags |= SKY
-	var fixture: Array = entities.details.get(p,[])
-	if not fixture.is_empty() and fixture[1]>0:
-		match entities.objects[p]:
-			"building_door","building_floodgate":
-				flags |= LEAF
-				if fixture[2] & 16 or entities.objects[p] == "building_floodgate":
-					flags |= SHUT
-			"building_hatch":
-				if fixture[2] & 16:
-					flags &= ~SHAFT
-			"building_window_glass","building_window_gemstone":
-				flags |= GLASS
-			"building_bars_vertical","building_grate_wall":
-				flags |= GRILLE
-	return flags
-
-
-func flags_at(map, entities, p: Vector3i) -> int:
-	var key := page_key(p)
-	if not pages.has(key):
-		var data := PackedByteArray()
-		data.resize(64)
-		for i in 64:
-			data[i] = classify(map,entities,Vector3i(key.x*8+(i&7),key.y*8+(i>>3),key.z))
-		pages[key] = data
-	return pages[key][(p.x&7)+8*(p.y&7)]
-
-
-func refresh(map, entities, focus: Vector3) -> void:
+func refresh(_map, _entities, focus: Vector3) -> void:
 	var eye := Vector3i(floori(focus.x),floori(focus.z),floori(focus.y))
-	if not dirty and center == eye:
+	if not dirty and center==eye:
 		return
-	if pages.size()>384:
-		pages.clear()
+	if not fixtures.is_empty():
+		var rows := PackedInt32Array()
+		for p: Vector3i in fixtures:
+			rows.append_array(PackedInt32Array([p.x,p.y,p.z,fixtures[p]]))
+		Compiler.submit(&"fixtures",rows.to_byte_array())
+		fixtures.clear()
 	dirty = false
 	center = eye
 	generation += 1
 	exits.clear()
 	near_cells.clear()
 	reached.clear()
-	reached_pages.clear()
 	ventilated.clear()
-	enclosed = false
-	outdoors = false
-	var classified := {}
-	var start := flags_at(map,entities,eye)
-	if not start:
-		portals.build(self,classified)
-		return
-	var queue: Array[Vector3i] = [eye]
-	var bounded := true
-	reached[eye] = 0
-	var cursor := 0
-	var ports := {}
-	while cursor<queue.size() and cursor<1200:
-		var at := queue[cursor]
-		var flags := flags_at(map,entities,at)
-		classified[at] = flags
-		cursor += 1
-		var depth: int = reached[at]
-		reached_pages[page_key(at)] = true
-		outdoors = outdoors or bool(flags&SKY)
-		if depth >= 13:
-			bounded = false
-			continue
-		if flags & SHUT:
-			continue
-		for d: Vector3i in STEPS:
-			var q := at+d
-			if reached.has(q):
-				continue
-			if d.z<0 and not flags&SHAFT:
-				continue
-			var other := flags_at(map,entities,q)
-			if not other or (d.z>0 and not other&SHAFT):
-				continue
-			if absi(q.z-eye.z)>3 or q.z<map.lower or q.z>map.upper:
-				bounded = false
-				continue
-			if (other & LEAF or d.z != 0) and exits.size()<12:
-				var portal := page_key(q)
-				if not ports.has(portal):
-					ports[portal] = true
-					exits.append(Vector3(q.x+.5,q.z+.4,q.y+.5))
-			if other & SHUT:
-				continue
-			reached[q] = depth+1
-			queue.append(q)
-	enclosed = bounded and cursor == queue.size() and not outdoors and not (start & SHUT)
-	portals.build(self,classified)
-	# A window admits light, but a separate flood excludes it from air exchange.
-	queue = [eye]
-	ventilated[eye] = start
-	cursor = 0
-	while cursor < queue.size():
-		var at := queue[cursor]
-		cursor += 1
-		var flags := flags_at(map,entities,at)
-		if flags & (SHUT|GLASS):
-			continue
-		if at.distance_squared_to(eye)<=16 and not flags&GRILLE:
-			near_cells.append(at)
-		for d: Vector3i in STEPS:
-			var q := at+d
-			if ventilated.has(q) or not reached.has(q):
-				continue
-			if d.z<0 and not flags&SHAFT:
-				continue
-			var other := flags_at(map,entities,q)
-			if other & (GLASS|SHUT) or (d.z>0 and not other&SHAFT):
-				continue
-			ventilated[q] = other
-			queue.append(q)
+	passable.clear()
+	portals.last.clear()
+	var result := Compiler.submit(&"connect_regions",PackedInt32Array([eye.x,eye.y,eye.z]).to_byte_array()).to_int32_array()
+	enclosed = bool(result[0]&1)
+	outdoors = bool(result[0]&2)
+	var end := 2+result[1]*3
+	for i in range(2,end,3):
+		exits.append(Vector3(result[i]+.5,result[i+2]+.4,result[i+1]+.5))
+	exits.sort_custom(func(a: Vector3,b: Vector3): return a.distance_squared_to(focus)<b.distance_squared_to(focus))
+	for i in range(end,result.size(),4):
+		var flags := result[i+3]
+		for y in (flags>>24)&255:
+			for x in (flags>>16)&255:
+				var p := Vector3i(result[i]+x,result[i+1]+y,result[i+2])
+				var diff := p-eye
+				if diff.x< -16 or diff.y< -16 or diff.x>=16 or diff.y>=16 or absi(diff.z)>3:
+					continue
+				reached[p] = true
+				if flags&512:
+					passable[p] = true
+				if flags&256:
+					ventilated[p] = flags&127
+					if diff.length_squared()<=16 and not flags&GRILLE:
+						near_cells.append(p)
 
 
 func accessible(p: Vector3) -> bool:
@@ -166,7 +95,7 @@ func predict(origin: Vector3, motion: Vector3) -> Vector3:
 	var steps := ceili(motion.length()*4.0)
 	for i in range(1,steps+1):
 		var p := origin+motion*(float(i)/steps)
-		if not accessible(p):
+		if not passable.has(Vector3i(floori(p.x),floori(p.z),floori(p.y))):
 			break
 		last = p
 	return last
@@ -174,11 +103,12 @@ func predict(origin: Vector3, motion: Vector3) -> Vector3:
 
 # Place occluders strictly inside solid stone. A missing page, door, window,
 # curved trunk or ramp never contributes a rectangular occluder.
-static func occluder(map, key: Vector3i, section: Node3D) -> void:
+static func occluder(map, key: Vector3i, section: Node3D, quadrant: int) -> void:
 	var vertices := PackedVector3Array()
 	var indices := PackedInt32Array()
 	var cells: PackedInt32Array = map.blocks[key]
-	for i in 256:
+	for local in 64:
+		var i := (quadrant&1)*8+(quadrant>>1)*128+(local&7)+(local>>3)*16
 		var id := cells[i]&65535
 		if not id or id>=map.brushes.tiles.size():
 			continue

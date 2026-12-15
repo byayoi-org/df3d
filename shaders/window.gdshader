@@ -36,7 +36,7 @@ void fragment() {
 	vec4 other = INV_PROJECTION_MATRIX*vec4(uv*2.-1.,mix(CLIP_SPACE_FAR,1.,d),1.);
 	if (other.z/other.w>VERTEX.z) { uv = SCREEN_UV; }
 	vec3 trans = pow(transmission,vec3(1./max(.35,cosine)));
-	EMISSION = textureLod(behind,uv,.24+gem*.18).rgb*trans*(1.-fresnel);
+	EMISSION = interface_light(SCREEN_UV,uv,VERTEX,trans*(1.-fresnel),textureLod(behind,uv,.24+gem*.18).rgb);
 	ALBEDO = transmission*.021;
 	SPECULAR = .54+.13*gem;
 	ROUGHNESS = mix(.17,.1,gem);
@@ -47,7 +47,7 @@ void fragment() {
 		vec4 field = irradiance(point,n);
 		vec4 capture = vec4(0.);
 		if (use_room_atlas) { capture = room_capture(point+n*.018,dir,ROUGHNESS); }
-		RADIANCE = capture.a>.5 ? capture : room_reflection(point,n,CAMERA_POSITION_WORLD,ROUGHNESS,field);
+		RADIANCE = interface_reflection(SCREEN_UV,-VERTEX.z,capture.a>.5 ? capture : room_reflection(point,n,CAMERA_POSITION_WORLD,ROUGHNESS,field));
 		IRRADIANCE = fortress_ambient(field,n,ambient_scale);
 	}
 }

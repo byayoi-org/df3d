@@ -4,7 +4,7 @@ extends RefCounted
 # tile costs 64 queries only after a receiver has requested it. Moving
 # blockers use the other TLAS mask and never invalidate a static tile.
 const Sources = preload("res://scripts/ray_scene.gd")
-const LAMPS := 24
+const LAMPS := 12
 const CASCADES := 4
 const FACES := LAMPS*6+CASCADES
 const TILES := FACES*16*16

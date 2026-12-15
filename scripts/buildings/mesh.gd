@@ -60,7 +60,7 @@ func finish(key: String, material: Material) -> ArrayMesh:
 	mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays, [], lods, format)
 	mesh.surface_set_material(0, material)
 	const Rays = preload("res://scripts/ray_scene.gd")
-	Rays.retain(mesh,arrays,Rays.PAINTED)
+	Rays.retain(mesh,arrays,Rays.PAINTED if material is ShaderMaterial and material.shader==preload("res://shaders/building.gdshader") else 0)
 	mesh.resource_name = key
 	return mesh
 

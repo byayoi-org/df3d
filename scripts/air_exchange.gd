@@ -6,11 +6,10 @@ const TILE := 3.2
 const BASE := .001
 const STEP := .08
 const SIZE := Vector3i(32,7,32)
+const VECTORS := 4*SIZE.x*SIZE.y*SIZE.z
 const SIDE := [Vector3i.RIGHT, Vector3i.DOWN, Vector3i.BACK]
 var origin := Vector3i.ZERO
 var texture: ImageTexture
-var volume := FogVolume.new()
-var material := ShaderMaterial.new()
 var cells := {}
 var task := -1
 var state := Simulation.new()
@@ -20,28 +19,23 @@ var flows := {}
 var elapsed := 0.0
 
 
-func initialize(parent: Node3D) -> void:
-	state.field.resize(4*SIZE.x*SIZE.y*SIZE.z)
+func initialize() -> void:
+	state.field.resize(VECTORS*2)
 	upload()
-	volume.size = Vector3(SIZE)
-	material.shader = preload("res://shaders/air_exchange.gdshader")
-	material.set_shader_parameter("air",texture)
-	volume.material = material
-	parent.add_child(volume)
 
 
 func clear() -> void:
 	cells.clear()
 	flows.clear()
 	discard = true
-	state.field.fill(0.)
+	state = Simulation.new()
+	state.field.resize(VECTORS*2)
 	upload()
-	volume.visible = false
 	elapsed = 0.
 
 
 func upload() -> void:
-	var image := Image.create_from_data(SIZE.x,SIZE.y*SIZE.z,false,Image.FORMAT_RGBAF,state.field.to_byte_array())
+	var image := Image.create_from_data(SIZE.x,2*SIZE.y*SIZE.z,false,Image.FORMAT_RGBAF,state.field.to_byte_array())
 	if texture:
 		texture.update(image)
 	else:
@@ -53,26 +47,22 @@ func rebuild(viewer) -> void:
 	var rooms = map.rooms
 	var center: Vector3i = rooms.center
 	origin = Vector3i(center.x,center.z,center.y)-SIZE/2
-	volume.position = Vector3(origin)+Vector3(SIZE)*.5
 	var old := cells
 	var previous := state.level
 	var warmth := state.heat
+	var humidity := state.humidity
 	cells = {}
 	discard = true
 	state = Simulation.new()
-	state.field.resize(4*SIZE.x*SIZE.y*SIZE.z)
-	var fires := {}
-	for p: Vector3 in viewer.fire_sources:
-		fires[Vector3i(floori(p.x),floori(p.z),floori(p.y))] = true
+	state.field.resize(VECTORS*2)
 	for at: Vector3i in rooms.ventilated:
 		var flags: int = rooms.ventilated[at]
 		if flags&(rooms.SHUT|rooms.GLASS):
 			continue
 		var q := Vector3i(at.x,at.z,at.y)-origin
+		if q.x<0 or q.y<0 or q.z<0 or q.x>=SIZE.x or q.y>=SIZE.y or q.z>=SIZE.z:
+			continue
 		var index := 4*(q.x+SIZE.x*(q.z+SIZE.z*q.y))
-		var word: int = map.get_cell(at.x,at.y,at.z)
-		var wet := float((word>>16)&7)/7.
-		var hot := wet>0. and bool(word&(1<<19))
 		var fixture: String = viewer.entities.objects.get(at,"")
 		var dug := bool(map.material_word(at.x,at.y,at.z)&32768)
 		var density := .0049 if dug else .0028
@@ -80,20 +70,20 @@ func rebuild(viewer) -> void:
 			density = .0011+.001*viewer.lighting.climate.z
 		elif fixture in ["building_workshop","building_furnace"]:
 			density += .0008
-		density += .0012*wet
-		var temperature := 1. if hot or fires.has(at) else 0.
 		var old_i: int = old.get(at,-1)
 		var value := previous[old_i] if old_i>=0 else density
-		var temp := warmth[old_i] if old_i>=0 else temperature
+		var temp := warmth[old_i] if old_i>=0 else 0.
 		cells[at] = state.level.size()
 		state.rest.append(density)
 		state.level.append(value)
-		state.source.append(temperature)
 		state.heat.append(temp)
+		state.humidity.append(humidity[old_i] if old_i>=0 else 0.)
+		state.field[VECTORS+index+3] = state.humidity[-1]
 		state.offsets.append(index)
-		state.field[index] = value*TILE
-		state.field[index+1] = value*TILE
+		state.field[index] = (value+.0012*state.humidity[-1])*TILE
+		state.field[index+1] = state.field[index]
 		state.field[index+2] = temp
+	update_sources(viewer,old)
 	for at: Vector3i in cells:
 		var a: int = rooms.ventilated[at]
 		for axis in 3:
@@ -109,7 +99,40 @@ func rebuild(viewer) -> void:
 			state.edges.append(axis)
 			state.area.append(opening)
 			state.wind.append(0.)
-	volume.visible = not cells.is_empty()
+
+
+# Wet floors and moving heat sources do not change the opening graph.
+# Replace the input arrays without touching an in-flight integration.
+func update_sources(viewer, previous: Variant = null) -> void:
+	var map = viewer.terrain
+	var rooms = map.rooms
+	var fires := {}
+	for p: Vector3 in viewer.fire_sources:
+		fires[Vector3i(floori(p.x),floori(p.z),floori(p.y))] = true
+	var water := PackedFloat32Array()
+	var source := PackedFloat32Array()
+	water.resize(cells.size())
+	source.resize(cells.size())
+	for at: Vector3i in cells:
+		var flags: int = rooms.ventilated[at]
+		var word: int = map.get_cell(at.x,at.y,at.z)
+		var wet := float((word>>16)&7)/7.
+		var hot := wet>0. and bool(word&(1<<19))
+		var moisture := 0. if hot else maxf(wet,viewer.lighting.climate.x if flags&rooms.SKY else 0.)
+		var temperature := 1. if hot or fires.has(at) else 0.
+		var i: int = cells[at]
+		water[i] = moisture
+		source[i] = temperature
+		if previous!=null and not previous.has(at):
+			state.heat[i] = temperature
+			state.humidity[i] = moisture
+			var offset := state.offsets[i]
+			state.field[offset+2] = temperature
+			state.field[offset] = (state.level[i]+.0012*moisture)*TILE
+			state.field[offset+1] = state.field[offset]
+			state.field[VECTORS+offset+3] = moisture
+	state.water = water
+	state.source = source
 
 
 # The worker owns the atmospheric RGB values only. Reapply DF's absolute
@@ -118,8 +141,9 @@ func set_flows(values: Dictionary) -> void:
 	flows.clear()
 	for at: Vector3i in values:
 		var q := Vector3i(at.x,at.z,at.y)-origin
-		if q[q.min_axis_index()]>=0 and q.x<SIZE.x and q.y<SIZE.y and q.z<SIZE.z:
-			flows[4*(q.x+SIZE.x*(q.z+SIZE.z*q.y))+3] = values[at]
+		if q.x<0 or q.y<0 or q.z<0 or q.x>=SIZE.x or q.y>=SIZE.y or q.z>=SIZE.z:
+			continue
+		flows[4*(q.x+SIZE.x*(q.z+SIZE.z*q.y))+3] = values[at]
 	merge_flows()
 
 
@@ -145,6 +169,8 @@ class Simulation:
 	var rest := PackedFloat32Array()
 	var heat := PackedFloat32Array()
 	var source := PackedFloat32Array()
+	var humidity := PackedFloat32Array()
+	var water := PackedFloat32Array()
 
 	func integrate(climate: Vector3, count: int) -> void:
 		for i in count:
@@ -153,7 +179,12 @@ class Simulation:
 	func step(climate: Vector3) -> void:
 		var mass := PackedFloat32Array()
 		var energy := PackedFloat32Array()
+		var moisture := PackedFloat32Array()
+		moisture.resize(level.size())
 		mass.resize(level.size())
+		for offset in offsets:
+			for axis in 3:
+				field[VECTORS+offset+axis] = 0.
 		energy.resize(level.size())
 		for k in area.size():
 			var i := edges[3*k]
@@ -166,6 +197,13 @@ class Simulation:
 			var amount := STEP*area[k]
 			var flux := amount*(.11*(level[i]-level[j])+velocity*level[i if velocity>0 else j])
 			var warmth := amount*(.18*(heat[i]-heat[j])+velocity*heat[i if velocity>0 else j])
+			var vapour := amount*(.14*(humidity[i]-humidity[j])+velocity*humidity[i if velocity>0 else j])
+			moisture[i] -= vapour
+			moisture[j] += vapour
+			var coordinate := 0 if axis==0 else (2 if axis==1 else 1)
+			var flow := velocity*area[k]*(.5 if axis!=1 else -.5)
+			field[VECTORS+offsets[i]+coordinate] += flow
+			field[VECTORS+offsets[j]+coordinate] += flow
 			mass[i] -= flux
 			mass[j] += flux
 			energy[i] -= warmth
@@ -175,7 +213,9 @@ class Simulation:
 			level[i] = lerpf(level[i]+mass[i],rest[i],.023)
 			heat[i] = lerpf(heat[i]+energy[i],source[i],.052)
 			field[offset] = field[offset+1]
-			field[offset+1] = level[i]*TILE
+			humidity[i] = clampf(lerpf(humidity[i]+moisture[i],water[i],.04),0.,1.)
+			field[VECTORS+offset+3] = humidity[i]
+			field[offset+1] = (level[i]+.0012*humidity[i])*TILE
 			field[offset+2] = heat[i]
 
 
@@ -184,6 +224,8 @@ func tick(dt: float, climate: Vector3) -> void:
 	if task>=0 and WorkerThreadPool.is_task_completed(task):
 		close()
 		if not discard:
+			pending.water = state.water
+			pending.source = state.source
 			state = pending
 			merge_flows()
 		pending = null
@@ -200,10 +242,11 @@ func tick(dt: float, climate: Vector3) -> void:
 		pending.area = state.area
 		pending.rest = state.rest
 		pending.source = state.source
+		pending.water = state.water
+		pending.humidity = state.humidity.duplicate()
 		discard = false
 		elapsed -= STEP*count
 		task = WorkerThreadPool.add_task(pending.integrate.bind(climate,count),false,"Room ventilation")
-	material.set_shader_parameter("phase",1. if task>=0 else minf(1.,elapsed/STEP))
 
 
 func close() -> void:

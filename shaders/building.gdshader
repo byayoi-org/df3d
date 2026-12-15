@@ -8,6 +8,7 @@ uniform float ambient_scale = .5;
 uniform sampler2D grain_map : repeat_enable, filter_linear_mipmap_anisotropic;
 varying vec3 point;
 varying flat vec3 finish;
+varying flat vec2 workmanship;
 varying flat vec4 paint;
 varying flat vec4 df_finish;
 varying float elevation;
@@ -26,13 +27,20 @@ void vertex() {
 	vec2 origin = MODEL_MATRIX[3].xz;
 	UV += fract(origin * vec2(.753, .471));
 	df_finish = df_dyed_finish(df_lookup(df_instance_id(INSTANCE_CUSTOM.xy)),INSTANCE_CUSTOM.w);
-	finish = vec3(mod(INSTANCE_CUSTOM.x,32.0), INSTANCE_CUSTOM.z, fract(dot(origin,vec2(.317,.715))));
+	float craft = floor(INSTANCE_CUSTOM.z*.25);
+	workmanship = vec2(mod(craft,8.)/7.,floor(craft/8.)/3.);
+	finish = vec3(mod(INSTANCE_CUSTOM.x,32.0), mod(INSTANCE_CUSTOM.z,4.), fract(dot(origin,vec2(.317,.715))));
 	paint = CUSTOM0;
 	if (df_finish.a >= 0.0 && mod(INSTANCE_CUSTOM.y,32.0) > .5) { paint.a = 0.0; }
 	elevation = VERTEX.y;
 }
 
+uniform sampler2D fort_sun_filter : filter_nearest, repeat_disable;
+
+varying vec3 sun_path;
+
 void fragment() {
+	sun_path = fort_optics ? textureLod(fort_sun_filter,SCREEN_UV,0.).rgb : vec3(1.);
 	bool primary = paint.a < .1;
 	bool stone = (primary && finish.x > .5) || (paint.a > .3 && paint.a < .5);
 	bool wood = !stone && paint.a < .3;
@@ -82,6 +90,9 @@ void fragment() {
 	if (resolved) {
 		base *= df_pattern(point,df_pattern_weights(family),relief,length(fwidth(point)));
 	}
+	float wear = workmanship.y*smoothstep(.09,.35,abs(flecks)+.33*abs(pattern));
+	float buff = workmanship.x*smoothstep(.12,.32,elevation);
+	if (primary) {base=mix(base,base*vec3(.66,.61,.53),wear);}
 	ALBEDO = df_output(base);
 	if (abs(paint.a - .9) < .01) {
 		bool fungus = paint.g > paint.r;
@@ -90,6 +101,7 @@ void fragment() {
 	}
 	METALLIC = resolved ? df_metal(family) : (metal ? .68 : 0.0);
 	ROUGHNESS = clamp((resolved ? df_roughness(family) : (metal ? .38 : (wood ? .62 : .79))) + .34*relief,.16,.96);
+	if (primary) {ROUGHNESS=clamp(ROUGHNESS+.14*wear-.18*buff,.1,.98);}
 	if (paint.a > .75 && paint.a < .86) {
 		RIM = .16;
 		RIM_TINT = .72;
@@ -97,8 +109,11 @@ void fragment() {
 	ROUGHNESS = min(.99,sqrt(ROUGHNESS*ROUGHNESS + min(.12,.15*dot(grad,grad))));
 	vec3 n = mat3(INV_VIEW_MATRIX)*NORMAL;
 	vec4 field = irradiance(point,n);
-	AO = fortress_ao(field.a);
-	IRRADIANCE = fortress_ambient(field,n,ambient_scale);
-	RADIANCE = room_reflection(point,n,CAMERA_POSITION_WORLD,ROUGHNESS,field);
+
+	IRRADIANCE = surface_diffuse(SCREEN_UV,fortress_ambient(field,n,ambient_scale));
+	RADIANCE = surface_gloss(SCREEN_UV,room_reflection(point,n,CAMERA_POSITION_WORLD,ROUGHNESS,field));
 	weather(point,n,field.a,TIME,ALBEDO,ROUGHNESS);
+	EMISSION += local_direct(SCREEN_UV,ALBEDO,METALLIC,SPECULAR,dot(NORMAL,VIEW));
 }
+
+#include "res://shaders/fortress_light.gdshaderinc"

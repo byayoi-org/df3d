@@ -20,7 +20,12 @@ var jump_requested := false
 var dirty := true
 var anchor: Vector3i
 var patch: StaticBody3D
+var patches := {}
+var expiry := {}
+var approach := Vector3i.ZERO
 var ramp_shapes := {}
+var arrival := PackedVector3Array()
+var arrival_speed := 0.
 
 
 func _init(map, objects, dimensions: Vector3i) -> void:
@@ -60,6 +65,74 @@ func can_land(at: Vector3i) -> bool:
 		return false
 	var kind := fixture(at)
 	return kind.is_empty() or kind in DECKS or kind in ["building_road_paved","building_road_dirt","building_farmplot"]
+
+
+func clear_for_eye(at: Vector3i, height: float) -> bool:
+	if not terrain.rooms.passable.has(at) or not terrain.known(at):
+		return false
+	var center := Vector3(at.x+.5,at.z+height,at.y+.5)
+	var page := Vector3i(at.x>>3,at.y>>3,at.z)
+	for box: AABB in entities.obstacles.get(page,[]):
+		if box.grow(RADIUS).has_point(center):
+			return false
+	return true
+
+
+# Only short, unobstructed paths are camera moves. A distant destination,
+# a different storey or a missing corridor requires a fresh view history.
+func arrival_path(eye: Vector3, height: float) -> void:
+	if eye.distance_squared_to(spawn)>16. or floori(eye.y)!=floori(spawn.y) or fposmod(eye.y,1.)<.12 or fposmod(eye.y,1.)>.7:
+		return
+	var start := Vector3i(floori(eye.x),floori(eye.z),floori(eye.y))
+	var goal := Vector3i(floori(spawn.x),floori(spawn.z),floori(spawn.y))
+	var path := [start]
+	var parent := {start:start}
+	if not clear_for_eye(start,height):
+		return
+	var index := 0
+	while index<path.size() and not parent.has(goal):
+		var current: Vector3i = path[index]
+		index += 1
+		for d: Vector3i in [Vector3i.RIGHT,Vector3i.DOWN,Vector3i.LEFT,Vector3i.UP]:
+			var next := current+d
+			if parent.has(next) or (next-start).length_squared()>16 or not clear_for_eye(next,height):
+				continue
+			if not can_land(next) and fixture(next)!="building_door":
+				continue
+			parent[next] = current
+			path.append(next)
+	if not parent.has(goal):
+		return
+	var at := goal
+	while at!=start:
+		arrival.append(Vector3(at.x+.5,at.z+height+.04,at.y+.5))
+		at = parent[at]
+	arrival.append(Vector3(at.x+.5,at.z+height+.04,at.y+.5))
+	arrival.reverse()
+	var last := eye
+	for point in arrival:
+		var page := Vector3i(floori(point.x/8),floori(point.z/8),floori(point.y))
+		for box: AABB in entities.obstacles.get(page,[]):
+			if box.grow(.055).intersects_segment(last,point)!=null:
+				arrival.clear()
+				return
+		arrival_speed += point.distance_to(last)
+		last = point
+	if arrival_speed>5.:
+		arrival.clear()
+	arrival_speed /= clampf(arrival_speed*.17,.32,.85)
+
+
+func approach_eye(eye: Vector3, dt: float, height: float) -> Vector3:
+	var next := arrival[0]
+	var cell := Vector3i(floori(next.x),floori(next.z),floori(next.y))
+	if not clear_for_eye(cell,height):
+		arrival.clear()
+		return position+Vector3.UP*height
+	var result := eye.move_toward(next,arrival_speed*dt)
+	if result.is_equal_approx(next):
+		arrival.remove_at(0)
+	return result
 
 
 # Prefer the requested storey. An overhead view can be many empty layers
@@ -191,13 +264,23 @@ func tile(at: Vector3i) -> void:
 	elif shape == "BOULDER":
 		box(p + Vector3.UP * .31, Vector3(.67, .62, .67))
 	var kind := fixture(at)
-	if kind in ["building_door","building_hatch"] and entities.details[at][2] & 16:
-		if kind=="building_hatch":
-			floor_tile = true
-			depth = .06
-		else:
-			var rotated: bool = entities.wall_at(at.x,at.y-1,at.z) and entities.wall_at(at.x,at.y+1,at.z)
-			box(p+Vector3.UP*.34,Vector3(.08,.68,.82) if rotated else Vector3(.82,.68,.08))
+	if kind in ["building_door","building_hatch"]:
+		var id: int = entities.details[at][0]
+		var joint: Dictionary = entities.joints.get(id,{})
+		if not joint.is_empty():
+			var pose: Transform3D = joint.frame if kind=="building_door" else joint.down
+			if not joint.shut:
+				pose = joint.swing*pose
+			var bounds: AABB = pose*terrain.brushes.meshes[joint.kind].get_aabb()
+			box(bounds.get_center(),bounds.size)
+		elif entities.details[at][2]&16:
+			# A known closed gate can arrive before its render allocation.
+			if kind=="building_hatch":
+				floor_tile = true
+				depth = .06
+			else:
+				var rotated: bool = entities.wall_at(at.x,at.y-1,at.z) and entities.wall_at(at.x,at.y+1,at.z)
+				box(p+Vector3.UP*.34,Vector3(.08,.68,.72) if rotated else Vector3(.72,.68,.08))
 	if kind in DECKS:
 		floor_tile = true
 		depth = .10
@@ -205,32 +288,54 @@ func tile(at: Vector3i) -> void:
 		box(p - Vector3.UP * (depth * .5), Vector3(1, depth, 1))
 
 
-# A small, world-fixed neighbourhood is independent of frustum, LOD and
-# async mesh publication. Even at terminal velocity we move <1 tile per tick.
+# A patch covers four by four cells of a single floor. A change to the
+# underlying facts retires old collision immediately, including leased pages.
 func rebuild() -> void:
-	if patch:
-		patch.free()
-	patch = StaticBody3D.new()
-	patch.top_level = true
 	anchor = Vector3i(position.floor())
-	dirty = false
-	var area := AABB(Vector3(anchor) - Vector3.ONE * 2, Vector3.ONE * 5)
-	for z in range(maxi(0, anchor.y - 2), mini(dims.z, anchor.y + 3)):
-		for py in range((anchor.z-2)>>3,((anchor.z+2)>>3)+1):
-			for px in range((anchor.x-2)>>3,((anchor.x+2)>>3)+1):
-				for bounds: AABB in entities.obstacles.get(Vector3i(px,py,z),[]):
-					if area.intersects(bounds):
-						box(bounds.get_center(),bounds.size)
-		for y in range(maxi(0, anchor.z - 2), mini(dims.y, anchor.z + 3)):
-			for x in range(maxi(0, anchor.x - 2), mini(dims.x, anchor.x + 3)):
-				tile(Vector3i(x, y, z))
-	add_child(patch)
+	if dirty:
+		for body: StaticBody3D in patches.values():
+			body.free()
+		patches.clear()
+		expiry.clear()
+		dirty = false
+	var now := Time.get_ticks_msec()
+	var low := anchor.min(anchor+approach)-Vector3i(3,2,3)
+	var high := anchor.max(anchor+approach)+Vector3i(3,2,3)
+	for z in range(maxi(0,low.y),mini(dims.z,high.y+1)):
+		for py in range(maxi(0,low.z)>>2,(mini(dims.y-1,high.z)>>2)+1):
+			for px in range(maxi(0,low.x)>>2,(mini(dims.x-1,high.x)>>2)+1):
+				var key := Vector3i(px,py,z)
+				expiry[key] = now+1500
+				if patches.has(key):
+					continue
+				patch = StaticBody3D.new()
+				patch.top_level = true
+				for y in range(py*4,mini(dims.y,py*4+4)):
+					for x in range(px*4,mini(dims.x,px*4+4)):
+						tile(Vector3i(x,y,z))
+				for bounds: AABB in entities.obstacles.get(Vector3i(px>>1,py>>1,z),[]):
+					var point := bounds.get_center()
+					if floori(point.x/4)==px and floori(point.z/4)==py:
+						box(point,bounds.size)
+				add_child(patch)
+				patches[key] = patch
 
 
 func walk(dt: float, direction: Vector3, fast: bool) -> void:
-	if dirty or anchor != Vector3i(position.floor()):
-		rebuild()
 	var motion := direction.normalized() * (RUN if fast else WALK)
+	var forward := Vector3i((motion*.65).round())
+	if dirty or anchor!=Vector3i(position.floor()) or approach!=forward:
+		approach = forward
+		rebuild()
+	var now := Time.get_ticks_msec()
+	for key: Vector3i in expiry.keys():
+		if expiry[key]<now:
+			if absi(key.x*4+2-anchor.x)<=5 and absi(key.y*4+2-anchor.z)<=5 and absi(key.z-anchor.y)<=2:
+				expiry[key] = now+1500
+			else:
+				patches[key].free()
+				patches.erase(key)
+				expiry.erase(key)
 	velocity.x = motion.x
 	velocity.z = motion.z
 	if is_on_floor():

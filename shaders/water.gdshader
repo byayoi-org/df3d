@@ -76,7 +76,7 @@ void fragment() {
 	vec3 through=textureLod(scene_map,uv,clamp(path*.25,0.0,1.5)).rgb*(1.0+caustic);
 	float fresnel=pow(1.0-clamp(dot(NORMAL,VIEW),0.0,1.0),5.0);
 	float foam = (1.0 - smoothstep(.02, .32, min(gap, UV.y) + .04 * wave)) * deep;
-	EMISSION = through * mix(vec3(1.0), transmission * (1.0 - fresnel) * .84, contact);
+	EMISSION = interface_light(SCREEN_UV,uv,VERTEX,mix(vec3(1.0),transmission*(1.0-fresnel)*.84,contact),through);
 	ALBEDO = (vec3(.018,.105,.13) * (vec3(1.0) - transmission) + .3 * foam) * contact;
 	ROUGHNESS = mix(.52, mix(.24, .105, deep) + .24 * foam, contact);
 	SPECULAR = .58 * contact;
@@ -94,7 +94,7 @@ void fragment() {
 		if (use_room_atlas) {
 			capture = room_capture(p+n*.018,reflect(normalize(p-CAMERA_POSITION_WORLD),n),ROUGHNESS);
 		}
-		RADIANCE = capture.a>.5 ? capture : room_reflection(p,n,CAMERA_POSITION_WORLD,ROUGHNESS,field);
+		RADIANCE = interface_reflection(SCREEN_UV,-VERTEX.z,capture.a>.5 ? capture : room_reflection(p,n,CAMERA_POSITION_WORLD,ROUGHNESS,field));
 		IRRADIANCE = fortress_ambient(field,n,ambient_scale);
 	}
 	ALPHA=1.0;

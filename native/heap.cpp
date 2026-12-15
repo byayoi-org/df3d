@@ -1,11 +1,14 @@
-// A read-only GDExtension for the Vulkan device already owned by Godot.
+// Scene compiler and read-only Vulkan heap sampling on the Godot device.
 // No Vulkan instance, device, queue, allocation or window is created here.
 #include "gdextension_interface.h"
+#include <cstdio>
+#include "scene_api.hpp"
 #include <cstdint>
 #include <cstring>
 #include <vector>
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
 #include <windows.h>
 #define EXPORT __declspec(dllexport)
 #else
@@ -127,6 +130,8 @@ void call_ptr(void *, void *, const GDExtensionConstTypePtr *args, GDExtensionTy
     std::memcpy(result,&amounts,sizeof amounts);
 }
 
+#include "scene_bindings.inc"
+
 void initialize(void *, GDExtensionInitializationLevel level) {
     if (level!=GDEXTENSION_INITIALIZATION_SCENE) return;
     make_vector = api<GDExtensionInterfaceGetVariantFromTypeConstructor>("get_variant_from_type_constructor")(GDEXTENSION_VARIANT_TYPE_VECTOR3I);
@@ -164,10 +169,12 @@ void initialize(void *, GDExtensionInitializationLevel level) {
     api<GDExtensionInterfaceClassdbRegisterExtensionClassMethod>("classdb_register_extension_class_method")(library,&class_name,&fn);
     auto destroy = api<GDExtensionInterfaceVariantGetPtrDestructor>("variant_get_ptr_destructor")(GDEXTENSION_VARIANT_TYPE_STRING_NAME);
     for (auto ptr : {&base,&method,&instance,&physical,&empty}) destroy(ptr);
+    binding::start();
 }
 
 void shutdown(void *, GDExtensionInitializationLevel level) {
     if (level!=GDEXTENSION_INITIALIZATION_SCENE) return;
+    binding::stop();
     api<GDExtensionInterfaceClassdbUnregisterExtensionClass>("classdb_unregister_extension_class")(library,&class_name);
     api<GDExtensionInterfaceVariantGetPtrDestructor>("variant_get_ptr_destructor")(GDEXTENSION_VARIANT_TYPE_STRING_NAME)(&class_name);
 }

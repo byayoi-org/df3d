@@ -1,176 +1,112 @@
 extends RefCounted
 
-# Use the lens to schedule work, never to decide which nearby meshes survive.
-# Section centres are in world coordinates, keys in DF block coordinates.
-const EXTENT := Vector3(9.5, 1.75, 9.5)
-const PLAN_STEP := 2.0
-const TURN_STEP := .065
-const DETAIL_STEP := 1.25
-const NEIGHBOURHOOD := 48.0/3.2
-const HALF := Vector3(8,.62,8)
+const Compiler = preload("res://scripts/scene_compiler.gd")
 var leases := {}
-var near_until := {}
-var wanted := {} # visible or close enough to prewarm, true = full detail
+var wanted := {}
 var detail: Array[Vector3i] = []
 var coverage: Array[Vector3i] = []
-var victims: Array[Vector3i] = []
 var revision := -1
 var last_eye := Transform3D.IDENTITY
 var last_lens := Projection()
-var last_levels := Vector2i(-1, -1)
+var last_levels := Vector2i(-1,-1)
 var layout := -1
-var eye_anchor := Vector3.INF
 var focus_anchor := Vector3.INF
-var ranked := []
 var fine := {}
-var recent := {} # recently viewed bases, oldest first, for maps over budget
+var preheat := {}
+var portal_revision := -1
+var next_update := 0
 
 
-func intersects(planes: Array[Plane], center: Vector3, margin: float) -> bool:
-	for plane in planes:
-		if plane.distance_to(center) > margin:
-			return false
-	return true
+func pin(key: Vector3i) -> void:
+	if not leases.has(key):
+		next_update = 0
+	leases[key] = Time.get_ticks_msec()+1500
 
 
-func rank_sections(terrain, eye: Vector3, focus: Vector3, low: int, high: int) -> void:
-	eye_anchor = eye
-	focus_anchor = focus
-	ranked.clear()
-	var now := Time.get_ticks_msec()
-	for at: Vector3 in terrain.rooms.exits:
-		var portal := Vector3i(floori(at.x/16),floori(at.z/16),floori(at.y))
-		leases[portal] = now+2000
-	for key in leases.keys():
-		if leases[key]<now:
-			leases.erase(key)
-	for key in near_until.keys():
-		if near_until[key]<now:
-			near_until.erase(key)
-	for key: Vector3i in terrain.blocks:
-		if key.z < low or key.z > high:
-			continue
-		var center := Vector3(key.x * 16 + 8, key.z + .5, key.y * 16 + 8)
-		var offset := center - focus
-		var separation := (offset.abs()-HALF).max(Vector3.ZERO)
-		separation.y *= 1.4
-		var score := separation.length_squared()
-		score = minf(score,((eye-center).abs()-HALF).max(Vector3.ZERO).length_squared())
-		if score <= 3.75*3.75:
-			near_until[key] = now+600
-		elif near_until.has(key) and score <= 4.6875*4.6875:
-			score *= .60
-		if leases.has(key):
-			score = minf(score,3.75*3.75)
-		# A challenger must be significantly closer to displace a reserved
-		# section. Base this on the plan, independent of worker completion.
-		if fine.has(key):
-			score *= .75
-		ranked.append([score,key,center])
-	ranked.sort()
-	fine.clear()
-	for i in mini(terrain.detail_limit, ranked.size()):
-		fine[ranked[i][1]] = true
+func preload_route(start: Vector3, end: Vector3) -> void:
+	var count := ceili(start.distance_to(end)/4.)
+	for i in count:
+		var point := start.lerp(end,float(i+1)/count)
+		pin(Vector3i(floori(point.x/16.),floori(point.z/16.),floori(point.y)))
 
 
 func refresh(terrain, camera: Camera3D, focus: Vector3, low: int, high: int) -> void:
 	var eye := camera.get_camera_transform()
 	var lens := camera.get_camera_projection()
-	var levels := Vector2i(low, high)
-	var changed: bool = layout!=terrain.layout or last_levels!=levels
-	# At walking distance the eye is the only anchor. Aiming up or turning
-	# around must not drive the high resolution neighbourhood across the map.
-	if eye.origin.y <= high or eye.origin.distance_squared_to(focus) <= 24.0 * 24.0:
-		focus = eye.origin
-	var rerank := changed or eye_anchor.distance_to(eye.origin) >= DETAIL_STEP or focus_anchor.distance_to(focus) >= DETAIL_STEP
-	# Godot reprojects and culls resident 8x8 batches on every render. A
-	# stationary turn never evicts coverage or changes a pending job.
-	if revision==terrain.revision and not rerank and last_lens == lens and last_eye.origin.distance_to(eye.origin) < PLAN_STEP:
-		if ranked.size()<=terrain.resident_limit or last_eye.basis.z.dot(eye.basis.z)>.95:
+	var now := Time.get_ticks_msec()
+	var levels := Vector2i(low,high)
+	var rooms = terrain.rooms
+	if revision==terrain.revision and last_levels==levels and layout==terrain.layout and last_lens==lens and portal_revision==rooms.portals.revision:
+		if now<next_update and last_eye.origin.distance_squared_to(eye.origin)<.16 and focus_anchor.distance_squared_to(focus)<.16 and last_eye.basis.z.dot(eye.basis.z)>.998:
 			return
-	if rerank:
-		rank_sections(terrain, eye.origin, focus, low, high)
+	next_update = now+350
 	revision = terrain.revision
+	layout = terrain.layout
+	last_levels = levels
 	last_eye = eye
 	last_lens = lens
-	last_levels = levels
-	layout = terrain.layout
-	var planes := camera.get_frustum()
-	for i in planes.size():
-		planes[i].d += planes[i].normal.abs().dot(EXTENT) + PLAN_STEP
+	focus_anchor = focus
+	if portal_revision!=rooms.portals.revision:
+		portal_revision = rooms.portals.revision
+		for key: Vector3i in terrain.ranges:
+			for q in terrain.ranges[key]:
+				terrain.ranges[key][q].visible = rooms.portals.terrain_range(key,q)
+	var remaining := 4
+	for at: Vector3 in rooms.exits:
+		if not rooms.portals.admits(Vector3i(floori(at.x/8.),floori(at.z/8.),floori(at.y))):
+			continue
+		leases[Vector3i(floori(at.x/16.),floori(at.z/16.),floori(at.y))] = now+2000
+		remaining -= 1
+		if not remaining:
+			break
+	var height := camera.get_viewport().get_visible_rect().size.y*camera.get_viewport().scaling_3d_scale
+	var focal := height*.5*lens.y.y
+	if camera.projection==Camera3D.PROJECTION_ORTHOGONAL:
+		focal = -focal
+	var request := Compiler.matrix(camera)
+	var d := -eye.basis.z
+	request.append_array(PackedFloat32Array([eye.origin.x,eye.origin.y,eye.origin.z,focus.x,focus.y,focus.z,d.x,d.y,d.z,focal]).to_byte_array())
+	var params := PackedInt32Array([low,high,now,terrain.resident_limit,terrain.detail_limit,int(rooms.portals.indoor)])
+	for key: Vector3i in leases.keys():
+		if leases[key]<now:
+			leases.erase(key)
+		else:
+			params.append_array(PackedInt32Array([key.x,key.y,key.z]))
+	request.append_array(params.to_byte_array())
+	var result := Compiler.submit(&"plan",request).to_int32_array()
 	wanted.clear()
 	detail.clear()
 	coverage.clear()
-	victims.clear()
-	var warm: Array[Vector3i] = []
-	var nearby: Array[Vector3i] = []
-	var background: Array[Vector3i] = []
-	for entry in ranked:
-		var key: Vector3i = entry[1]
-		var full := fine.has(key)
-		var center: Vector3 = entry[2]
-		var distance := ((eye.origin-center).abs()-HALF).max(Vector3.ZERO).length()
-		# Cover the entire sweep between plans, including the corners of
-		# distant sections. Godot culls resident geometry every frame.
-		var visible := intersects(planes, center, TURN_STEP * (distance + EXTENT.length()))
-		var stale: bool = terrain.dirty.has(key)
-		# Fill a saturated detail ring on all sides, even if its outer edge
-		# extends past the minimum warm radius in a sparsely populated area.
-		if not visible and distance > NEIGHBOURHOOD and not full and not leases.has(key):
-			background.append(key)
+	fine.clear()
+	preheat.clear()
+	for i in range(result.size()-4,-1,-4):
+		var key := Vector3i(result[i],result[i+1],result[i+2])
+		if result[i+3]&16 and not terrain.landing_pages.has(key):
+			if terrain.nodes.has(key):
+				terrain.evict(key)
+			terrain.overview.demand(key,{})
 			continue
-		if wanted.size()>=terrain.resident_limit:
-			background.append(key)
-			continue
+		if not terrain.nodes.has(key) or terrain.dirty.has(key):
+			terrain.overview.demand(key,terrain.ranges.get(key,{}))
+		var full := bool(result[i+3]&1)
 		wanted[key] = full
-		if full and (stale or not terrain.detailed.has(key)):
-			if visible:
+		if result[i+3]&4:
+			preheat[key] = true
+		if full:
+			fine[key] = result[i+3]>>5
+			if not terrain.pending.has(key) and (terrain.dirty.has(key) or terrain.detailed.get(key,-1)!=fine[key]):
 				detail.append(key)
-			else:
-				warm.append(key)
-		if not terrain.nodes.has(key) or (stale and (not full or terrain.hold_detail)):
-			if visible:
-				coverage.append(key)
-			else:
-				nearby.append(key)
-	detail.append_array(warm)
-	detail.reverse()
-	coverage.append_array(nearby)
-	# Only build an eviction set if the active levels won't fit. A large
-	# overview can use all its visible pages, with no extra background pages.
-	var limited: bool = ranked.size() > terrain.resident_limit
-	var keep := wanted.duplicate() if limited else {}
-	if limited:
-		# Reuse the last view before spending slots on speculative loads.
-		for key in wanted:
-			recent.erase(key)
-			recent[key] = true
-		var order := recent.keys()
-		for i in maxi(0, order.size() - terrain.resident_limit):
-			recent.erase(order[i])
-		for key: Vector3i in recent:
-			if keep.size()>=terrain.resident_limit:
-				break
-			if not wanted.has(key) and terrain.nodes.has(key) and key.z >= low and key.z <= high:
-				keep[key] = false
-	else:
-		recent.clear()
-	for key in background:
-		if limited:
-			if keep.has(key):
-				if terrain.dirty.has(key):
-					coverage.append(key)
-				continue
-			if keep.size() >= terrain.resident_limit:
-				continue
-			keep[key] = false
 		if not terrain.nodes.has(key) or terrain.dirty.has(key):
 			coverage.append(key)
-	coverage.reverse()
-	if limited or changed:
-		for key: Vector3i in terrain.nodes.keys():
-			if key.z < low or key.z > high or (limited and not keep.has(key)):
-				terrain.evict(key)
-	for key: Vector3i in terrain.detailed:
+	terrain.overview.finish()
+	for key in terrain.pending.keys():
 		if not fine.has(key):
-			victims.append(key)
+			terrain.cancel(key)
+	for key in terrain.detailed.keys():
+		if not fine.has(key):
+			terrain.demote(key)
+	for key: Vector3i in terrain.nodes.keys():
+		if terrain.landing_pages.has(key):
+			continue
+		if key.z<low or key.z>high or (not wanted.has(key) and terrain.nodes.size()+coverage.size()>terrain.resident_limit):
+			terrain.evict(key)

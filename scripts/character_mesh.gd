@@ -1,8 +1,8 @@
 extends RefCounted
 
 # Geometry in millimetres, in the resident rig's model space.
-const HEAD := 17
-const CHEST := 15
+const HEAD := 12
+const CHEST := 11
 const HIP := 1
 # Vertex RGB is sRGB paint. Alpha indexes the finishes in resident_trim.gdshader.
 const HAIR := Color(1,1,1,0)
@@ -21,6 +21,18 @@ var blend := 0.0
 var fit := 0
 
 
+static func shoulder(side: int) -> int:
+	return 13 if side<0 else 31
+
+
+static func digit(side: int, finger: int, segment: int) -> Vector3:
+	var length: float = [62,75,83,76,61][finger]
+	var t: float = [0.,.45,.78,1.][segment]
+	if finger==0:
+		return Vector3(side*(529.+t*18.),1004.-t*50.,-43.+t*31.)
+	return Vector3(side*(567.+t*length*.53),980.-t*length*.84,-76.+(2.5-finger)*23.+t*5.)
+
+
 func begin(bone: int) -> void:
 	count = 0
 	joint = bone
@@ -28,11 +40,53 @@ func begin(bone: int) -> void:
 	tool.begin(Mesh.PRIMITIVE_TRIANGLES)
 
 
+# Preserve the dominant bones and the face/cloth/hair partition in each
+# reduction. All index ranges address the same skinned vertices and UVs.
+func simplify(arrays: Array, step: float) -> PackedInt32Array:
+	var vertices: PackedVector3Array = arrays[Mesh.ARRAY_VERTEX]
+	var joints: PackedInt32Array = arrays[Mesh.ARRAY_BONES]
+	var weights: PackedFloat32Array = arrays[Mesh.ARRAY_WEIGHTS]
+	var paint: PackedColorArray = arrays[Mesh.ARRAY_COLOR]
+	var source: PackedInt32Array = arrays[Mesh.ARRAY_INDEX]
+	var slots := {}
+	var keys: Array[Vector4i] = []
+	var errors := {}
+	for i in vertices.size():
+		var region := roundi(paint[i].a*10.)
+		var scale := step*(.62 if region==3 else 1.)
+		var bin := (vertices[i]/scale).round()
+		var pair := joints[4*i]+64*joints[4*i+1]+4096*region+65536*roundi(weights[4*i+1]*4.)
+		var cell := Vector4i(bin.x,bin.y,bin.z,pair)
+		var err := vertices[i].distance_squared_to(bin*scale)
+		if err<errors.get(cell,INF):
+			slots[cell] = i
+			errors[cell] = err
+		keys.append(cell)
+	var faces := PackedInt32Array()
+	for i in range(0,source.size(),3):
+		var a: int = slots[keys[source[i]]]
+		var b: int = slots[keys[source[i+1]]]
+		var c: int = slots[keys[source[i+2]]]
+		if a!=b and a!=c and b!=c:
+			faces.append(a)
+			faces.append(b)
+			faces.append(c)
+	return faces
+
+
 func finish(key: String, material: ShaderMaterial) -> ArrayMesh:
 	tool.generate_normals()
 	var arrays := tool.commit_to_arrays()
 	var mesh := ArrayMesh.new()
-	mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES,arrays)
+	var lods := {}
+	var previous: int = arrays[Mesh.ARRAY_INDEX].size()
+	if previous>600:
+		for step: float in [.014,.039]:
+			var reduced := simplify(arrays,step)
+			if reduced.size()>=36 and reduced.size()<previous*.92:
+				lods[step*(.7 if key=="face" else 1.)] = reduced
+				previous = reduced.size()
+	mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES,arrays,[],lods)
 	mesh.surface_set_material(0,material)
 	mesh.resource_name = key
 	if key=="face" or "|" in key:

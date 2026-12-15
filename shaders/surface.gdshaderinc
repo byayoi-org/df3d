@@ -7,16 +7,12 @@ uniform sampler2D probes : filter_nearest, repeat_disable;
 uniform vec3 probe_origin;
 uniform bool use_probes = false;
 uniform bool indirect = true;
-const float SECTION_FILL = .36;
-uniform bool immersive = false;
-uniform bool below_cut = false;
 
 uniform sampler2D probe_surfaces : filter_nearest, repeat_disable;
 uniform sampler2D probe_links : filter_nearest, repeat_disable;
 uniform bool filtered_probes = true;
 uniform bool hardware_gloss = false;
 uniform bool smooth_samples = true;
-uniform float transition_fill = 0.0;
 
 int link_bits(vec4 data) {
 	return int(round(data.r*255.0));
@@ -201,28 +197,14 @@ vec4 room_reflection(vec3 p, vec3 n, vec3 eye, float rough, vec4 field) {
 	return result;
 }
 
-// The exposed cut receives direct sun. Below it, a roof removes skylight
-// without attenuating lamp bounce and the room's diffuse fill a second time.
-float fortress_ao(float sky) {
-	return below_cut || immersive ? mix(.82,1.0,sky) : max(SECTION_FILL,.18+.82*sky);
+vec4 fortress_ambient(vec4 field, vec3 n, float energy) {
+	// The field already contains bounced energy. Only open directions
+	// receive diffuse skylight, independent of cutaway inspection.
+	float horizon = clamp(.5+.5*n.y,0.,1.);
+	vec3 sky = mix(vec3(.54,.59,.67),vec3(.8,.89,1.),horizon)*field.a*energy;
+	return vec4(field.rgb+sky,indirect && use_probes ? 1.0 : 0.0);
 }
 
-vec4 fortress_ambient(vec4 field, vec3 n, float energy) {
-	vec3 ambient = vec3(.8,.89,1.0) * energy;
-	if (below_cut || immersive) {
-		// Compatibility shades in sRGB, Forward+ in linear light.
-		float fill = immersive ? 0.0 : (OUTPUT_IS_SRGB ? .36 : .51);
-		if (filtered_probes && immersive) {
-			fill = transition_fill * (OUTPUT_IS_SRGB ? .36 : .51);
-		}
-		vec3 room = vec3(.77,.89,1.0) * fill * (.95 + .1*n.y);
-		ambient = mix(room,ambient,field.a);
-	} else {
-		ambient *= max(SECTION_FILL,field.a);
-	}
-	ambient += field.rgb;
-	return vec4(ambient, indirect && use_probes ? 1.0 : 0.0);
-}
 
 vec2 weather_uv(vec3 p) {
 	return (p.xz-weather_origin.xy)/(max(.001,weather_origin.z)*vec2(textureSize(rain_height,0)));
@@ -268,4 +250,84 @@ vec3 normal_layer(vec3 n, vec3 u, vec3 v, vec2 rg) {
 	vec2 xy = rg * 2.0 - 1.0;
 	vec3 bump = u*xy.x - v*xy.y;
 	return normalize(bump - n * dot(n,bump) + n * sqrt(max(.001,1.0-dot(xy,xy))));
+}
+
+#include "res://shaders/air_path.gdshaderinc"
+
+// Screen signals contain incoming light only. The surface owns the BRDF.
+uniform sampler2D fort_local_light : filter_nearest, repeat_disable;
+uniform sampler2D fort_diffuse : filter_nearest, repeat_disable;
+uniform sampler2D fort_glossy : filter_nearest, repeat_disable;
+uniform sampler2D fort_front : filter_nearest, repeat_disable;
+uniform sampler2D fort_back : filter_nearest, repeat_disable;
+uniform sampler2D fort_interface_gloss : filter_nearest, repeat_disable;
+
+vec3 local_direct(vec2 uv,vec3 pigment,float metal,float spec,float nv) {
+	if (!fort_optics) {return vec3(0.);}
+	vec3 diffuse_light = textureLod(fort_local_light,uv*vec2(1.,.5),0.).rgb;
+	vec3 reflected = textureLod(fort_local_light,uv*vec2(1.,.5)+vec2(0.,.5),0.).rgb;
+	vec3 f0 = mix(vec3(.16*spec*spec),pigment,metal);
+	vec3 fresnel = mix(f0,vec3(1.),pow(1.-clamp(nv,0.,1.),5.));
+	return diffuse_light*pigment*(1.-metal)*(1.-fresnel)+reflected*fresnel;
+}
+
+vec4 surface_diffuse(vec2 uv,vec4 coarse) {
+	if (!fort_optics || !indirect) {return coarse;}
+	vec4 fine = textureLod(fort_diffuse,uv,0.);
+	return vec4(mix(coarse.rgb,fine.rgb,fine.a),coarse.a);
+}
+
+vec4 surface_gloss(vec2 uv,vec4 coarse) {
+	if (!fort_optics || !indirect) {return coarse;}
+	vec4 incoming_light = textureLod(fort_glossy,uv,0.);
+	float weight = incoming_light.a+(1.-incoming_light.a)*coarse.a;
+	return vec4(mix(coarse.rgb,incoming_light.rgb,incoming_light.a/max(.0001,weight)),weight);
+}
+
+vec4 interface_reflection(vec2 screen,float depth,vec4 coarse) {
+	if (!fort_optics) {return coarse;}
+	float z=abs(textureLod(fort_front,screen,0.).x);
+	if (abs(z-depth)>.04) {return coarse;}
+	vec4 fine=textureLod(fort_interface_gloss,screen,0.);
+	float weight=fine.a+(1.-fine.a)*coarse.a;
+	return vec4(mix(coarse.rgb,fine.rgb,fine.a/max(.0001,weight)),weight);
+}
+
+vec3 segment_light(vec4 a,vec4 b,vec3 radiance) {
+	if (a.a<.001) {return vec3(0.);}
+	return max(vec3(0.),b.rgb-a.rgb)/a.a+clamp(b.a/a.a,0.,1.)*radiance;
+}
+
+vec3 interface_light(vec2 screen,vec2 refracted,vec3 vertex,vec3 transmission,vec3 background) {
+	if (!fort_optics) {return background*transmission;}
+	float z=-vertex.z;
+	float slope=fort_air.w>.5?1.:length(vertex)/max(.00001,z);
+	float front=max(0.,z-fort_near)*slope;
+	vec4 a=path_prefix(screen,front);
+	if (a.a<.001) {return a.rgb;}
+	vec4 first=textureLod(fort_front,screen,0.);
+	vec4 next=textureLod(fort_back,refracted,0.);
+	vec4 clear_color=textureLod(fort_clear_hdr,refracted,0.);
+	// Short refracted rays stop before a foreground depth discontinuity.
+	for (int i=1;i<4;i++) {
+		vec2 uv=mix(screen,refracted,float(i)*.25);
+		vec4 sample_color=textureLod(fort_clear_hdr,uv,0.);
+		if (sample_color.a>z+.002 && (clear_color.a<=0.||sample_color.a<clear_color.a-.05)) {
+			refracted=uv;
+			clear_color=sample_color;
+			break;
+		}
+	}
+	float end_at=clear_color.a>0.?max(front,(clear_color.a-fort_near)*slope):fort_air.x;
+	vec4 b=path_prefix(refracted,end_at);
+	vec3 source=clear_color.rgb;
+	float second=(abs(next.r)-fort_near)*slope;
+	if (abs(abs(first.r)-z)<.045 && second>front+.004 && second<end_at) {
+		vec4 middle=path_prefix(refracted,second);
+		vec3 filter_rgb=next.r<0.?next.gba:exp(-vec3(2.1,.78,.46)*min(1.,end_at-second));
+		source=filter_rgb*segment_light(middle,b,source);
+		if (next.r>0.) {source+=(1.-filter_rgb)*vec3(.018,.105,.13);}
+		b=middle;
+	}
+	return a.rgb+a.a*transmission*segment_light(a,b,source);
 }

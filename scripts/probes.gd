@@ -20,7 +20,6 @@ const DENSITY := RAMP | BOULDER | PEBBLES
 const PARTIAL := WINDOW | DENSITY | TRUNK
 var density_samples := {}
 var shadow_columns := {}
-var window_samples := PackedByteArray()
 var apertures := {}
 var openings := PackedVector3Array()
 const M = preload("res://scripts/brushes.gd").Mat
@@ -48,6 +47,8 @@ var sources := PackedByteArray()
 var injected := PackedVector3Array()
 var direct := PackedVector3Array()
 var hdr := PackedFloat32Array()
+var first_leg := PackedFloat32Array()
+var residual: ImageTexture
 var materials := []
 var roof:MultiMeshInstance3D
 var roof_min_y := INF
@@ -60,7 +61,6 @@ var generation := 0
 var immersive := false
 var below_cut := false
 var filtered := true
-var transition_fill := 0.0
 var links: ImageTexture
 var surfaces: ImageTexture
 var transport := PackedByteArray() # R = open half-rays, GBA = incoming light direction
@@ -84,12 +84,6 @@ func initialize(parent:Node3D, shaders:Array) -> void:
 	door_shadows.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_SHADOWS_ONLY
 	parent.add_child(door_shadows)
 	roof.visible=false
-
-
-func set_fill(value: float) -> void:
-	transition_fill = value
-	for material: ShaderMaterial in materials:
-		material.set_shader_parameter("transition_fill",value)
 
 
 func local_index(p:Vector3i) -> int:
@@ -169,9 +163,14 @@ func detail_blocked(mask:int,point:Vector3) -> bool:
 	var y:=clampi(floori(point.y*8),0,7)
 	var z:=clampi(floori(point.z*8),0,7)
 	if mask&WINDOW:
-		if mask&32:
-			return absf(point.x-.5)<.36 and window_samples[8*y+7-z]!=0
-		return absf(point.z-.5)<.36 and window_samples[8*y+x]!=0
+		var u := point.z if mask&32 else point.x
+		var depth := absf((point.x if mask&32 else point.z)-.5)
+		var h := point.y/(.76 if mask&64 else 1.)
+		if depth>=(.15 if mask&64 else .36) or h>1.:
+			return false
+		if minf(minf(u,1.-u),minf(h,1.-h))<.1:
+			return true
+		return depth<(.072 if mask&64 else .17) and (absf(absf(u-.5)-.1667)<.019 or absf(h-.5)<.02)
 	if mask&DENSITY:
 		var turn:=(mask>>5)&3
 		var col:int=[x,7-z,7-x,z][turn]
@@ -291,7 +290,7 @@ func prepare(terrain, entities, focus:Vector3, level:int, immersion:bool) -> voi
 	unexplored = terrain.unexplored
 	if unexplored.immersive != immersion:
 		unexplored.update_visibility(terrain.lower, terrain.upper, immersion)
-	roof.visible=immersion
+	roof.visible=true
 	object_hash=signature
 	for key:Vector3i in terrain.changes:
 		if overlaps(key):
@@ -386,6 +385,9 @@ func columns(mask: int) -> Array:
 func passage(mask: int) -> int:
 	if mask & CLOSED:
 		return 0
+	if mask&WINDOW:
+		# Window bars are evaluated at the crossing, not at cell centre.
+		return VALID | (3 if mask&32 else 12)
 	if not mask & PARTIAL:
 		return VALID | (31 if mask & SLAB else 63)
 	# The probe centre is inside the trunk. Air runs vertically along the
@@ -423,11 +425,9 @@ func connected(i: int, side: int) -> bool:
 
 func rebuild(terrain,entities) -> void:
 	if density_samples.is_empty():
-		var assets:Dictionary=terrain.brushes.assets.info.brushes
-		density_samples[RAMP]=terrain.brushes.voxels[assets.ramp].cells
+		density_samples[RAMP]=terrain.brushes.voxels.ramp.cells
 		density_samples[BOULDER]=terrain.surface.stones.fields[terrain.Stone.BOULDER]
 		density_samples[PEBBLES]=terrain.surface.stones.fields[terrain.Stone.PEBBLES]
-		window_samples=terrain.brushes.voxels[assets.window].cells
 	occupancy.resize(CELLS)
 	occupancy.fill(0)
 	surface.resize(CELLS)
@@ -490,7 +490,7 @@ func rebuild(terrain,entities) -> void:
 				occupancy[index]=mask
 				if mask&(SLAB|CLOSED):
 					surface[index]=reflectance(terrain,key,i,cells[i])
-			if h>=2:
+			if h>=2 or key.z>terrain.upper:
 				blockers[origin+Vector3i(x,h,z)]=mask
 	var doors := []
 	panes.clear()
@@ -513,7 +513,7 @@ func rebuild(terrain,entities) -> void:
 		if kind in ["building_window_glass","building_window_gemstone","building_door","building_floodgate"]:
 			var rotated: bool = terrain.tile_info(p.x,p.y-1,p.z)[0] == "WALL" and terrain.tile_info(p.x,p.y+1,p.z)[0] == "WALL"
 			if kind.begins_with("building_window"):
-				mask = WINDOW | (32 if rotated else 0)
+				mask = WINDOW | 64 | (32 if rotated else 0)
 				if i>=0:
 					var row: PackedByteArray = entities.object_rows[details[0]]
 					var raw: Dictionary = terrain.materials.entries.get(row.decode_u16(row.size()-2),{})
@@ -538,7 +538,7 @@ func rebuild(terrain,entities) -> void:
 			occupancy[i]|=mask
 			if mask&CLOSED:
 				surface[i]=terrain.brushes.assets.diffuse.get(M.WOOD,Vector3(.25,.12,.06))
-		if q.y>=2 and mask:
+		if (q.y>=2 or pos.y>terrain.upper) and mask:
 			blockers[pos]=blockers.get(pos,0)|mask
 	door_shadows.multimesh = shadow_boxes(doors)
 	door_shadows.visible = filtered and not doors.is_empty()
@@ -561,7 +561,7 @@ func rebuild(terrain,entities) -> void:
 			var j := q.x+q.z*SIDE
 			cap[j]=maxi(cap[j],q.y)
 		# Visible storeys have their own meshes, even when the camera is far below the cut.
-		if not immersive or pos.y <= terrain.upper:
+		if pos.y <= terrain.upper:
 			continue
 		if mask&TRUNK:
 			var center:=Vector3(pos)+Vector3(.5,.5,.5)
@@ -616,7 +616,7 @@ func rebuild(terrain,entities) -> void:
 	for i in CELLS:
 		if panes.has(i) and not occupancy[i]&CLOSED:
 			var color: Color = panes[i]
-			faces.encode_u32(4*i,Color(color,.5).to_abgr32())
+			faces.encode_u32(4*i,Color(color,.62 if occupancy[i]&32 else .38).to_abgr32())
 			continue
 		if surface[i]==Vector3.ZERO:
 			continue
@@ -724,6 +724,7 @@ func illuminate(lights:Array, colors := {}, active := []) -> void:
 	last_invalidation=changed.size()
 	field.resize(CELLS*4)
 	hdr.resize(CELLS*4)
+	first_leg.resize(CELLS*4)
 	# Keep matching bounce depths on both sides of a local update. Reading
 	# the final exterior light on pass one would leak extra bounces into
 	# shaded cells below a tree base each time a nearby lamp switches.
@@ -741,7 +742,8 @@ func illuminate(lights:Array, colors := {}, active := []) -> void:
 		field.encode_u32(4*i,sources.decode_u32(4*i))
 		energy[i]=Vector3(base[i*4],base[i*4+1],base[i*4+2])+injected[i]
 		for k in 3:
-			hdr[i*4+k]=maxf(0.,energy[i][k]-direct[i][k])/255.
+			hdr[i*4+k]=maxf(0.,energy[i][k]-injected[i][k])/255.
+			first_leg[4*i+k]=maxf(0.,injected[i][k]-direct[i][k])/255.
 		hdr[i*4+3]=base[i*4+3]/255.
 		bounce[i]=surface[i]*.44 if occupancy[i]&SLAB else Vector3.ZERO
 		if occupancy[i]&CLOSED:
@@ -754,6 +756,11 @@ func illuminate(lights:Array, colors := {}, active := []) -> void:
 	refresh=false
 	moved=false
 	remaining=BOUNCES if not frontier.is_empty() else 0
+	var weak := Image.create_from_data(SIDE,SIDE*LEVELS,false,Image.FORMAT_RGBAF,first_leg.to_byte_array())
+	if residual:
+		residual.update(weak)
+	else:
+		residual = ImageTexture.create_from_image(weak)
 	upload()
 
 
@@ -791,7 +798,7 @@ func step() -> void:
 			# Direct lamps still illuminate neighbouring surfaces and
 			# participate in the next bounce. The rasterizer already paid
 			# for their first leg at this receiver.
-			hdr[4*i+k]=maxf(0.,value[k]-direct[i][k])/255.
+			hdr[4*i+k]=maxf(0.,value[k]-injected[i][k])/255.
 			field[4*i+k]=mini(255,roundi(value[k]))
 	upload()
 
@@ -809,8 +816,6 @@ func upload() -> void:
 	else:
 		texture.update(image)
 	for material:ShaderMaterial in materials:
-		material.set_shader_parameter("below_cut",below_cut)
-		material.set_shader_parameter("immersive",immersive)
 		material.set_shader_parameter("use_probes",true)
 		material.set_shader_parameter("probes",texture)
 		material.set_shader_parameter("probe_links",links)

@@ -1,15 +1,15 @@
 # df3d · 要塞透视
 
-在 Godot 编辑器打开 [project.godot](project.godot)，按 F5 运行 [主场景](main.tscn)。地图、剖面、第一人称观光、灯光和界面都在同一个 Godot 场景里。项目使用 Forward+，一格要塞地形对应 3.2 米，DF 的 X、Y、Z 映射到 Godot 的 X、Z、Y。
+在同一个 Godot Forward+ 场景里浏览本机要塞、查看剖面或进入第一人称观光。DF 的 X、Y、Z 对应 Godot 的 X、Z、Y，每格为 3.2 米。
 
 ## 启动
 
-Linux 运行 `./run.sh`，Windows 运行 `run.cmd`。启动脚本编译采集器、体素生成器和 Godot 显存查询扩展。射线或时域计算着色器有变动时先由 Godot 导入资源，随后运行主场景。已用编辑器打开项目时，可用 `./run.sh -BuildOnly` 或 `run.cmd -BuildOnly` 编译工具和导入资源。可用环境变量 `GODOT` 和 `CXX` 指定 Godot 和 C++20 编译器。Linux 编译采集器需要 OpenSSL 开发文件，Windows 使用 MinGW-w64。
+Linux 运行 `./run.sh`，Windows 运行 `run.cmd`。使用 Godot 编辑器时，首次打开前先运行 `./run.sh -BuildOnly` 或 `run.cmd -BuildOnly`，再打开 [project.godot](project.godot) 按 F5。更新原生代码后请先关闭使用扩展的 Godot 进程，再重新构建。
 
-- [采集器](native/reader.cpp)通过匿名管道提供本机同一用户下的 Steam 53.17 要塞数据。它只读游戏进程，等待要塞地图时可以保持主场景打开。
-- [体素生成器](native/voxel.cpp)接收本地密度笔刷和地形邻域，返回顶点、法线、材质和索引。Godot 负责上传网格和绘制。
-- [显存查询](native/heap.cpp)由 Godot 作为 GDExtension 加载。它读取当前 Vulkan 设备的本地堆容量、进程预算和使用量。构建时由项目使用的 Godot 生成接口头文件，扩展和头文件只放在 `.local/bin`。窗口、输入、绘制和 GPU 资源分配都归 Godot。
-- [资源准备](tools/prepare.py)使用本机安装与资料目录。可用 `ENSHROUDED_DIR`、`DFCN_DIR` 指定路径。首次运行缺少资源时，启动脚本会调用 Python 准备缓存。已有的模型、笔刷、材质和纹理从 `.local/library.json` 与 `.local/assets.bin` 加载。世界和场景资源保留在 `.local`，不随源码分发。
+- 启动脚本调用 Godot、C++20 编译器和 Python 3。Linux 需要 OpenSSL 开发文件，Windows 使用 64 位 MinGW-w64。可用环境变量 `GODOT`、`CXX` 和 `PYTHON` 指定可执行文件。
+- [资源编译器](tools/fortress_assets.py)使用 NumPy 生成要塞的平铺材质、压缩纹理页和低频 mip 链。默认从项目同级的 `dfcn` 目录读取 `data/upstream/df-structures/df.d_basics.xml`，可用 `DFCN_DIR` 指定资料根目录。生成文件为 `.local/fortress.json` 和 `.local/fortress.bin`。
+- [采集器](native/reader.cpp)只读同一用户运行的 Steam 53.17 要塞进程，通过匿名管道交付地图和对象。可以先打开查看器，随后载入要塞存档。
+- [场景扩展](native/scene_api.hpp)和[显存查询](native/heap.cpp)编译到同一份 GDExtension。启动脚本生成 Godot 接口头、编译本地工具并导入计算着色器。实时要塞的连续表面由扩展内部的工作线程生成。
 
 ## 观光与剖面
 
@@ -21,14 +21,18 @@ F1 隐藏界面，F2 切换砌筑构件，F3 切换环境灯具与空气效果�
 
 ## 数据与渲染
 
-[地形](scripts/terrain.gd)按 16×16 单层接收差量。连续体素共用邻域采样，按 8×8 分开提交。[砌体](scripts/buildings/masonry.gd)按墙根、转角、顶面、悬挑和真实支承装配，剖切不改变永久结构。[物件](scripts/objects.gd)按页保留原作编号、成品、摆放与数量。作品按已知题材和关系重绘，无法由记录恢复原始笔触。近处的岩面雕刻会改变网格和法线，远处沿用同一份图案。玻璃窗和宝石窗沿用体素窗框，按实际材料和房间环境表现透射与反射。
+[场景编译器](native/scene.hpp)按完整批次接收 16×16 单层差量，分别维护四个 8×8 子区的已知边界、开口、表面和材质摘要。[区域索引](native/scene_space.hpp)按视锥、开口、落脚点和投影误差安排驻留。子区就绪后只撤销对应的[远景覆盖](scripts/overview.gd)。未揭示区域保持封闭。
 
-[连通与遮挡](scripts/rooms.gd)、[局部光场](scripts/probes.gd)和[空气](scripts/air.gd)使用已揭示地格和门状态。人工布置的灯具、植被细节与普通浮尘只属于画面。烟、雾、材料粉尘、气体和蒸气使用游戏提供的浓度记录。光照使用 Godot Forward+ 的阴影、屏幕空间反射、房间反射探针和体积雾。湿石、金属与水面还会沿反射方向查询相邻的已知格，采样命中面的材质颜色和局部光照。[空气交换](scripts/air_exchange.gd)只沿相通的格面更新日常空气，真实烟尘的格内总量由 DF 决定。
+[岩体](native/scene_surface.hpp)按曲率和镜头能分辨的误差细化。[砌体](scripts/buildings/masonry.gd)根据支承、开口、家具和雕刻边界装配。[原创建模](scripts/buildings/joinery.gd)与[物件](scripts/objects.gd)使用实际的宿主、摆放、品质、磨损和挂载关系。作品按已知题材重绘，记录没有保存原作笔触。[材质流送](scripts/resident_mips.gd)优先加载可见表面的高频细节，未到达的区域使用同一材质的常驻 mip。
 
-透视模式在设备支持时通过 [Godot 相机合成器](scripts/ray_lighting.gd)运行[硬件射线查询](shaders/fortress_rays.glsl)。[加速结构](scripts/ray_acceleration.gd)使用现有体素、建筑、家具、门扇和居民衣装的网格，提供间接光、到灯的可见性、反射与接触阴影。界面分开显示设备状态、已加入的场景实例和最近一帧异步读回的计数。设备缺少查询能力时仍使用 Godot 阴影、格网光场、屏幕空间效果和房间探针。
+[实例管理](native/scene_instances.hpp)按宿主编号和部件序号分配静态槽位，移动或撤走家具时只提交有变化的实例区间。门扇、活板门和随动挂件使用独立的关节变换，同步更新碰撞与遮挡。
 
-[静态阴影](scripts/shadow_pages.gd)按灯位和太阳方向保留深度。接收点申请 8×8 纹素的小块，门扇、舱盖和居民用当帧姿态参与遮挡。连续体素的射线命中读取笔刷混合权重和原作材料，家具读取模型涂色、贴图和覆盖率。直接灯的首段能量从表面接收的低频光中扣除，仍能向邻格反弹。天空、云和室外日照使用同一太阳方向。
+[光照合成](scripts/optics.gd)在不透明绘制前生成深度层级、局部灯簇、静态和动态遮挡、间接光及体积积分。太阳使用引擎方向光和级联阴影。设备支持时，[硬件射线查询](scripts/ray_lighting.gd)补充探针、画外反射与近场遮挡。常规路径使用光栅阴影页、开口、格网光场和屏幕反射。
 
-[帧预算](scripts/frame_budget.gd)根据设备报告的预算、当前占用和已完成的 GPU 帧耗调整显示。显存不足时缩减远处细节、光追驻留和阴影图集，[纹理流送](scripts/resident_mips.gd)从本地原资源读取较小的 mip 链。界面显示显存占用及当前软上限。
+[空气](scripts/air.gd)保留已知烟、雾、粉尘、气体和蒸气读数，按需细分高浓度事件格。[通风](scripts/air_exchange.gd)只在连通的普通空气之间交换。天空绘制后保留无雾 HDR，再叠加剖面查看灯与相机路径散射。水和玻璃按各段透射和散射合成。透明绘制后进行稀疏测光，整幅画面的时域抗锯齿交给 Godot。
 
-[本地世界场景](scripts/world.gd)使用另行准备的选区与实体摆放数据。在已有选区缓存时可用 `./run.sh --script res://scripts/world.gd -- --cache=render` 浏览。数据来源与坐标说明见[资料说明](analysis/README.md)。
+[帧预算](scripts/frame_budget.gd)按主线程、绘制提交、GPU 时间戳和设备显存余量分配工作。视图缩放只作用于 3D，固定比例时保留用户设定。60 Hz 为目标，实际速度与存档、视图和设备有关。
+
+## 独立的本地世界浏览
+
+[本地世界场景](scripts/world.gd)使用单独的选区与实体摆放数据。[资源准备工具](tools/prepare.py)读取 `ENSHROUDED_DIR` 指定的本机安装，生成 `.local/library.json` 和 `.local/assets.bin`。已有选区缓存时可用 `./run.sh --script res://scripts/world.gd -- --cache=render` 浏览。实时要塞不依赖这套缓存。数据来源与坐标说明见[资料说明](analysis/README.md)。

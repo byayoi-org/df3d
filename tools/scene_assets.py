@@ -73,7 +73,7 @@ def build(archive, source, output):
     props = {}
     for guid,d in archive.fetch('RenderModel'):
         if guid in wanted:
-            props[guid] = assets.model(guid,d,False)
+            props[guid] = assets.model(guid,d)
     if props.keys()!=wanted:
         raise ValueError('Missing decoration models')
     return dict(water=water,source=source,slots=slots,volumes=volumes,props=props,

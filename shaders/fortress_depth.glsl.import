@@ -1,0 +1,14 @@
+[remap]
+
+importer="glsl"
+type="RDShaderFile"
+uid="uid://dttwh0necscny"
+path="res://.godot/imported/fortress_depth.glsl-03d55449af6f4a2bd99a90a769c9b347.res"
+
+[deps]
+
+source_file="res://shaders/fortress_depth.glsl"
+dest_files=["res://.godot/imported/fortress_depth.glsl-03d55449af6f4a2bd99a90a769c9b347.res"]
+
+[params]
+

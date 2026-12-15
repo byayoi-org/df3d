@@ -21,10 +21,8 @@ uniform bool layered;
 uniform bool foliage;
 uniform float wind_time = -1.0;
 uniform bool has_tint;
-uniform bool skinned;
 uniform bool cutout;
 uniform bool two_sided;
-uniform bool is_leaf;
 uniform bool has_height;
 varying flat float brightness;
 varying flat float crown;
@@ -35,8 +33,8 @@ uniform bool keep_fittings = false;
 
 void vertex() {
 	point = (MODEL_MATRIX * vec4(VERTEX,1.0)).xyz;
-	df_finish = df_lookup(main_surface && !foliage && !skinned ? df_instance_id(INSTANCE_CUSTOM.xy) : 0);
-	if (main_surface && !foliage && !skinned) {
+	df_finish = df_lookup(main_surface && !foliage ? df_instance_id(INSTANCE_CUSTOM.xy) : 0);
+	if (main_surface && !foliage) {
 		df_finish = df_dyed_finish(df_finish,INSTANCE_CUSTOM.w);
 	}
 	crown = float(foliage && INSTANCE_CUSTOM.w == 1.0);
@@ -49,18 +47,7 @@ void vertex() {
 		float sway = crown > .5 ? COLOR.r * .55 : clamp(VERTEX.y,0.0,3.0);
 		VERTEX.x+=wind*sway*.026;
 	}
-	brightness = skinned ? 1.0 : INSTANCE_CUSTOM.z;
-	// The frame shares the origin with the door leaf. Only pivot the leaf.
-	int state = INSTANCE_CUSTOM.w<0.0 ? ((-int(INSTANCE_CUSTOM.w)-1)&1) : int(INSTANCE_CUSTOM.w);
-	if (is_leaf && state != 0) {
-		mat3 hinge = mat3(vec3(0,0,1),vec3(0,1,0),vec3(-1,0,0));
-		vec3 pivot = vec3(-0.773,0,0);
-		VERTEX = pivot + hinge * (VERTEX-pivot);
-		NORMAL = hinge * NORMAL;
-		TANGENT = hinge * TANGENT;
-		BINORMAL = hinge * BINORMAL;
-		point = (MODEL_MATRIX * vec4(VERTEX,1.0)).xyz;
-	}
+	brightness = INSTANCE_CUSTOM.z;
 }
 
 void fragment() {
@@ -133,9 +120,9 @@ void fragment() {
 		RADIANCE = world_specular(point,n,normalize(CAMERA_POSITION_WORLD-point),ROUGHNESS,CAMERA_POSITION_WORLD);
 	} else {
 		vec4 field = sample_probes(point,n,crown,weather_sky);
-		AO *= fortress_ao(field.a);
-		IRRADIANCE = fortress_ambient(field,n,ambient_scale);
-		RADIANCE = room_reflection(point,n,CAMERA_POSITION_WORLD,ROUGHNESS,field);
+
+		IRRADIANCE = surface_diffuse(SCREEN_UV,fortress_ambient(field,n,ambient_scale));
+		RADIANCE = surface_gloss(SCREEN_UV,room_reflection(point,n,CAMERA_POSITION_WORLD,ROUGHNESS,field));
 	}
 	weather(point,n,weather_sky,TIME,ALBEDO,ROUGHNESS);
 	if (display==0) { ALBEDO=vec3(.48); ROUGHNESS=1.0; EMISSION=vec3(0); }
@@ -143,4 +130,5 @@ void fragment() {
 		EMISSION=display==4 ? n*.5+.5 : (display==8 ? vec3(distance(point,CAMERA_POSITION_WORLD)/256.0) : ALBEDO);
 		ALBEDO=vec3(0.0); SPECULAR=0.0; METALLIC=0.0;
 	}
+	EMISSION += local_direct(SCREEN_UV,ALBEDO,METALLIC,SPECULAR,dot(NORMAL,VIEW));
 }

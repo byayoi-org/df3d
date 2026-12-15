@@ -439,7 +439,7 @@ func anchor(item: Dictionary, host: ArrayMesh) -> void:
 		origin=Vector2(side*152,198 if boots else 62)
 		span=53. if boots else 34.
 	elif item.type.begins_with("ITEM_GLOVES_"):
-		joint=42 if side<0 else 72
+		joint=shoulder(side)+1
 		origin=Vector2(side*496,1076)
 		span=25.
 	elif item.type.begins_with("ITEM_PANTS_"):

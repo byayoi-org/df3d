@@ -28,7 +28,122 @@ var pressure := false
 var factor := 1.0
 var last_height := 0.0
 var reduced_fog := false
-var fog_busy := 0.0
+var ray_scale := 1.
+var main_ms := 0.
+var submit_ms := 0.
+var timings := {}
+var completed := -1
+var start := 0
+var cpu_busy := false
+var upload := 4*MIB
+var committed := 0
+var reflected := 0
+var reserved_at_sample := 0
+var delayed_times := {}
+var delayed_counts := {}
+var last_stats := -1
+var unit_cost := Vector3.ZERO
+var slots := 32
+var growth := 0
+var frame := 0
+var spent := PackedInt32Array([0,0,0])
+const SHARE := [.60,.25,.15]
+var requested := PackedInt32Array([0,0,0])
+var protected_bytes := PackedInt32Array([0,0,0])
+var idle_time := 0.
+
+
+func begin() -> void:
+	start = Time.get_ticks_usec()
+	frame += 1
+	lock.lock()
+	upload = (2 if cpu_busy or pressure else 4)*MIB
+	for i in 3:
+		protected_bytes[i] = mini(int(upload*SHARE[i]),requested[i])
+	protected_bytes[0] = maxi(protected_bytes[0],MIB/8)
+	requested.fill(0)
+	spent.fill(0)
+	lock.unlock()
+
+
+func finish() -> void:
+	var elapsed := (Time.get_ticks_usec()-start)*.001
+	main_ms = lerpf(main_ms,elapsed,.08)
+
+
+func consume_times(values: Dictionary) -> void:
+	if values.is_empty() or values.frame==completed:
+		return
+	completed = values.frame
+	for key in values:
+		if key not in ["frame","request_id"]:
+			timings[key] = lerpf(timings.get(key,values[key]),values[key],.067)
+	if values.has_all(["request_id","probe","secondary","gloss"]):
+		delayed_times[values.request_id] = Vector3(values.probe,values.secondary,values.gloss)
+		match_cost(values.request_id)
+		if delayed_times.size()>48:
+			delayed_times.erase(delayed_times.keys()[0])
+
+
+func ray_counts(id: int, count: PackedInt32Array) -> void:
+	if id==last_stats:
+		return
+	last_stats = id
+	delayed_counts[id] = Vector3(count[0],count[1],count[2]+count[3])
+	match_cost(id)
+	if delayed_counts.size()>8:
+		delayed_counts.erase(delayed_counts.keys()[0])
+
+
+# Timestamp completion and asynchronous counters can arrive in either
+# order. Match by dispatch and never charge an unrelated camera sample.
+func match_cost(id: int) -> void:
+	if not delayed_times.has(id) or not delayed_counts.has(id):
+		return
+	var ms: Vector3 = delayed_times[id]
+	var counts: Vector3 = delayed_counts[id]
+	for i in 3:
+		if counts[i]>=256.:
+			var per_k := ms[i]*1000./counts[i]
+			unit_cost[i] = lerpf(unit_cost[i],per_k,.23) if unit_cost[i]>0 else per_k
+	delayed_times.erase(id)
+	delayed_counts.erase(id)
+
+
+func ray_weights() -> Vector3:
+	var result := Vector3.ONE*ray_scale
+	if ray_scale>=1.:
+		return result
+	var baseline := maxf(.001,(unit_cost.x+unit_cost.y+unit_cost.z)/3.)
+	for i in 3:
+		if unit_cost[i]>0.:
+			result[i] = clampf(ray_scale*sqrt(baseline/unit_cost[i]),maxf(.2,ray_scale*.65),minf(1.,ray_scale*1.25))
+	return result
+
+
+# Charges cover all queues, including outstanding growth invisible to the
+# most recent device sample. An idle class lends its allowance to others.
+func reserve(bytes: int, increase: int, category: int, essential := false) -> bool:
+	lock.lock()
+	var available := maxi(0,growth-(committed-reflected))
+	var available_upload := upload
+	requested[category] = maxi(requested[category],spent[category]+bytes)
+	if not essential:
+		for i in 3:
+			if category!=i:
+				available_upload -= maxi(0,protected_bytes[i]-spent[i])
+	var fits := bytes<=available_upload and (essential or increase<=available)
+	if fits:
+		upload -= bytes
+		spent[category] += bytes
+		committed += increase
+	lock.unlock()
+	return fits
+
+
+func publication_deadline() -> int:
+	return Time.get_ticks_usec()+(650 if cpu_busy else 1500)
+
 
 
 func configure(viewport: Viewport, automatic: bool) -> void:
@@ -42,13 +157,14 @@ func configure(viewport: Viewport, automatic: bool) -> void:
 		if heap_available:
 			reading = true
 			RenderingServer.call_on_render_thread(sample_heap)
-	if RenderingServer.get_current_rendering_method()=="forward_plus":
-		RenderingServer.environment_set_volumetric_fog_volume_size(128,64)
-
+	
 
 # Both handles belong to this viewport's RenderingDevice. Never guess a
 # GPU by vendor, name, adapter order or system-wide free VRAM.
 func sample_heap() -> void:
+	lock.lock()
+	var at_start := committed
+	lock.unlock()
 	var rd := RenderingServer.get_rendering_device()
 	var result := Vector3i.ZERO
 	if rd:
@@ -58,6 +174,7 @@ func sample_heap() -> void:
 			result = ClassDB.class_call_static(&"FortressHeap",&"sample",instance,device)
 	lock.lock()
 	amounts = result
+	reserved_at_sample = at_start
 	serial += 1
 	reading = false
 	lock.unlock()
@@ -71,6 +188,7 @@ func update_memory(terrain) -> void:
 		budget = amounts.y*MIB
 		usage = amounts.z*MIB
 		sample_id = serial
+		reflected = reserved_at_sample
 		var request := not reading
 		reading = true
 		lock.unlock()
@@ -87,7 +205,12 @@ func update_memory(terrain) -> void:
 	if budget<=0 or usage==0:
 		usage = engine
 	var reserve := mini(768*MIB,limit/10)
-	headroom = maxi(0,limit-usage-reserve)
+	lock.lock()
+	if not heap_available:
+		reflected = committed
+	growth = maxi(0,limit-usage-reserve)
+	headroom = maxi(0,growth-(committed-reflected))
+	lock.unlock()
 	var high := headroom<64*MIB or (pressure and headroom<mini(512*MIB,limit/6))
 	var stop := usage+32*MIB>=limit or (critical and headroom<64*MIB)
 	if high!=pressure or stop!=critical:
@@ -106,35 +229,44 @@ func tick(viewport: Viewport, terrain, dt: float) -> void:
 		return
 	var gpu := RenderingServer.viewport_get_measured_render_time_gpu(surface)
 	if gpu>0:
-		mean = gpu if mean<=0 else lerpf(mean,gpu,1.0-exp(-dt*8.0))
+		mean = gpu if mean<=0 else lerpf(mean,gpu,1.0-exp(-dt*4.0))
+	submit_ms = lerpf(submit_ms,RenderingServer.viewport_get_measured_render_time_cpu(surface),1.-exp(-dt*4.))
 	seconds += dt
 	if seconds<SAMPLE:
 		return
 	seconds = 0.0
 	update_memory(terrain)
-	busy = busy+SAMPLE if mean>16.6 or pressure else 0.0
-	spare = spare+SAMPLE if mean>0 and mean<12.5 and not pressure else 0.0
-	# Changing the froxel extent also replaces its history. Wait for
-	# sustained load and leave the near range intact during the change.
-	fog_busy = fog_busy+SAMPLE if mean>16.6 or pressure else 0.
-	if RenderingServer.get_current_rendering_method()=="forward_plus":
-		if not reduced_fog and (pressure or fog_busy>=1.):
-			reduced_fog = true
-			RenderingServer.environment_set_volumetric_fog_volume_size(96,48)
-		elif reduced_fog and spare>=1.:
+	cpu_busy = main_ms>6. or submit_ms>3.5
+	slots = 12 if cpu_busy else 32
+	var ray_cost: float = timings.get("rays",0.)
+	var build_cost: float = timings.get("accel",0.)
+	var volume: float = timings.get("volume",0.)
+	var fixed := ray_cost+build_cost+volume+float(timings.get("pages",0.))
+	var stressed := mean>16.6
+	idle_time = idle_time+SAMPLE if mean>0. and mean<13. and build_cost<.6 and not pressure and not cpu_busy else 0.
+	var pixels := maxf(0.,mean-fixed)
+	var pixel_pressure := stressed and fixed<14.9 and pixels>10.
+	busy = busy+SAMPLE if pixel_pressure else 0.
+	spare = spare+SAMPLE if mean>0 and mean<13. and not pressure and not cpu_busy else 0.
+	if stressed and (ray_cost>2.90 or build_cost>.8) and ray_scale>.25:
+		ray_scale = maxf(.25,ray_scale*.8)
+	elif stressed and volume>1.8 and not reduced_fog:
+		reduced_fog = true
+	elif busy>=.5 and auto_scale:
+		var estimate := sqrt(maxf(.01,14.9-fixed)/maxf(.01,pixels))
+		factor = maxf(.6,factor*clampf(estimate,.95,.99))
+		busy = 0.
+	elif spare>=2.:
+		if auto_scale and factor<1.:
+			factor = minf(1.,factor*1.05)
+		elif reduced_fog:
 			reduced_fog = false
-			RenderingServer.environment_set_volumetric_fog_volume_size(128,64)
+		else:
+			ray_scale = minf(1.,ray_scale+.1)
+		spare = 0.
 	if not auto_scale:
 		return
 	var height := viewport.get_visible_rect().size.y
-	if busy>=.5:
-		factor = maxf(.6,factor*.9)
-		busy = 0
-	elif spare>=1.0:
-		factor = minf(1.14,factor+.04)
-		spare = 0
-	elif last_height==height:
-		return
 	last_height = height
 	var nominal := clampf(1080.0/maxf(1,height),.6,.85)
 	if height<=1080.:

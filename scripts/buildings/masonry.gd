@@ -2,18 +2,28 @@ extends "res://scripts/buildings/mesh.gd"
 
 # Same scale as the furniture. X runs along a wall and +Z points out of it.
 const PARTS := ["plinth", "coping", "belt", "soffit", "return", "corbel",
-	"corner", "pier", "lintel", "ashlar_a", "ashlar_b", "reveal"]
+	"corner", "pier", "reveal", "fillet", "end", "joint", "chip", "stud"]
 # +Z rotated around +Y by successive quarter turns, in DF coordinates.
 const NORMALS := [Vector3i.UP, Vector3i.RIGHT, Vector3i.DOWN, Vector3i.LEFT]
 const EMPTY := ["", "EMPTY", "ENDLESS_PIT"]
 const GRADE := ["FLOOR", "SHRUB", "PEBBLES", "SAPLING"]
 const Ramps = preload("res://scripts/ramps.gd")
 const DRAIN := 1 << 11
+enum Work { HEWN, POLISHED, ASHLAR, DRY, FIRED, TIMBER }
+const PROFILES := [
+	[.61,.49,.44,.52], [.42,.68,.47,.72], [1.,1.,1.,1.],
+	[1.05,.61,.54,1.25], [.78,.83,.86,.81], [1.18,1.27,1.62,1.38]]
+const DOORS := ["building_door","building_hatch","building_floodgate"]
 
 
 static func initialize(library) -> void:
 	var library_model := load("res://scripts/buildings/masonry.gd") as GDScript
-	for part in PARTS:
+	var pieces := PARTS.duplicate()
+	for family in 6:
+		for variant in 4:
+			pieces.append("field_%d_%d"%[family,variant])
+			pieces.append("lintel_%d_%d"%[family,variant])
+	for part in pieces:
 		var model = library_model.new()
 		model.draw(part)
 		library.meshes["stone_" + part] = model.finish("stone_" + part, library.shader)
@@ -70,106 +80,293 @@ func draw(key: String) -> bool:
 		"reveal":
 			for i in 5:
 				box(Vector3(0,10+i*20,.25),Vector3(5.8,19.87,2.8),BODY,.32)
-		"lintel":
-			for i in 5:
-				box(Vector3((i-2)*20,6,0),Vector3(19.93,12,33),BODY,.55)
-			box(Vector3(0,6.4,0),Vector3(13,13.8,34),BODY,.65)
-		"ashlar_a","ashlar_b":
-			var phase := int(key.ends_with("_b"))
-			for i in 6:
-				var lo := -50.0
-				var hi := 19.5 if (i+phase)%2 else 34.0
-				while lo < 49.9:
-					var end := minf(50,lo+hi)
-					if end > 42:
-						end = 50
-					var proud := .76 + .11*sin(3.1*lo + i*2.41)
-					box(Vector3((end+lo)*.5, (i+.5)*100/6, -.19),
-						Vector3(end-lo-.13,16.5,proud*2), BODY,.33)
-					lo = end
-					hi = 32.5 + 2.8*sin(i*4.1+lo)
+		"fillet":
+			box(Vector3(0,.21,0),Vector3(100,.56,4.1),BODY,.12)
+		"end":
+			box(Vector3(0,4,.2),Vector3(6,8,5),BODY,.38)
+			box(Vector3(0,8,.2),Vector3(8,2,6),BODY,.26)
+		"joint":
+			beam(Vector3(-16,0,1),Vector3(0,16,1),4,4,BODY,.45)
+		"chip":
+			oval(Vector3(0,1.8,0),Vector3(4.8,2.4,2.3),BODY,7,Basis(Y,.53))
+		"stud":
+			box(Vector3(0,50,1),Vector3(9,100,8),BODY,.38)
+			for h in [7,93]:
+				box(Vector3(0,h,1),Vector3(10,4,9),BODY,.27)
 		_:
-			return false
+			var fields := key.trim_prefix("stone_").split("_")
+			match fields[0]:
+				"field": field(int(fields[1]),int(fields[2]))
+				"lintel": lintel(int(fields[1]),int(fields[2]))
+				_: return false
 	return true
+
+
+# All heads meet both jambs at ±.42 and have a clear lower edge.
+# The door leaf and its decoration have their own transform.
+func lintel(family: int, variant: int) -> void:
+	var lip := 1.2+.42*variant
+	if family==Work.TIMBER:
+		box(Y*6.8,Vector3(100,10.4,28),BODY,.54)
+		for s in BOTH:
+			box(Vector3(42*s,1.7,0),Vector3(15,3.4,33),TRIM,.48)
+			box(Vector3((27+variant*4)*s,6.5,0),Vector3(3,10.6,30),BODY,.26)
+			rod(Vector3(42*s,6,-15),Vector3(42*s,6,15),1.1,TRIM,8)
+	elif family in [Work.ASHLAR,Work.FIRED]:
+		var count := (9 if family==Work.FIRED else 5)+2*(variant&1)
+		var width := 100./count
+		for i in count:
+			var x := width*(i+.5)-50.
+			var shoulder := absf(x)*.039 if variant&2 else 0.
+			var depth := 31.+(lip*2. if i==count/2 else 0.)
+			box(Vector3(x,6.-shoulder*.5,0),Vector3(width-.16,11.8-shoulder,depth),BODY,.43)
+		box(Y*11.1,Vector3(100,1.8,33.+lip),TRIM,.27)
+	elif family==Work.DRY:
+		box(Vector3(0,3,0),Vector3(100,6,33),BODY,.75)
+		var joint := -16.+variant*11.
+		for s in BOTH:
+			var width: float = 50.-s*joint
+			box(Vector3(joint+s*width*.5,9,0),Vector3(width-.29,6,32.+lip*s),BODY,.42)
+	else:
+		box(Y*6,Vector3(100,12,31),BODY,.54 if family==Work.POLISHED else 1.42)
+		for s in BOTH:
+			if family==Work.POLISHED:
+				box(Vector3(0,10,15.5*s),Vector3(99,lip,2),TRIM,.24)
+				box(Vector3(0,3,15.5*s),Vector3(93,1,1),BODY,.19)
+			else:
+				for i in 3+variant:
+					var x := (i+1)*100./(4+variant)-50.
+					box(Vector3(x,5+2*sin(x),15.4*s),Vector3(11,4,.9),BODY,.34,Basis(Z,sin(x)*.22))
+
+
+static func head(map, batch, at: Vector3i) -> void:
+	var roof := at+Vector3i.BACK
+	if not map.known(roof) or not map.has_floor_slab(roof.x,roof.y,roof.z):
+		return
+	var tile: Array = map.tile_info(roof.x,roof.y,roof.z)
+	if tile[1] in ["TREE","ROOT","MUSHROOM"]:
+		return
+	var turn := int(shape(map,at+Vector3i.UP)=="WALL" and shape(map,at+Vector3i.DOWN)=="WALL")
+	var side := Vector3i.UP if turn else Vector3i.RIGHT
+	var supported := shape(map,at+side)=="WALL" and shape(map,at-side)=="WALL"
+	var family := technique(map,roof)
+	var phase := posmod(at.x*3+at.y+at.z*7,4)
+	if not supported:
+		phase &= 1
+	var y: float = 1.-map.SLAB_DEPTH if tile[1]=="CONSTRUCTION" else .98
+	var material: Dictionary = map.material_at(roof.x,roof.y,roof.z)
+	batch.use_material(material)
+	var p := Vector3(at.x+.5,at.z+.68,at.y+.5)
+	var pair: Vector2i = material.get("built" if tile[1]=="CONSTRUCTION" else "natural",Vector2i(map.M.ROCK,map.M.CAVE))
+	batch.put("stone_lintel_%d_%d"%[family,phase],p,Vector3(1,(y-.68)/.12,1),pair.x,pair.y,1,map.SECTION_CAP if at.z==map.upper else 0,turn)
+	batch.use_material({})
+
+
+func field(family: int, variant: int) -> void:
+	if family==Work.TIMBER:
+		for i in 7:
+			box(Vector3(0,(i+.5)*100/7.,.32),Vector3(100,14.15,1.8),BODY,.32)
+		var sign_x := 1 if variant&1 else -1
+		beam(Vector3(-44*sign_x,8,1.2),Vector3(44*sign_x,92,1.2),2.3,6.5,BODY)
+		if variant&2:
+			beam(Vector3(42*sign_x,8,1.2),Vector3(0,47,1.2),2.3,6.5,BODY)
+		return
+	if family in [Work.HEWN,Work.POLISHED]:
+		for i in (5 if family==Work.HEWN else 2):
+			var run := 11.+fmod(i*31.+variant*17.,26.)
+			var h := 8.+fmod(i*43.+variant*16.,81.)
+			var width := 1.7 if family==Work.HEWN else .48
+			box(Vector3(sin(i*9.+variant)*23,h,-.3),Vector3(run,width,1.4),BODY,.18,Basis(Z,.03*sin(h)))
+		return
+	var rows := 13 if family==Work.FIRED else (11 if family==Work.DRY else 9)
+	var height := 100./rows
+	var y := 0.
+	for i in rows:
+		var end_y := height*(i+1)
+		if family==Work.DRY and i<rows-1:
+			end_y += 1.04*sin(i*2.7)
+		var count := 6 if family==Work.FIRED else 4+((i+variant)&1)
+		var x := -50.
+		for j in count:
+			# Redistribute the remainder across every remaining stone.
+			var width := (50.-x)/(count-j)
+			if j<count-1:
+				width = clampf(width+sin(variant*3.2+i*5.3+j*1.7)*2.6,
+					maxf(14.1,50.-x-(count-j-1)*32.8),minf(32.8,50.-x-(count-j-1)*14.1))
+			var joint := .36 if family==Work.DRY else .19
+			var lip := .98+(.63 if family==Work.DRY else .15)*sin(3.1*x+i*2.41)
+			box(Vector3(x+width*.5,(end_y+y)*.5,-.15),Vector3(width-joint,end_y-y-joint,lip*2),BODY,.29)
+			x += width
+		y = end_y
 
 
 static func shape(map, at: Vector3i) -> String:
 	return map.tile_info(at.x,at.y,at.z)[0]
 
 
-static func stepped_foot(map,batch,q: Vector3i,origin: Vector3,i: int,top: float,mat: int,side: int) -> void:
+static func technique(map, at: Vector3i) -> int:
+	var tile: Array = map.tile_info(at.x,at.y,at.z)
+	if tile[1]!="CONSTRUCTION":
+		return Work.POLISHED if tile.size()>2 and tile[2]=="SMOOTH" else Work.HEWN
+	var family: int = map.material_at(at.x,at.y,at.z).get("family",map.Family.STONE)
+	if family==map.Family.WOOD:
+		return Work.TIMBER
+	if family==map.Family.CLAY:
+		return Work.FIRED
+	if family==map.Family.BEDDED:
+		return Work.DRY
+	return Work.ASHLAR
+
+
+# Coordinates on the outward-facing plane. Trim, crown and apron each
+# subtract only the intervals intersecting their own vertical extent.
+static func exclusions(map, at: Vector3i, i: int, origin: Vector3, tangent: Vector3, n: Vector3) -> Array[Rect2]:
+	var out: Array[Rect2] = []
+	var q: Vector3i = at+NORMALS[i]
+	if map.engravings.on_wall(at,NORMALS[i]):
+		out.append(Rect2(-.494,.076,.988,.63))
+	if map.building_tiles.get(q,"") in DOORS:
+		out.append(Rect2(-.5,-.24,1.,.925))
+	var page := Vector3i(q.x>>3,q.y>>3,q.z)
+	for bounds: AABB in map.fittings.get(page,[]):
+		var delta := bounds.get_center()-origin
+		var size := bounds.size*.5
+		if absf(delta.dot(n))>size.dot(n.abs())+.068:
+			continue
+		var r := size.dot(tangent.abs())+.024
+		var x := delta.dot(tangent)
+		if absf(x)<.5+r:
+			out.append(Rect2(x-r,delta.y-size.y-.018,r*2.,bounds.size.y+.036))
+	return out
+
+
+static func segments(cuts: Array[Rect2], low: float, high: float, a := -.5, b := .5) -> Array[Vector2]:
+	var spans: Array[Vector2] = [Vector2(a,b)]
+	for rect in cuts:
+		if rect.position.y>=high or rect.end.y<=low:
+			continue
+		for j in range(spans.size()-1,-1,-1):
+			var s := spans[j]
+			if rect.end.x<=s.x or rect.position.x>=s.y:
+				continue
+			spans.remove_at(j)
+			if rect.position.x>s.x+.026:
+				spans.append(Vector2(s.x,rect.position.x))
+			if rect.end.x<s.y-.026:
+				spans.append(Vector2(rect.end.x,s.y))
+	return spans
+
+
+static func band(batch, key: String, cuts: Array[Rect2], origin: Vector3, i: int, mat: int, side: int,
+		h: float, low: float, high: float, depth: float, a := -.5, b := .5, height := 1.) -> void:
+	var tangent := X.rotated(Y,i*PI*.5)
+	for s in segments(cuts,h+low*height,h+high*height,a,b):
+		var p := origin+tangent*((s.x+s.y)*.5)+Y*h
+		batch.put("stone_"+key,p,Vector3(s.y-s.x,height,depth),mat,side,1,0,i)
+
+
+static func stepped_foot(map,batch,q: Vector3i,origin: Vector3,i: int,top: float,mat: int,side: int,cuts: Array[Rect2],depth: float) -> void:
 	var profile: int = map.ramp_profile(q.x,q.y,q.z)&15 if Ramps.built(map.tile_info(q.x,q.y,q.z)) else Ramps.EDGE[map.climb(q.x,q.y,q.z)]
 	var center := Vector3(q.x,q.z,q.y)
-	var tangent := Vector3.RIGHT.rotated(Y,i*PI*.5)
+	var tangent := X.rotated(Y,i*PI*.5)
 	for step in 8:
-		var p := origin+tangent*((step+.5)/8.0-.5)
-		var grade := Ramps.height(profile,p-center)
-		if grade+.065>=top:
-			continue
-		batch.put("stone_plinth",p+Y*(grade-.054),Vector3(.125,minf(1,(top-grade+.054)/.13),1),mat,side,1,0,i)
+		var x := step*.125-.5
+		var grade := Ramps.height(profile,origin+tangent*(x+.0625)-center)
+		if grade+.065<top:
+			band(batch,"plinth",cuts,origin,i,mat,side,grade-.054,-.01,.13,depth,x,x+.125,minf(1.,(top-grade+.054)/.13))
 
 
 static func place(map, batch, at: Vector3i, wall: bool, mat: int, side: int, top: float) -> void:
-	var p := Vector3(at.x+.5, at.z, at.y+.5)
-	var above := at + Vector3i.BACK
-	var below := at + Vector3i.FORWARD
+	var family := technique(map,at)
+	var profile: Array = PROFILES[family]
+	var p := Vector3(at.x+.5,at.z,at.y+.5)
+	var above := at+Vector3i.BACK
+	var below := at+Vector3i.FORWARD
 	var crown: bool = wall and map.known(above) and shape(map,above) in EMPTY and not map.building_tiles.has(above)
-	var soffit: bool = at.z > map.lower and map.known(below) and not map.building_tiles.has(below) and (
+	var soffit: bool = at.z>map.lower and map.known(below) and not map.building_tiles.has(below) and (
 		shape(map,below) in EMPTY or shape(map,below) in GRADE)
-	var bottom: Vector3 = p - Y*map.SLAB_DEPTH
+	var bottom: Vector3 = p-Y*map.SLAB_DEPTH
 	var edges := 0
 	var front := 0
-	var lengthwise := 0
+	var corners := 0
 	for i in 4:
 		var d: Vector3i = NORMALS[i]
-		var q := at + d
+		var q := at+d
+		if not map.known(q):
+			continue
 		var n := Vector3(d.x,0,d.y)
 		var origin := p+n*.5
-		if soffit and shape(map,below+d) == "WALL" and map.tile_info(below.x+d.x,below.y+d.y,below.z)[1] == "CONSTRUCTION":
-			batch.put("stone_corbel", bottom+n*.5, Vector3.ONE, mat, side, 1, 0, (i+2)%4)
-		if not map.known(q) or map.building_tiles.has(q) or map.engravings.on_wall(at,d):
-			continue
+		var t: Vector3i = NORMALS[(i+1)%4]
+		var tangent := Vector3(t.x,0,t.y)
 		var floor_shape := shape(map,q)
-		if floor_shape not in EMPTY and floor_shape not in GRADE and floor_shape!="RAMP":
+		if soffit and map.known(below+d) and shape(map,below+d)=="WALL":
+			batch.put("stone_corbel",bottom+n*.5,Vector3(1,1,profile[3]),mat,side,1,0,(i+2)%4)
+		if floor_shape not in EMPTY and floor_shape not in GRADE and floor_shape!="RAMP" and not floor_shape.begins_with("STAIR"):
 			continue
+		var cuts := exclusions(map,at,i,origin,tangent,n)
 		if floor_shape in EMPTY:
-			edges |= 1 << i
+			edges |= 1<<i
 			if soffit:
-				batch.put("stone_return",bottom+n*.5,Vector3.ONE,mat,side,1,0,i)
+				band(batch,"return",cuts,origin,i,mat,side,-map.SLAB_DEPTH,-.035,.05,profile[1])
 		if not wall:
+			if shape(map,q)=="FLOOR" and technique(map,q)!=family and at<q and not map.engravings.faces.has(Vector4i(at.x,at.y,at.z,0)):
+				band(batch,"fillet",cuts,origin,i,mat,side,0.,0.,.005,profile[1])
 			continue
 		var grounded := floor_shape in GRADE
-		var start := 0.0 if grounded or floor_shape=="RAMP" else -float(map.SLAB_DEPTH)
-		var scale := Vector3(1,top-start,1)
-		var foot := origin+Y*start
-		var along := at.x if i%2 == 0 else at.y
-		var across := at.y if i%2 == 0 else at.x
-		front |= 1 << i
-		var phase := (along+at.z+across) & 1
-		batch.put("stone_ashlar_a" if phase == 0 else "stone_ashlar_b",foot,scale,mat,side,1,DRAIN if crown else 0,i)
+		var start := 0. if grounded or floor_shape=="RAMP" else -float(map.SLAB_DEPTH)
+		var along := at.x if i%2==0 else at.y
+		var across := at.y if i%2==0 else at.x
+		var phase := posmod(along+across*3+at.z,4)
+		front |= 1<<i
+		if not segments(cuts,start,top,.42,.5).is_empty():
+			corners |= 1<<i
+		var ys := PackedFloat32Array([start,top])
+		for cut in cuts:
+			ys.append(clampf(cut.position.y,start,top))
+			ys.append(clampf(cut.end.y,start,top))
+		ys.sort()
+		for k in range(1,ys.size()):
+			var h := ys[k]-ys[k-1]
+			if h<.045:
+				continue
+			for span in segments(cuts,ys[k-1]+.0001,ys[k]-.0001):
+				var pos := origin+Y*ys[k-1]+tangent*((span.x+span.y)*.5)
+				var width := span.y-span.x
+				if width<.16 or h<.25:
+					batch.put("stone_belt",pos+Y*h*.5,Vector3(width,h/.06,.37),mat,side,1,0,i)
+				else:
+					batch.put("stone_field_%d_%d"%[family,phase],pos,Vector3(width,h,1),mat,side,1,DRAIN if crown else 0,i)
 		if grounded:
-			batch.put("stone_plinth",origin,Vector3.ONE,mat,side,1,0,i)
+			band(batch,"plinth",cuts,origin,i,mat,side,0.,-.01,.13,profile[0],-.5,.5,.55 if family<2 else 1.)
 		elif floor_shape=="RAMP":
-			stepped_foot(map,batch,q,origin,i,top,mat,side)
+			stepped_foot(map,batch,q,origin,i,top,mat,side,cuts,profile[0])
 		if crown:
-			batch.put("stone_coping",origin+Y*top,Vector3.ONE,mat,side,1,0,i)
-		elif shape(map,above) == "FLOOR" and at.z < map.upper and map.known(q+Vector3i.BACK) and shape(map,q+Vector3i.BACK) in EMPTY:
-			batch.put("stone_belt",origin+Y*top,Vector3.ONE,mat,side,1,0,i)
+			band(batch,"coping",cuts,origin,i,mat,side,top,-.05,.018,profile[1])
+		elif at.z<map.upper and map.known(above) and shape(map,above)=="FLOOR" and map.known(q+Vector3i.BACK) and shape(map,q+Vector3i.BACK) in EMPTY:
+			band(batch,"belt",cuts,origin,i,mat,side,top,-.03,.03,profile[1])
 		if floor_shape=="RAMP":
 			continue
-		var tangent: Vector3i = NORMALS[(i+1)%4]
-		if shape(map,at+tangent) == "WALL" and shape(map,at-tangent) == "WALL":
-			if posmod(along+across,3) == 0:
-				batch.put("stone_pier",foot,scale,mat,side,1,0,i)
-		elif grounded and map.known(at+2*d) and shape(map,at+2*d) == "WALL" and map.known(q+tangent) and shape(map,q+tangent) != "WALL":
-			for sign_x in BOTH:
-				batch.put("stone_reveal",foot+Vector3(tangent.x,0,tangent.y)*(.46*sign_x),scale,mat,side,1,0,i)
+		var ends := 0
+		for s in BOTH:
+			var adjacent: Vector3i = at+t*s
+			if not map.known(adjacent):
+				continue
+			if shape(map,adjacent)=="WALL" and technique(map,adjacent)==family and map.known(adjacent+d) and shape(map,adjacent+d)!="WALL":
+				continue
+			ends += 1
+			var opening: bool = map.building_tiles.get(adjacent,"") in DOORS or map.building_tiles.get(q,"") in DOORS
+			var pos: Vector3 = origin+tangent*(.46*s)
+			if not segments(cuts,start,top,.46*s-.035,.46*s+.035).is_empty():
+				batch.put("stone_reveal" if opening else "stone_end",pos,Vector3(1,top if opening else 1.,profile[2]),mat,side,1,0,i)
+		if ends==0 and posmod(along+across,3)==0 and not segments(cuts,start,top,-.05,.05).is_empty():
+			batch.put("stone_stud" if family==Work.TIMBER else "stone_pier",origin+Y*start,Vector3(1,top-start,profile[2]),mat,side,1,0,i)
+			if family==Work.TIMBER and top>.45:
+				batch.put("stone_joint",origin+Y*(top-.17),Vector3.ONE,mat,side,1,0,i)
 	if soffit:
-		lengthwise = int((edges & 10) != 0 and (edges & 5) == 0)
-		batch.put("stone_soffit",bottom,Vector3.ONE,mat,side,1,0,lengthwise)
+		batch.put("stone_soffit",bottom,Vector3.ONE,mat,side,1,0,int((edges&10)!=0 and (edges&5)==0))
 	for i in 4:
-		if not (front & (1<<i) and front & (1<<((i+1)%4))):
-			continue
-		var corner: Vector3i = NORMALS[i] + NORMALS[(i+1)%4]
-		if map.known(at+corner) and shape(map,at+corner) != "WALL" and not map.building_tiles.has(at+corner):
-			batch.put("stone_corner",p+Vector3(corner.x,0,corner.y)*.5,Vector3(1,top,1),mat,side,1,0,i)
+		if corners&(1<<i) and front&(1<<((i+1)%4)):
+			var corner: Vector3i = NORMALS[i]+NORMALS[(i+1)%4]
+			if map.known(at+corner) and shape(map,at+corner)!="WALL" and not map.building_tiles.has(at+corner):
+				var key := "stone_stud" if family==Work.TIMBER else "stone_corner"
+				batch.put(key,p+Vector3(corner.x,0,corner.y)*.5,Vector3(1,top,1),mat,side,1,0,i)

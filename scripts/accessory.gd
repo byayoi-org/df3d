@@ -47,14 +47,14 @@ func build(item: Dictionary, material: ShaderMaterial, slot: int, skin: Skin,
 			bead(Vector3(x+side*12,y-44,17),Vector3(6,11,6),POLISHED,12)
 		"item_ring":
 			var finger := clampi(int(part.trim_prefix("FINGER"))-1,0,4)
-			var base := (46 if finger==0 else 49+4*(finger-1))+(30 if side==1 else 0)
+			var base := shoulder(side)+3+3*finger
 			joint = base
 			var pivot := skin.get_bind_pose(base).affine_inverse().origin*1000.
 			var end := skin.get_bind_pose(base+1).affine_inverse().origin*1000.
 			var center := pivot.lerp(end,(.84 if finger==0 else .43)+slot*.2)
 			loop_at(center,end-pivot,16. if finger==0 else 13.,4.)
 		"item_bracelet":
-			joint = 42 if side<0 else 72
+			joint = shoulder(side)+1
 			var center := Vector3((510-slot*15)*side,1056+slot*16,-81)
 			loop_at(center,Vector3(side,-1.12,.18),72.,7.)
 			loop_at(center+Vector3(side,-1.12,.18)*10.,Vector3(side,-1.12,.18),70.,3.)

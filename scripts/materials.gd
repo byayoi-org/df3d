@@ -93,6 +93,7 @@ func clear() -> void:
 
 
 func receive(data: PackedByteArray) -> void:
+	var pairs := PackedByteArray()
 	var off := 0
 	while off + 15 <= data.size():
 		var id := data.decode_u16(off)
@@ -108,9 +109,11 @@ func receive(data: PackedByteArray) -> void:
 		row.type = data.decode_s16(off + 2)
 		row.index = data.decode_s32(off + 4)
 		entries[id] = row
+		pairs.append_array(PackedByteArray([id&255,id>>8,row.natural.x,row.natural.y]))
 		paint(row)
 		revision += 1
 		off = end
+	preload("res://scripts/scene_compiler.gd").submit(&"pigments",pairs)
 	if texture:
 		texture.update(image)
 

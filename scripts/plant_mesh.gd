@@ -274,3 +274,31 @@ func sapling(lean: float, dead: bool) -> void:
 						stem(joint, joint + dir*.043 + UP*.057, .0018, .0005, bark)
 				else:
 					spray(fork, end, Color("324b23").lerp(Color("668444"), i*.13), lean < 0)
+
+
+func rock_cluster(key: String) -> void:
+	for i in 9:
+		var d := radial(i*GOLDEN_ANGLE)
+		var foot := d*sqrt(i)*.021
+		var span := rng.randf_range(.08,.235)
+		match key:
+			"rock_moss":
+				var base := Vector3(d.x*.1,d.z*.025,-.025)
+				var tip := Vector3(d.x*.041,d.z*.035+.028,.071)
+				leaf(base,tip,.022,Color("54622e").lerp(Color("829051"),rng.randf()))
+				leaf(base,tip*.65+UP*.019,.013,Color("66773b"))
+			"bank_reeds":
+				blade(foot,span*1.47,.006,Color("839149"))
+				if i%3==0:
+					var top := foot+UP*(span+.12)+d*.024
+					stem(foot,top,.004,.002,Color("697b38"))
+					stem(top,top+UP*.048,.009,.006,Color("8d592a"))
+			"hanging_root":
+				var bend := foot-UP*span*.34+d*.03
+				stem(foot,bend,.011,.006,Color("604a30"))
+				stem(bend,bend-UP*span*.66-d*.015,.006,.0007,Color("907856"))
+				stem(bend,bend-UP*span*.33+d*.019,.004,.0004,Color("755230"))
+			"dripstone":
+				var shoulder := foot-UP*span*.28
+				stem(foot,shoulder,span*.18,span*.12,Color("82735f"))
+				stem(shoulder,foot-UP*span+d*.008,span*.12,.0006,Color("cab99d"))

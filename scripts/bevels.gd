@@ -129,11 +129,15 @@ func mesh_for(key: String, mask: int, size: Vector3, library) -> Mesh:
 func register(base: MultiMeshInstance3D, key: String, variants: Dictionary, bounds: AABB, library) -> void:
 	var holder := Node3D.new()
 	base.add_sibling(holder)
+	base.set_meta(&"edge_set",holder)
 	var group := {"key":key, "parts":variants, "near":holder, "box":bounds, "library":weakref(library)}
 	base.tree_entered.connect(func():
 		active[base] = group
 		select(base, group))
 	base.tree_exiting.connect(func(): active.erase(base))
+	if base.is_inside_tree():
+		active[base] = group
+		select(base,group)
 
 
 func select(base: MultiMeshInstance3D, group: Dictionary) -> void:

@@ -2,7 +2,7 @@ extends RefCounted
 
 # Retain the positions and indices at their original upload site. A turn
 # never downloads a Mesh or MultiMesh from the rendering device.
-const MAX_TRIANGLES := 32768
+const MAX_TRIANGLES := 8192
 const MAX_INSTANCES := 16384
 const RESERVED := 12
 const VOXEL := 1
@@ -11,15 +11,12 @@ const HARDWARE := 4
 const LEAF := 8
 const MOVING := 16
 const PAINTED := 32
-const TEXTURED := 64
-const CUTOUT := 128
 const FINISH := 256
-const ACCESSORY := 512
-const FITTINGS := 1024
 const UNIFORM_FINISH := 2048
 const STONE := 4096
+const WATER := 8192
+const GLASS := 16384
 const TILE_RADIUS := 12
-const FRAME := Transform3D(Basis(Vector3(0,0,1),Vector3.UP,Vector3(-1,0,0)),Vector3(-.773,0,.773))
 var cached := {}
 var previous := {}
 var anchor := Vector3i(-500,-500,-500)
@@ -27,6 +24,7 @@ var revision := 0
 var last_materials := -1
 var last_pressure := false
 var instances := []
+var interfaces := []
 var dynamic := []
 var characters := {}
 var skin := preload("res://scripts/ray_skin.gd").new()
@@ -36,7 +34,7 @@ var truncated := false
 var epoch := 0
 
 
-static func retain(mesh: ArrayMesh, arrays: Array, flags := 0, maps := PackedByteArray()) -> void:
+static func retain(mesh: ArrayMesh, arrays: Array, flags := 0) -> void:
 	var positions: PackedVector3Array = arrays[Mesh.ARRAY_VERTEX]
 	var indices: PackedInt32Array = arrays[Mesh.ARRAY_INDEX] if arrays[Mesh.ARRAY_INDEX]!=null else PackedInt32Array()
 	if positions.is_empty():
@@ -51,22 +49,15 @@ static func retain(mesh: ArrayMesh, arrays: Array, flags := 0, maps := PackedByt
 		var subset := indices if count==indices.size() else indices.slice(start,start+count)
 		var points := positions
 		var lookup := PackedByteArray()
-		if flags & TEXTURED:
-			# Two native mip planes followed by UVs in the geometry's local
-			# index space. The UVs can be negative or span multiple repeats.
-			lookup = maps.duplicate()
-			lookup.append_array((arrays[Mesh.ARRAY_TEX_UV] as PackedVector2Array).to_byte_array())
-		elif flags & VOXEL:
+		if flags & VOXEL:
 			lookup = (arrays[Mesh.ARRAY_CUSTOM0] as PackedFloat32Array).to_byte_array()
 		elif flags & PAINTED:
 			lookup = arrays[Mesh.ARRAY_CUSTOM0]
-		if positions.size()>MAX_TRIANGLES*3:
+		if count!=indices.size() or positions.size()>MAX_TRIANGLES*3:
 			var by_vertex := {}
 			var compact := PackedByteArray()
-			var stride := 16 if flags&VOXEL else (8 if flags&TEXTURED else 4)
+			var stride := 16 if flags&VOXEL else 4
 			subset = subset.duplicate()
-			if not lookup.is_empty():
-				compact = maps.duplicate()
 			points = PackedVector3Array()
 			for j in subset.size():
 				var index := subset[j]
@@ -74,7 +65,7 @@ static func retain(mesh: ArrayMesh, arrays: Array, flags := 0, maps := PackedByt
 					by_vertex[index] = points.size()
 					points.append(positions[index])
 					if not lookup.is_empty():
-						var offset := maps.size()+index*stride
+						var offset := index*stride
 						compact.append_array(lookup.slice(offset,offset+stride))
 				subset[j] = by_vertex[index]
 			lookup = compact
@@ -87,19 +78,16 @@ static func retain(mesh: ArrayMesh, arrays: Array, flags := 0, maps := PackedByt
 
 
 static func batch(mm: MultiMesh, kind: String, rows: PackedFloat32Array) -> void:
-	if not mm.mesh.has_meta(&"ray_geometry") or kind=="glazing":
+	if not mm.mesh.has_meta(&"ray_geometry"):
 		return
-	mm.set_meta(&"ray_batch",{"kind":kind,"rows":rows,"poses":{},"states":{}})
+	mm.set_meta(&"ray_batch",{"kind":kind,"rows":rows,"poses":{}})
 
 
-static func hinge(mm: MultiMesh, index: int, value: Variant) -> void:
+static func hinge(mm: MultiMesh, index: int, value: Transform3D) -> void:
 	if not mm.has_meta(&"ray_batch"):
 		return
 	var data: Dictionary = mm.get_meta(&"ray_batch")
-	if value is Transform3D:
-		data.poses[index] = value
-	else:
-		data.states[index] = value
+	data.poses[index] = value
 
 
 func clear() -> void:
@@ -107,6 +95,7 @@ func clear() -> void:
 	previous.clear()
 	characters.clear()
 	last_motion.clear()
+	interfaces = []
 	instances = []
 	dynamic = []
 	anchor = Vector3i(-500,-500,-500)
@@ -118,6 +107,8 @@ func actors(objects, focus: Vector3, pressure: bool) -> bool:
 	var done := skin.take()
 	if not done.is_empty() and done.epoch==epoch and not done.indices.is_empty():
 		done.flags = MOVING
+		done.slot = (int(characters.get(done.id,{}).get("slot",-1))+1)%3
+		done.key = "actor/%d/%d" % [done.id,done.slot]
 		characters[done.id] = done
 	var now := Time.get_ticks_msec()
 	if now-last_pose<80 and done.is_empty():
@@ -169,7 +160,7 @@ func actors(objects, focus: Vector3, pressure: bool) -> bool:
 
 
 func snapshot() -> Dictionary:
-	return {"revision":revision,"fixed":instances,"actors":dynamic,"truncated":truncated}
+	return {"revision":revision,"fixed":instances,"interfaces":interfaces,"actors":dynamic,"truncated":truncated}
 
 
 func add_batch(group: Array, mm: MultiMesh, terrain) -> void:
@@ -177,11 +168,10 @@ func add_batch(group: Array, mm: MultiMesh, terrain) -> void:
 	var rows: PackedFloat32Array = batch_data.rows
 	var name: String = batch_data.kind
 	var emitter := name.begins_with("wick_") or name in ["auto_lamp_mushroom","auto_lamp_carpet"]
-	var frame := name=="door"
 	var shapes: Array = mm.mesh.get_meta(&"ray_geometry")
 	var bounds := mm.mesh.get_aabb()
 	var center := bounds.get_center()
-	for k in mm.instance_count:
+	for k in rows.size()/16:
 		var i := k*16
 		var pose := Transform3D(Vector3(rows[i],rows[i+4],rows[i+8]),Vector3(rows[i+1],rows[i+5],rows[i+9]),
 			Vector3(rows[i+2],rows[i+6],rows[i+10]),Vector3(rows[i+3],rows[i+7],rows[i+11]))
@@ -200,7 +190,6 @@ func add_batch(group: Array, mm: MultiMesh, terrain) -> void:
 			var rgb := (-state-1)>>1
 			color = Color(float(rgb>>14)/127,float((rgb>>7)&127)/127,float(rgb&127)/127).srgb_to_linear()
 			state = (-state-1)&1
-		var opened: bool = frame and batch_data.states.get(k,state!=0)
 		var metal: bool = raw.get("family",-1)==terrain.Materials.Family.METAL
 		var paint := 0
 		if not raw.is_empty() or rows[i+15]<0.:
@@ -210,32 +199,22 @@ func add_batch(group: Array, mm: MultiMesh, terrain) -> void:
 		if mat&31:
 			paint |= STONE
 		for shape in shapes:
-			var transform: Transform3D = pose*FRAME if opened and shape.flags&LEAF else pose
+			var transform: Transform3D = pose
 			var flags: int = shape.flags | paint | (EMITTER if emitter else 0) | (HARDWARE if metal else 0)
+			if name=="glazing":
+				flags |= GLASS
+				if raw.is_empty():
+					color = Color(.79,.88,.92)
+			if name=="door":
+				flags |= LEAF
 			if flags&LEAF or name=="hatch" or name.begins_with("inlay_"):
 				flags |= MOVING
 			var shade := color
-			shade.a = clampf(rows[i+14]*.5,0.,1.)
-			var id := hash([mm.get_instance_id(),k,shape.key])
+			if flags&PAINTED:
+				flags |= int(rows[i+14]*.25)<<16
+			shade.a = clampf(fmod(rows[i+14],4.)*.5,0.,1.)
+			var id := hash([mm.get_instance_id(),k,shape.key,pose])
 			group.append([shape,transform,shade,flags,transform*center,id,transform*bounds])
-
-
-func gather(group: Array, node: Node3D, terrain) -> void:
-	if node is MultiMeshInstance3D:
-		var mm: MultiMesh = node.multimesh
-		if mm and mm.has_meta(&"ray_batch"):
-			add_batch(group,mm,terrain)
-	elif node is MeshInstance3D:
-		var mesh: Mesh = node.mesh
-		if not mesh or not mesh.has_meta(&"ray_geometry"):
-			return
-		var pose := node.global_transform
-		for shape in mesh.get_meta(&"ray_geometry"):
-			group.append([shape,pose,Color(.25,.22,.19),shape.flags,pose*mesh.get_aabb().get_center(),hash(shape.key),pose*mesh.get_aabb()])
-	else:
-		for child in node.get_children():
-			if child is Node3D and not child.has_meta(&"ray_skip"):
-				gather(group,child,terrain)
 
 
 func include_node(current: Dictionary, node: Node3D, map, revision: int) -> void:
@@ -244,7 +223,23 @@ func include_node(current: Dictionary, node: Node3D, map, revision: int) -> void
 	if previous.get(id)==revision:
 		return
 	var group := []
-	gather(group,node,map)
+	if node.has_meta(&"water_geometry"):
+		var water: Dictionary = node.get_meta(&"water_geometry")
+		group.append([water,Transform3D.IDENTITY,Color.WHITE,WATER,water.vertices[0],id])
+	for mm: MultiMesh in node.get_meta(&"ray_batches",[]):
+		add_batch(group,mm,map)
+	var detail := node.get_node_or_null("Detail")
+	if detail:
+		for mm: MultiMesh in detail.get_meta(&"ray_batches",[]):
+			add_batch(group,mm,map)
+		for mesh: Mesh in detail.get_meta(&"ray_surfaces",[]):
+			var pose: Transform3D = detail.transform
+			var bounds := pose*mesh.get_aabb()
+			for shape in mesh.get_meta(&"ray_geometry"):
+				group.append([shape,pose,Color(.25,.22,.19),shape.flags,bounds.get_center(),hash(shape.key),bounds])
+	else:
+		for mm: MultiMesh in node.get_meta(&"ray_proxy",[]):
+			add_batch(group,mm,map)
 	cached[id] = group
 
 
@@ -266,13 +261,9 @@ func collect(viewer, focus: Vector3) -> bool:
 		for y in range((cell.y-radius)>>4,((cell.y+radius)>>4)+1):
 			for x in range((cell.x-radius)>>4,((cell.x+radius)>>4)+1):
 				var key := Vector3i(x,y,z)
-				if map.nodes.has(key):
-					var root: Node3D = map.nodes[key]
-					include_node(current,root,map,0)
-					if map.detailed.has(key):
-						include_node(current,map.detailed[key],map,0)
-					else:
-						include_node(current,root.get_node("Proxy"),map,0)
+				if map.ranges.has(key):
+					for part: Node3D in map.ranges[key].values():
+						include_node(current,part,map,2*int(part.get_meta(&"joint_revision",0))+int(part.has_node("Detail")))
 				for i in 4:
 					var page := Vector3i(x*2+(i&1),y*2+(i>>1),z)
 					if objects.stationary.has(page):
@@ -288,9 +279,13 @@ func collect(viewer, focus: Vector3) -> bool:
 	revision += 1
 	last_pressure = pressure
 	var center := Vector3(cell.x+1,cell.z+.5,cell.y+1)
+	interfaces = []
 	var tiers := [[],[],[],[]]
 	for group in cached.values():
 		for part in group:
+			if part[3]&(WATER|GLASS):
+				interfaces.append(part)
+				continue
 			var delta: Vector3 = part[4]-center
 			var distance := delta.length_squared()
 			if part[3]&VOXEL:

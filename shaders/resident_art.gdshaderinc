@@ -16,17 +16,14 @@ instance uniform vec4 dye = vec4(.46,.46,.46,0.);
 instance uniform vec4 craft = vec4(0.);
 instance uniform vec4 tailoring = vec4(0.);
 instance uniform vec4 band = vec4(0.);
-instance uniform float hand = 0.;
 varying vec3 point;
 
 void vertex() {
-	if (hand != 0.0 && VERTEX.x*hand < 0.) {
-		VERTEX = vec3(0.);
-	} else if (hand == 0. && COLOR.a<.04) {
+	if (COLOR.a<.04) {
 		float drop = 1.-smoothstep(-1.7,.5,UV2.y);
 		VERTEX.x += drop*.014*max(0.,fibre.x+.13)*sin(UV2.y*6.+UV2.x);
 		VERTEX.x *= 1.+.055*fibre.y*drop;
-	} else if (hand == 0. && abs(COLOR.a-.3)<.04 && abs(UV.x-.5)<.24) {
+	} else if (abs(COLOR.a-.3)<.04 && abs(UV.x-.5)<.24) {
 		vec2 p = UV2*100.;
 		float chin = 1.-smoothstep(-101.,-31.,p.y);
 		float cheek = 1.-smoothstep(4.,42.,abs(p.y+31.));
@@ -139,12 +136,6 @@ vec3 textile(int tag,vec2 uv,vec2 body,float lightness,float rim) {
 	} else if (dye.w == 4.) {
 		base *= .95+.096*grain+.033*weave(uv.x*278.+uv.y*39.);
 		base += .125*sheen+.045*smoothstep(.28,.45,rim);
-	} else if (dye.w == 5.) {
-#ifdef TOON
-		base *= .9+.13*rim;
-		base += vec3(.28,.28,.3)*smoothstep(.79,.83,lightness);
-		base += .16*(1.-smoothstep(.02,.06,abs(lightness-.49)));
-#endif
 	}
 	if (tag == 1 && tailoring.y>0.) {
 		// Offset each course of mail by half a ring. Fade below pixel resolution.

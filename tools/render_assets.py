@@ -44,16 +44,6 @@ PROPS = {
     "hawkweed": "env_scatter_grassland_grass_hawkweed_1",
     "yarrow": "env_scatter_grassland_grass_yarrow_1",
 }
-RESIDENT = {
-    "face": "char_player_male_01_head",
-    "neck": "char_player_male_01_neck",
-    "hands": "char_player_male_01_hands",
-    "beard": "char_player_beards_01_char_player_beard_01",
-    "hat": "armor_n_ear_farmer_02_head",
-    "coat": "armor_n_ear_farmer_02_chest",
-    "pants": "armor_n_ear_farmer_02_legs",
-    "boots": "armor_n_ear_farmer_02_feet",
-}
 BLOCK_BYTES = {131: 8, 132: 8, 139: 8, 141: 16, 143: 16, 146: 16}
 CHANNELS = {"albedo":146, "normal":141, "roughness":139, "ao":139,
             "height":139, "metallic":139, "reflectance":139, "emissive":132}
@@ -119,7 +109,6 @@ class RenderAssets:
         self.out = stream
         self.textures = {}
         self.materials = {}
-        self.rig = {}
         self.digest = sha256()
         pe = archive.pe
         for name, size, offsets in [
@@ -224,20 +213,7 @@ class RenderAssets:
             raise ValueError(f"Incomplete second material layer {name}")
         self.materials[guid]=dict(name=name,flags=data[1],channels=channels)
 
-    def resident_rig(self, guid):
-        data = next(blob for key, blob in self.archive.fetch('ModelHierarchyResource') if key == guid)
-        count = unpack_from('<I', data, 48)[0]
-        names, parents, matrices = [span(data, field, stride) for field, stride in ((16,4),(24,2),(40,64))]
-        if not count or any(length != count for _, length in (names, parents, matrices)):
-            raise ValueError('Incomplete joint table')
-        hashes = np.frombuffer(data, '<u4', count, names[0])
-        tree = np.frombuffer(data, '<i2', count, parents[0])
-        binds = np.frombuffer(data, '<f4', count*16, matrices[0]).reshape(count,4,4)[:,:,:3]
-        if (tree < -1).any() or (tree >= np.arange(count)).any() or not np.isfinite(binds).all():
-            raise ValueError('Invalid joint hierarchy')
-        return dict(guid=guid, names=hashes.tolist(), parents=tree.tolist(), binds=binds.tolist())
-
-    def model(self,guid,d,skinned):
+    def model(self,guid,d):
         name=label(d,0)
         bounds=np.frombuffer(d,'<f4',8,16).reshape(2,4)[:,:3]
         scale,origin=np.frombuffer(d,'<f4',6,64).reshape(2,3)
@@ -246,7 +222,7 @@ class RenderAssets:
         lods,nlod=span(d,116,12)
         first,count,pixels=unpack_from('<IIf',d,lods)
         factor, = unpack_from('<f',d,156)
-        if not nlod or not count or pixels!=0 or first+count>total or not 0 < factor < 100 or (skinned and factor!=1):
+        if not nlod or not count or pixels!=0 or first+count>total or not 0 < factor < 100:
             raise ValueError(f"Unsupported LOD or scale: {name}")
         key=d[272:288]
         raw=memoryview(self.archive.read_content(key))
@@ -254,14 +230,6 @@ class RenderAssets:
         vp,vlen=unpack_from('<II',d,320)
         if ip+ilen>len(raw) or vp+vlen>len(raw):
             raise ValueError(f"Invalid model ranges: {name}")
-        if skinned:
-            start, bones = span(d, 212, 2)
-            palette = np.frombuffer(d, '<u2', bones, start)
-            joints = len(self.rig['parents'])
-            skin, length = unpack_from('<II', d, 328)
-            if (d[128:144].hex() != self.rig['guid'] or unpack_from('<HH',d,264) != (bones,joints)
-                    or not bones or palette.max() >= joints or skin+length > len(raw)):
-                raise ValueError(f'Invalid skin palette: {name}')
         surfaces=[]
         positions=[]
         for j in range(first,first+count):
@@ -280,16 +248,6 @@ class RenderAssets:
                 self.save(values.tobytes())
             surface = dict(material=material,vertices=n,indices=ni,offset=offset,
                            source_vertex=vp+v,source_index=ip+2*off)
-            if skinned:
-                if (skin_vertex+n)*8 > length:
-                    raise ValueError(f'Truncated skin: {name}')
-                influences = np.frombuffer(raw, 'u1', n*8, skin+8*skin_vertex).reshape(n,8)
-                local, weights = influences[:,:4], influences[:,4:]
-                if local.max() >= bones or not (weights.sum(axis=1) == 255).all():
-                    raise ValueError(f'Invalid joint or weight: {name}')
-                surface['skin'] = self.save(palette[local].astype('<i4').tobytes())
-                self.save(weights.tobytes())
-                self.materials[material]['skinned'] = True
             surfaces.append(surface)
         points=np.concatenate(positions)
         bounds=bounds*factor
@@ -301,7 +259,7 @@ class RenderAssets:
 
     def props(self):
         selected={}
-        models = PROPS | RESIDENT
+        models = PROPS
         wanted=set(models.values())
         for guid,d in self.archive.fetch("RenderModel"):
             name=label(d,0)
@@ -310,5 +268,4 @@ class RenderAssets:
                     raise ValueError(f"Ambiguous RenderModel {name}")
                 selected[name]=(guid,d)
         self.source_materials=dict(self.archive.fetch("RenderMaterialResource"))
-        self.rig = self.resident_rig(selected[RESIDENT['coat']][1][128:144].hex())
-        return {key:self.model(*selected[name],key in RESIDENT) for key,name in models.items()}
+        return {key:self.model(*selected[name]) for key,name in models.items()}
