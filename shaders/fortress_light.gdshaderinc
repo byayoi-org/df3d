@@ -18,6 +18,9 @@ void light() {
 	vec3 fresnel = mix(f0,vec3(1.),pow(1.-vh,5.));
 	vec3 incident = LIGHT_COLOR*transmission*ATTENUATION;
 	float cosine = nl;
+#ifdef VEGETATION_SURFACE
+	cosine += max(0.,-dot(NORMAL,LIGHT))*leaf_transmission;
+#endif
 #ifdef RESIDENT_SURFACE
 	cosine = max(0.,(dot(NORMAL,LIGHT)+skin_wrap)/(1.+skin_wrap))/(1.+skin_wrap);
 	float longitudinal = dot(strand.xyz,h);

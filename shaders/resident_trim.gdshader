@@ -5,7 +5,6 @@ render_mode cull_disabled, specular_schlick_ggx;
 
 // The portrait, tailoring and fibre marks are pigments. Directional light,
 // shadowing and the half-vector are all evaluated by the scene BRDF.
-uniform sampler2D fort_sun_filter : filter_nearest, repeat_disable;
 
 varying vec3 sun_path;
 varying vec4 strand;
@@ -63,7 +62,7 @@ void fragment() {
 	ROUGHNESS = clamp(rough,.12,.98);
 	SPECULAR = spec;
 	METALLIC = metal;
-	EMISSION += local_direct(SCREEN_UV,ALBEDO,METALLIC,SPECULAR,dot(NORMAL,VIEW));
+	EMISSION += local_direct(SCREEN_UV,ALBEDO,METALLIC,SPECULAR);
 }
 
 #define RESIDENT_SURFACE

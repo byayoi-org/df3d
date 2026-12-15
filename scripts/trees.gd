@@ -1,6 +1,7 @@
 extends RefCounted
 
 const Crown = preload("res://scripts/tree_crown.gd")
+const Rays = preload("res://scripts/ray_scene.gd")
 const BARK = preload("res://scripts/brushes.gd").Mat.BARK
 const CAP_WALL := 12
 const CAP_RAMP := 13
@@ -119,16 +120,18 @@ func initialize(brushes, surface, foliage: ShaderMaterial) -> void:
 	trunk.radial_segments = 8
 	trunk.rings = 0
 	trunk.material = brushes.shader
+	Rays.retain(trunk,trunk.surface_get_arrays(0))
 	brushes.meshes.far_stem = trunk
 	# These shoots are thinner than a density sample. Keep a shared, bent
 	# mesh between the last solid limb and each successive crown joint.
 	var twig := Crown.new("shoot")
 	twig.sprig(Vector3.ZERO, Vector3.UP, Color.WHITE, .044, .018)
-	brushes.meshes.shoot = twig.build("shoot", brushes.shader)
+	brushes.meshes.shoot = twig.build("shoot", brushes.shader, 0)
 	var cap := SphereMesh.new()
 	cap.radial_segments = 10
 	cap.rings = 5
 	cap.material = brushes.shader
+	Rays.retain(cap,cap.surface_get_arrays(0))
 	brushes.meshes.far_cap = cap
 	for material: ShaderMaterial in [brushes.shader, surface.material]:
 		material.set_shader_parameter("tree_paint", palette)
@@ -137,17 +140,17 @@ func initialize(brushes, surface, foliage: ShaderMaterial) -> void:
 			"fronds", "roundleaf", "citrus", "orchard"]:
 		var crown := Crown.new(key)
 		crown.grow(key)
-		brushes.meshes[key] = crown.build(key, foliage)
+		brushes.meshes[key] = crown.build(key, foliage, Rays.FOLIAGE)
 		if key not in ["shelves", "spores", "tubes"]:
 			crown.shrink_to_sapling(key)
-			brushes.meshes["young_" + key] = crown.build("young_" + key, foliage)
+			brushes.meshes["young_" + key] = crown.build("young_" + key, foliage, Rays.FOLIAGE)
 	for token in SPECIES:
 		if SPECIES[token].size() <= 4:
 			continue
 		var key: String = "bud_" + token
 		var bud := Crown.new(key)
 		bud.bud(SPECIES[token][3], Color(SPECIES[token][1]), Color(SPECIES[token][4]))
-		brushes.meshes[key] = bud.build(key, foliage)
+		brushes.meshes[key] = bud.build(key, foliage, Rays.FOLIAGE)
 
 
 # D values 16 and above index the plant table in J.

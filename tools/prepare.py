@@ -1,7 +1,8 @@
-"""Build data exclusively for the independent local world browser."""
+"""Update the world data and material tables in the shared local library."""
 
 from pathlib import Path
 from functools import lru_cache
+from math import prod
 from struct import Struct, unpack_from, pack
 import os
 import json
@@ -173,6 +174,25 @@ MATERIALS = [
 ]
 
 
+def write_voxels(assets):
+    # The world builder does not author the supplied brush library. Relocate
+    # each complete record before publishing the new shared binary.
+    path = OUT / 'library.json'
+    if not path.exists():
+        return {}, {}
+    library = json.loads(path.read_text(encoding='utf8'))
+    models = library['models']
+    with (OUT / 'assets.bin').open('rb') as source:
+        for model in models.values():
+            size = prod(model['size']) + 32*model['vertices'] + 4*model['indices']
+            source.seek(model['offset'])
+            data = source.read(size)
+            if len(data) != size:
+                raise ValueError('Truncated voxel brush in local library')
+            model['offset'] = assets.save(data)
+    return models, library['brushes']
+
+
 def build():
     OUT.mkdir(exist_ok=True)
     (OUT / ".gdignore").touch()
@@ -187,10 +207,11 @@ def build():
         with temp.open("wb") as output:
             assets = RenderAssets(archive, output)
             materials = assets.terrain(MATERIALS)
+            models, brushes = write_voxels(assets)
             props = assets.props()
             tables = import_tables(assets, worlds, materials)
             length = output.tell()
-        result = dict(worlds=worlds['source'], materials=materials,
+        result = dict(worlds=worlds['source'], materials=materials, models=models, brushes=brushes,
                       props=props, surfaces=assets.materials, textures=assets.textures, world_materials=tables,
                       bytes=length, sha256=assets.digest.hexdigest())
         manifest.write_text(json.dumps(result, separators=(",", ":")), encoding="utf-8")

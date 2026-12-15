@@ -84,8 +84,6 @@ struct World {
                                 box(r,1,.25f,.25f,i*.25f,20,12,0,r.material,0,-.375f+.25f*i);
                             }
                             break;
-                        case 5: box(r,1,.59f,1,.21f,4,4,0,0);break;
-                        case 6: box(r,.38f,1,.38f,0,13,13,0,0);break;
                         default: box(r,r.w,.24f,r.h,-.24f,r.cap,r.side,256+r.hue,r.material);
                     }
                     if (r.liquid&7) box(r,r.w,.04f,r.h,.135f*(r.liquid&7)-.04f,9,9,r.liquid>7?2:1,0);

@@ -538,7 +538,9 @@ void finished_goods(Finishes &next, bool building, Addr p, std::string_view name
                     uint16_t materialId) {
     using namespace wire;
     static const std::unordered_set<std::string_view> crafted = {
-        "door", "bed", "chair", "table", "cabinet", "box", "statue", "slab", "book", "sheet", "hatch_cover"};
+        "door", "bed", "chair", "table", "cabinet", "box", "statue", "slab", "book", "sheet", "hatch_cover",
+        "bag", "backpack", "cloth", "thread", "skin_tanned", "pants", "gloves", "goblet", "flask", "bucket",
+        "barrel", "bin", "bracelet", "earring", "ring", "coffin", "cage", "floodgate", "anvil"};
     name.remove_prefix(building ? 9 : 5);
     if (building && name == "hatch")
         name = "hatch_cover";
@@ -557,7 +559,8 @@ void finished_goods(Finishes &next, bool building, Addr p, std::string_view name
             if (!itemClass.starts_with("item_"))
                 return;
             std::string_view part(itemClass.data() + 5, itemClass.size() - 5);
-            if (!crafted.contains(part) || (part != name && !composite))
+            bool bedding = building && name == "bed" && (part == "cloth" || part == "skin_tanned");
+            if (!crafted.contains(part) || (part != name && !composite && !bedding))
                 return;
             Finish f;
             f.item = get<int32_t>(item + 0x1c);
@@ -569,7 +572,7 @@ void finished_goods(Finishes &next, bool building, Addr p, std::string_view name
             f.quality = get<int16_t>(item + 0xc2);
             f.wear = get<int16_t>(item + 0xa4);
             f.material = finish_id(get<int16_t>(item + 0xb8), get<int32_t>(item + 0xbc));
-            f.matched = part == name ? BodyPanel : Unassigned;
+            f.matched = bedding ? Bedding : (part == name ? BodyPanel : Unassigned);
             if (name == "workshop" && part == "table" && materialId && f.material == materialId)
                 f.matched = WorkSurface;
             Bytes details;

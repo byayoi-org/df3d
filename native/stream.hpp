@@ -43,7 +43,7 @@ enum Trim : uint8_t {
     Pages,
     Writing
 };
-enum ComponentSlot : uint8_t { Unassigned, BodyPanel, WorkSurface };
+enum ComponentSlot : uint8_t { Unassigned, BodyPanel, WorkSurface, Bedding };
 struct Finish {
     int32_t item{}, author = -1;
     uint32_t generation{};

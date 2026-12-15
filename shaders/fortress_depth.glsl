@@ -15,11 +15,30 @@ layout(push_constant,std430) uniform View {
 layout(location=0) out vec3 position;
 layout(location=1) flat out vec3 color;
 layout(location=2) flat out int face;
+layout(location=3) out vec3 water_normal;
+
+// Same advected waves as water.gdshader. The two peel layers and visible
+// surface must agree on eye depth even at a grazing view angle.
+float swell(vec2 p,float t) {
+    return sin(dot(p,vec2(2.4,.8))+12.*t)+cos(dot(p,vec2(-.7,2.8))-10.*t);
+}
 
 void main() {
     int projection=view.settings.x;
-    int i=int(indices[gl_VertexIndex])*3;
+    int i=int(indices[gl_VertexIndex])*(projection==2?11:3);
     vec4 p=vec4(coordinates[i],coordinates[i+1],coordinates[i+2],1.);
+    water_normal=vec3(0.,1.,0.);
+    if (projection==2) {
+        water_normal=vec3(coordinates[i+3],coordinates[i+4],coordinates[i+5]);
+        vec2 velocity=vec2(coordinates[i+6],coordinates[i+7]);
+        vec2 flow=velocity/(1.+2.*length(velocity));
+        float stamp=coordinates[i+10];
+        if (stamp>=0.) p.y+=coordinates[i+9]*(1.-smoothstep(0.,.2,intBitsToFloat(view.settings.z)-stamp));
+        vec2 phase=fract(view.origin.w*.5+vec2(0.,.5));
+        float t=view.origin.w*(6.28318530718/60.);
+        float waves=mix(swell(p.xz-flow*phase.x,t),swell(p.xz-flow*phase.y,t),abs(phase.x*2.-1.));
+        p.y+=waves*coordinates[i+8]*.008;
+    }
     int row=(view.settings.y+gl_InstanceIndex/(projection==1?6:1))*4;
     position=vec3(dot(poses[row],p),dot(poses[row+1],p),dot(poses[row+2],p));
     color=poses[row+3].rgb;
@@ -58,6 +77,7 @@ layout(push_constant,std430) uniform View {
 layout(location=0) in vec3 position;
 layout(location=1) flat in vec3 color;
 layout(location=2) flat in int face;
+layout(location=3) in vec3 water_normal;
 layout(location=0) out vec4 result;
 
 void main() {
@@ -79,7 +99,7 @@ void main() {
         vec3 n=normalize(cross(dFdx(position),dFdy(position)));
         vec3 ray=view.direction.w>.5?view.direction.xyz:normalize(position-view.origin.xyz);
         if (view.settings.x==2) {
-            result=vec4(distance_z,n);
+            result=vec4(distance_z,normalize(water_normal));
         } else {
             vec3 tint=pow(mix(vec3(.82),color,.3),vec3(1./max(.35,abs(dot(n,ray)))));
             result=vec4(-distance_z,tint);

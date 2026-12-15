@@ -23,7 +23,7 @@ func _init(key: String) -> void:
 	rng.seed = hash(key)
 
 
-func build(key: String, material: ShaderMaterial) -> ArrayMesh:
+func build(key: String, material: ShaderMaterial, ray_flags := -1) -> ArrayMesh:
 	var arrays := []
 	arrays.resize(Mesh.ARRAY_MAX)
 	arrays[Mesh.ARRAY_VERTEX] = points
@@ -35,8 +35,18 @@ func build(key: String, material: ShaderMaterial) -> ArrayMesh:
 	mesh.resource_name = key
 	var format := Mesh.ARRAY_CUSTOM_RGBA8_UNORM << Mesh.ARRAY_FORMAT_CUSTOM0_SHIFT
 	# Switch when the blade's bend and then its width fall below pixel scale.
-	mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays, [], {.005: middle, .017: far}, format)
+	# Stem-only and leaf-only clusters can repeat a level unchanged.
+	var lods := {}
+	var index_count := near.size()
+	if not middle.is_empty() and middle.size() < index_count:
+		lods[.005] = middle
+		index_count = middle.size()
+	if not far.is_empty() and far.size() < index_count:
+		lods[.017] = far
+	mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays, [], lods, format)
 	mesh.surface_set_material(0, material)
+	if ray_flags >= 0:
+		preload("res://scripts/ray_scene.gd").retain(mesh,arrays,ray_flags)
 	return mesh
 
 

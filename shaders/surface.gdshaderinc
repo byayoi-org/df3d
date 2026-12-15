@@ -11,7 +11,6 @@ uniform bool indirect = true;
 uniform sampler2D probe_surfaces : filter_nearest, repeat_disable;
 uniform sampler2D probe_links : filter_nearest, repeat_disable;
 uniform bool filtered_probes = true;
-uniform bool hardware_gloss = false;
 uniform bool smooth_samples = true;
 
 int link_bits(vec4 data) {
@@ -94,6 +93,11 @@ vec4 sample_probes(vec3 p, vec3 normal, float plant, out float weather_sky) {
 	if (!use_probes) { return vec4(0.0,0.0,0.0,1.0); }
 	vec4 outside = vec4(0.0,0.0,0.0,.42);
 	vec3 point = p + normal * .12 - probe_origin;
+	if (plant > 0.0) {
+		// Keep the normal bias of roots and low leaves above their slab.
+		float ground = floor(p.y - probe_origin.y + .005);
+		point.y = max(point.y,ground + .001);
+	}
 	vec3 size = vec3(64.0,3.0,64.0);
 	float fade = 0.0;
 	if (any(lessThan(point,vec3(0.0))) || any(greaterThanEqual(point,size))) {
@@ -135,11 +139,9 @@ vec4 irradiance(vec3 p, vec3 normal) {
 
 vec4 fortress_radiance(vec4 field) {
 	if (!filtered_probes || !use_probes) { return vec4(0.0); }
-	// Suppress the sky fallback in an unlit volume, leaving scene captures
-	// and direct specular to supply the highlights near an actual source.
-	float energy = max(field.r,max(field.g,field.b));
-	float shield = (1.0-field.a)*(1.0-smoothstep(.0,.18,energy));
-	return vec4(field.rgb*.36,shield);
+	// RADIANCE.a replaces the engine sky. A lamp can brighten a room
+	// without opening the roof, even when a reflection ray has no hit.
+	return vec4(field.rgb*.36,1.0-clamp(field.a,0.0,1.0));
 }
 
 // Trace the reflected direction through the same paired openings used
@@ -147,7 +149,7 @@ vec4 fortress_radiance(vec4 field) {
 // The slab of a descending crossing belongs to the current cell.
 vec4 room_reflection(vec3 p, vec3 n, vec3 eye, float rough, vec4 field) {
 	vec4 result = fortress_radiance(field);
-	if (hardware_gloss || !indirect || !filtered_probes || !use_probes || rough>=.55 || distance(p,eye)>15.0) {
+	if (!indirect || !filtered_probes || !use_probes || rough>=.55 || distance(p,eye)>15.0) {
 		return result;
 	}
 	vec3 start = p+n*.08-probe_origin;
@@ -246,6 +248,34 @@ void weather(vec3 point, vec3 normal, float sky, float t, inout vec3 base, inout
 	rough = mix(mix(rough, .13, wet), .83, snow);
 }
 
+// A staggered row of short, hollow-ground cuts. The trough and its
+// sloping shoulders share a footprint, including on rounded corners.
+void tool_cut(vec3 point, vec3 tangent, vec3 across, float ceiling, float strength,
+		inout vec3 color, inout vec3 normal, inout float rough, inout float occ) {
+	float run = dot(point,tangent);
+	float drift = .035*sin(2.8*run)+.11*run;
+	vec2 plane = vec2(run,dot(point,across)+drift)/vec2(.24,mix(.055,.10,ceiling));
+	float row = floor(plane.y);
+	plane.x += .5*mod(row,2.)+.19*sin(2.31*row);
+	vec2 cell = floor(plane);
+	float seed = fract(52.982*fract(dot(cell,vec2(.06711056,.00583715))));
+	vec2 p = fract(plane)-.5;
+	float taper = 1.-smoothstep(.16,.47,abs(p.x));
+	float h = p.y+.18*(seed-.5)+p.x*(seed-.5)*.24+.23*p.x*p.x;
+	float width = .13+.14*seed;
+	float slope = clamp(h/width,-1.,1.);
+	float hollow = 1.-slope*slope;
+	float weight = strength*taper*hollow;
+	float profile = (.36+.64*seed)*weight;
+	float pit = profile*hollow;
+	vec3 direction = across+tangent*(.11+.098*cos(2.8*run));
+	vec3 nick = direction*(.63*profile*slope);
+	normal = normalize(normal+nick-normal*dot(normal,nick));
+	color *= 1.+.07*seed*weight-.26*pit;
+	occ *= 1.-.18*pit;
+	rough += .09*pit;
+}
+
 vec3 normal_layer(vec3 n, vec3 u, vec3 v, vec2 rg) {
 	vec2 xy = rg * 2.0 - 1.0;
 	vec3 bump = u*xy.x - v*xy.y;
@@ -256,19 +286,20 @@ vec3 normal_layer(vec3 n, vec3 u, vec3 v, vec2 rg) {
 
 // Screen signals contain incoming light only. The surface owns the BRDF.
 uniform sampler2D fort_local_light : filter_nearest, repeat_disable;
+uniform sampler2D fort_sun_filter : filter_nearest, repeat_disable;
 uniform sampler2D fort_diffuse : filter_nearest, repeat_disable;
 uniform sampler2D fort_glossy : filter_nearest, repeat_disable;
 uniform sampler2D fort_front : filter_nearest, repeat_disable;
 uniform sampler2D fort_back : filter_nearest, repeat_disable;
 uniform sampler2D fort_interface_gloss : filter_nearest, repeat_disable;
 
-vec3 local_direct(vec2 uv,vec3 pigment,float metal,float spec,float nv) {
+vec3 local_direct(vec2 uv,vec3 pigment,float metal,float spec) {
 	if (!fort_optics) {return vec3(0.);}
-	vec3 diffuse_light = textureLod(fort_local_light,uv*vec2(1.,.5),0.).rgb;
-	vec3 reflected = textureLod(fort_local_light,uv*vec2(1.,.5)+vec2(0.,.5),0.).rgb;
-	vec3 f0 = mix(vec3(.16*spec*spec),pigment,metal);
-	vec3 fresnel = mix(f0,vec3(1.),pow(1.-clamp(nv,0.,1.),5.));
-	return diffuse_light*pigment*(1.-metal)*(1.-fresnel)+reflected*fresnel;
+	vec4 diffuse_light = textureLod(fort_local_light,uv*vec2(1.,.5),0.);
+	vec4 reflected = textureLod(fort_local_light,uv*vec2(1.,.5)+vec2(0.,.5),0.);
+	vec3 grazing = vec3(diffuse_light.a,reflected.a,textureLod(fort_sun_filter,uv,0.).a);
+	vec3 f0 = mix(vec3(.16*spec*spec),min(pigment,vec3(1.)),metal);
+	return diffuse_light.rgb*pigment*(1.-metal)*(1.-f0)+reflected.rgb*f0+grazing;
 }
 
 vec4 surface_diffuse(vec2 uv,vec4 coarse) {
@@ -284,11 +315,15 @@ vec4 surface_gloss(vec2 uv,vec4 coarse) {
 	return vec4(mix(coarse.rgb,incoming_light.rgb,incoming_light.a/max(.0001,weight)),weight);
 }
 
-vec4 interface_reflection(vec2 screen,float depth,vec4 coarse) {
+vec4 interface_reflection(vec2 screen,float signed_depth,vec4 capture,vec4 coarse) {
+	float coverage=capture.a+(1.-capture.a)*coarse.a;
+	coarse=vec4(mix(coarse.rgb,capture.rgb,capture.a/max(.0001,coverage)),coverage);
 	if (!fort_optics) {return coarse;}
-	float z=abs(textureLod(fort_front,screen,0.).x);
-	if (abs(z-depth)>.04) {return coarse;}
+	float z=textureLod(fort_front,screen,0.).x;
+	if (z*signed_depth<=0.) {return coarse;}
 	vec4 fine=textureLod(fort_interface_gloss,screen,0.);
+	float tolerance=.006+abs(z)*.001;
+	fine.a*=1.-smoothstep(tolerance,tolerance*3.,abs(z-signed_depth));
 	float weight=fine.a+(1.-fine.a)*coarse.a;
 	return vec4(mix(coarse.rgb,fine.rgb,fine.a/max(.0001,weight)),weight);
 }
@@ -300,6 +335,8 @@ vec3 segment_light(vec4 a,vec4 b,vec3 radiance) {
 
 vec3 interface_light(vec2 screen,vec2 refracted,vec3 vertex,vec3 transmission,vec3 background) {
 	if (!fort_optics) {return background*transmission;}
+	vec4 fort_air=prefix_info(0);
+	float fort_near=prefix_info(1).x;
 	float z=-vertex.z;
 	float slope=fort_air.w>.5?1.:length(vertex)/max(.00001,z);
 	float front=max(0.,z-fort_near)*slope;

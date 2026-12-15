@@ -57,6 +57,7 @@ var light_hash := 0
 var dirty := true
 var remaining := 0
 var frontier := PackedInt32Array()
+var depth_ready := PackedByteArray()
 var generation := 0
 var immersive := false
 var below_cut := false
@@ -68,7 +69,8 @@ var half_rays := {}
 var panes := {}
 var door_shadows: MultiMeshInstance3D
 var lamp_color := preload("res://scripts/terrain_lights.gd").FIRE
-var lamp_range := 3.6
+const FIRE_RANGE := 4.8
+const GLOW_RANGE := 3.6
 var lamp_power := 1.35
 const DIRECTIONS := [Vector3.RIGHT,Vector3.LEFT,Vector3.BACK,Vector3.FORWARD,Vector3.UP,Vector3.DOWN]
 const VALID := 64
@@ -147,6 +149,8 @@ func clear() -> void:
 	dirty=true
 	origin=Vector3i(-10000,-10000,-10000)
 	remaining=0
+	frontier.clear()
+	sources.clear()
 	if roof:
 		roof.visible=false
 		door_shadows.visible=false
@@ -252,21 +256,27 @@ func update(terrain,entities,focus:Vector3,level:int,lights:Array,immersion:bool
 # Carry all bounce depths across an eight-tile pan. The fringe on both
 # sides is dirty because a neighbour can have entered or left the grid.
 func scroll(delta:Vector3i) -> bool:
-	if remaining or sources.is_empty() or delta.y or maxi(absi(delta.x),absi(delta.z))>=SIDE/2:
+	if sources.is_empty() or delta.y or maxi(absi(delta.x),absi(delta.z))>=SIDE/2:
 		return false
 	var offset:=delta.x+SIDE*delta.z
+	frontier.clear()
 	var direction:=1 if offset>0 else -1
 	for i in range(0 if offset>0 else CELLS-1,CELLS if offset>0 else -1,direction):
 		var x:=i%SIDE
 		var z:=(i%AREA)/SIDE
 		if x+delta.x<0 or x+delta.x>=SIDE or z+delta.z<0 or z+delta.z>=SIDE:
 			old_occupancy[i]=-1
+			depth_ready[i]=BOUNCES
+			transport.encode_u32(4*i,0)
 			continue
 		var j:=i+offset
 		old_occupancy[i]=-1 if x==0 or x==SIDE-1 or z==0 or z==SIDE-1 else old_occupancy[j]
 		old_surface[i]=old_surface[j]
 		old_openings[i]=old_openings[j]
 		sources.encode_u32(i*4,sources.decode_u32(j*4))
+		depth_ready[i]=depth_ready[j]
+		if depth_ready[i]<BOUNCES:
+			frontier.append(i)
 		injected[i]=injected[j]
 		direct[i]=direct[j]
 		transport.encode_u32(i*4,transport.decode_u32(j*4))
@@ -317,10 +327,10 @@ func overlaps(key:Vector3i) -> bool:
 func reflectance(terrain, key:Vector3i, index:int, code:int) -> Vector3:
 	var raw:Dictionary=terrain.material_at(key.x*16+(index&15),key.y*16+(index>>4),key.z)
 	if not raw.is_empty():
-		var albedo:Color=raw.color.srgb_to_linear()
-		return Vector3(albedo.r,albedo.g,albedo.b)*(.28 if raw.family==terrain.Materials.Family.METAL else .72)
+		return terrain.Materials.diffuse(raw)
 	var style:int=terrain.tile(null,key.x*16+(index&15),key.y*16+(index>>4),key.z,code)
-	if (style & 15) >= terrain.Trees.CAP_WALL:
+	var form := style & 15
+	if form in [terrain.STEM,terrain.FORK,terrain.BRANCH] or form >= terrain.Trees.CAP_WALL:
 		var pigment: Vector4 = terrain.trees.palette[(style >> 8) & 127]
 		var color := Color(pigment.x, pigment.y, pigment.z).srgb_to_linear()
 		return Vector3(color.r, color.g, color.b) * .72
@@ -330,7 +340,7 @@ func reflectance(terrain, key:Vector3i, index:int, code:int) -> Vector3:
 	return terrain.brushes.assets.diffuse.get(mat,Vector3(.2,.18,.16))
 
 
-func shade_rock(cap: PackedInt32Array) -> void:
+func shade_rock(cap: PackedInt32Array, shell: PackedInt32Array) -> void:
 	# Only expand the local three levels into probes. Higher layers need
 	# one bit per column for skylight, and already cast their own shadows.
 	if unexplored.bounds.is_empty():
@@ -351,7 +361,10 @@ func shade_rock(cap: PackedInt32Array) -> void:
 				continue
 			for y in range(patch.position.y, patch.end.y):
 				for x in range(patch.position.x, patch.end.x):
-					occupancy[x + y * SIDE + h * AREA] = CLOSED | SLAB
+					var i := x + y * SIDE + h * AREA
+					occupancy[i] = CLOSED | SLAB
+					surface[i] = Vector3.ZERO
+					shell.append(i)
 	var pixels := shade.get_data()
 	for i in AREA:
 		if pixels[i]:
@@ -420,7 +433,12 @@ func passage(mask: int) -> int:
 
 func connected(i: int, side: int) -> bool:
 	var j := neighbour(i, STEPS[side])
-	return j >= 0 and (transport[4*i] & (1 << side)) != 0 and (transport[4*j] & (1 << (side^1))) != 0
+	if j < 0 or (transport[4*j] & (1 << (side^1))) == 0:
+		return false
+	# Bark receives diffuse light from the air beside it. Keep the centre
+	# closed as a source so the opposite face cannot light its neighbour.
+	var bark := side < 4 and (occupancy[i] & (PARTIAL | CLOSED)) == TRUNK
+	return bark or (transport[4*i] & (1 << side)) != 0
 
 
 func rebuild(terrain,entities) -> void:
@@ -536,13 +554,19 @@ func rebuild(terrain,entities) -> void:
 			mask=LEAVES
 		if i>=0:
 			occupancy[i]|=mask
-			if mask&CLOSED:
-				surface[i]=terrain.brushes.assets.diffuse.get(M.WOOD,Vector3(.25,.12,.06))
+			if mask&(CLOSED|SLAB):
+				var id: int = details[0]
+				var data: PackedByteArray = entities.object_rows[id]
+				var finish: Dictionary = entities.resolve_parts(data,entities.products.parts.get(id,[]),kind)
+				var raw: Dictionary = terrain.materials.entries.get(finish.host,{})
+				var stone := kind=="building_statue" or data.decode_s16(14)==0
+				surface[i] = terrain.Materials.diffuse(raw,finish.craft) if raw else terrain.brushes.assets.diffuse[M.MASONRY if stone else M.WOOD]
 		if (q.y>=2 or pos.y>terrain.upper) and mask:
 			blockers[pos]=blockers.get(pos,0)|mask
 	door_shadows.multimesh = shadow_boxes(doors)
 	door_shadows.visible = filtered and not doors.is_empty()
-	shade_rock(cap)
+	var shell := PackedInt32Array()
+	shade_rock(cap,shell)
 	transport.resize(CELLS*4)
 	openings.resize(CELLS)
 	openings.fill(Vector3.ONE)
@@ -623,6 +647,11 @@ func rebuild(terrain,entities) -> void:
 		for c in 3:
 			faces[4*i+c] = clampi(roundi(surface[i][c]*255.0),0,255)
 		faces[4*i+3] = 255
+	# The exposed boundary reflects like rock. Leave the masked cell's
+	# coverage and all of its transmission links at zero in the GPU atlas.
+	var rock: Vector3 = terrain.brushes.assets.diffuse[M.ROCK]
+	for i in shell:
+		surface[i] = rock
 	var layer := Image.create_from_data(SIDE,SIDE*LEVELS,false,Image.FORMAT_RGBA8,faces)
 	if surfaces:
 		surfaces.update(layer)
@@ -649,24 +678,30 @@ func neighbour(i:int,delta:int) -> int:
 	return j
 
 
-func illuminate(lights:Array, colors := {}, active := []) -> void:
-	var signature := hash([lights,colors,lamp_color,lamp_power,lamp_range,active])
+func illuminate(lights:Array, colors := {}, active := [], flames := {}) -> void:
+	# Lamp order and decorative flicker are not changes of irradiance.
+	var ordered := lights.duplicate()
+	ordered.sort()
+	var entries := []
+	for p: Vector3 in ordered:
+		entries.append([p,colors.get(p,lamp_color),active.has(p),flames.has(p)])
+	var signature := hash([entries,lamp_power])
 	if not refresh and signature==light_hash:
 		return
 	generation+=1
 	light_hash=signature
 	var before:=sources
 	var last_injected:=injected
-	var last_direct:=direct
 	direct=PackedVector3Array()
 	direct.resize(CELLS)
 	injected=PackedVector3Array()
 	injected.resize(CELLS)
 	sources=base.duplicate()
-	var extent := ceili(lamp_range)
-	for p:Vector3 in lights:
+	for p:Vector3 in ordered:
 		var i := local_index(Vector3i(p.floor()))
 		if accepts_lamp(p):
+			var lamp_range := FIRE_RANGE if flames.has(p) else GLOW_RANGE
+			var extent := ceili(lamp_range)
 			var color: Color = colors.get(p, lamp_color)
 			var linear := color.srgb_to_linear()
 			var flux := Vector3(linear.r,linear.g,linear.b) * (112.0*lamp_power/1.35)
@@ -695,10 +730,15 @@ func illuminate(lights:Array, colors := {}, active := []) -> void:
 				sources[i*4+k] = clampi(roundi(injected[i][k]),0,255)
 	var full := moved or before.is_empty()
 	var changed := PackedInt32Array()
+	var seal := false
 	var dirty_cells := PackedByteArray()
 	dirty_cells.resize(CELLS)
 	for i in CELLS:
-		if full or injected[i]!=last_injected[i] or direct[i]!=last_direct[i] or (refresh and (occupancy[i]!=old_occupancy[i] or surface[i]!=old_surface[i] or openings[i]!=old_openings[i])) or before.decode_u32(4*i)!=sources.decode_u32(4*i):
+		if not full and refresh and old_occupancy[i]>=0:
+			var added := occupancy[i]&~old_occupancy[i]
+			if added&(CLOSED|SLAB|PARTIAL) or openings[i].min(old_openings[i])!=old_openings[i] or base[4*i+3]<before[4*i+3]:
+				seal = true
+		if full or injected[i]!=last_injected[i] or (refresh and (occupancy[i]!=old_occupancy[i] or surface[i]!=old_surface[i] or openings[i]!=old_openings[i])) or before.decode_u32(4*i)!=sources.decode_u32(4*i):
 			changed.append(i)
 			dirty_cells[i]=1
 	# Never reuse light that could have crossed a newly sealed opening.
@@ -717,10 +757,10 @@ func illuminate(lights:Array, colors := {}, active := []) -> void:
 					dirty_cells[j]=1
 					changed.append(j)
 		first=last
-	if remaining:
-		for i in frontier:
-			if not dirty_cells[i]:
-				changed.append(i)
+	if full:
+		frontier.clear()
+		depth_ready.resize(CELLS)
+		depth_ready.fill(BOUNCES)
 	last_invalidation=changed.size()
 	field.resize(CELLS*4)
 	hdr.resize(CELLS*4)
@@ -735,27 +775,46 @@ func illuminate(lights:Array, colors := {}, active := []) -> void:
 			propagation.append(layer)
 	var energy := propagation[0]
 	bounce.resize(CELLS)
-	frontier.clear()
-	for i in changed:
+	# Residual first legs and passage masks publish with the lamp table.
+	# Completed indirect RGB and direction remain visible while the next
+	# wave advances through the existing per-depth scratch arrays.
+	for i in CELLS:
 		for k in 3:
-			transport[4*i+1+k] = 128
-		field.encode_u32(4*i,sources.decode_u32(4*i))
-		energy[i]=Vector3(base[i*4],base[i*4+1],base[i*4+2])+injected[i]
-		for k in 3:
-			hdr[i*4+k]=maxf(0.,energy[i][k]-injected[i][k])/255.
 			first_leg[4*i+k]=maxf(0.,injected[i][k]-direct[i][k])/255.
+	for i in changed:
+		energy[i]=Vector3(base[i*4],base[i*4+1],base[i*4+2])+injected[i]
+		if full or (refresh and old_occupancy[i]<0) or occupancy[i]&CLOSED:
+			field.encode_u32(4*i,base.decode_u32(4*i))
+			for k in 3:
+				transport[4*i+1+k] = 128
+				hdr[i*4+k]=base[i*4+k]/255.
 		hdr[i*4+3]=base[i*4+3]/255.
 		bounce[i]=surface[i]*.44 if occupancy[i]&SLAB else Vector3.ZERO
 		if occupancy[i]&CLOSED:
+			depth_ready[i] = BOUNCES
+			for layer in propagation:
+				layer[i] = Vector3.ZERO
 			continue
+		# A slab closes the link to the floor above, but its underside
+		# still reflects incident light back into the lower room.
+		if i+AREA<CELLS and occupancy[i+AREA]&SLAB:
+			bounce[i]+=surface[i+AREA]*.18
 		for d in STEPS:
 			var j:=neighbour(i,d)
 			if j>=0 and occupancy[j]&CLOSED:
 				bounce[i]+=surface[j]*.18
-		frontier.append(i)
+		if depth_ready[i]==BOUNCES:
+			frontier.append(i)
+		depth_ready[i] = 0
 	refresh=false
 	moved=false
-	remaining=BOUNCES if not frontier.is_empty() else 0
+	if not changed.is_empty():
+		remaining=BOUNCES if not frontier.is_empty() else 0
+	# Sealing a passage is synchronous: no subsequent frame may read
+	# energy that crossed the old opening. Only outstanding cells run.
+	if seal:
+		while remaining:
+			advance_wave()
 	var weak := Image.create_from_data(SIDE,SIDE*LEVELS,false,Image.FORMAT_RGBAF,first_leg.to_byte_array())
 	if residual:
 		residual.update(weak)
@@ -767,10 +826,32 @@ func illuminate(lights:Array, colors := {}, active := []) -> void:
 func step() -> void:
 	if not remaining:
 		return
-	var energy := propagation[BOUNCES - remaining]
-	remaining-=1
-	var output := propagation[BOUNCES - remaining]
+	if advance_wave():
+		upload()
+
+
+func advance_wave() -> bool:
+	var pending := PackedInt32Array()
+	var published := false
+	remaining = 0
 	for i in frontier:
+		var depth := int(depth_ready[i])
+		if depth==BOUNCES:
+			continue
+		var ready := true
+		for side in 6:
+			var j:=neighbour(i,STEPS[side])
+			if j>=0 and depth_ready[j]<depth and connected(i,side):
+				ready = false
+				break
+		if not ready:
+			pending.append(i)
+			remaining = maxi(remaining,BOUNCES-depth)
+			continue
+		var energy := propagation[depth]
+		var output := propagation[depth+1]
+		depth_ready[i] = depth+1
+		var final_pass := depth+1==BOUNCES
 		var incoming := Vector3.ZERO
 		var moment := Vector3.ZERO
 		for side in 6:
@@ -780,9 +861,9 @@ func step() -> void:
 				var axis:=0 if absi(d)==1 else (2 if absi(d)==SIDE else 1)
 				var light := energy[j]*(openings[i][axis]*openings[j][axis])
 				incoming += light
-				if remaining == 0:
+				if final_pass:
 					moment += DIRECTIONS[side]*light.dot(Vector3(.21,.72,.07))
-		if remaining == 0:
+		if final_pass:
 			var weight := maxf(.001,incoming.dot(Vector3(.21,.72,.07)))
 			for k in 3:
 				transport[4*i+1+k] = clampi(roundi(128.0+127.0*moment[k]/weight),1,255)
@@ -792,24 +873,32 @@ func step() -> void:
 		var transfer := albedo*((.48 if occupancy[i]&LEAVES else 1.)/6.)
 		var sky := propagation[0][i]-injected[i]
 		var ground := surface[i]*.26 if occupancy[i]&SLAB else Vector3.ZERO
-		var value := sky*(Vector3.ONE-transfer*6.+ground)+incoming*transfer+injected[i]
+		# The slab and ceiling terminate vertical links. Return the first
+		# reflection in this cell, without re-injecting the previous bounce.
+		var reflected := injected[i]*bounce[i].min(Vector3.ONE)*.48
+		var value := sky*(Vector3.ONE-transfer*6.+ground)+incoming*transfer+injected[i]+reflected
 		output[i]=value
+		if not final_pass:
+			remaining=maxi(remaining,BOUNCES-depth-1)
+			pending.append(i)
+			continue
+		published = true
 		for k in 3:
 			# Direct lamps still illuminate neighbouring surfaces and
 			# participate in the next bounce. The rasterizer already paid
 			# for their first leg at this receiver.
 			hdr[4*i+k]=maxf(0.,value[k]-injected[i][k])/255.
 			field[4*i+k]=mini(255,roundi(value[k]))
-	upload()
+	frontier = pending
+	return published
 
 
 func upload() -> void:
-	if remaining == 0 or remaining == BOUNCES or not links:
-		var data := Image.create_from_data(SIDE,SIDE*LEVELS,false,Image.FORMAT_RGBA8,transport)
-		if not links:
-			links = ImageTexture.create_from_image(data)
-		else:
-			links.update(data)
+	var data := Image.create_from_data(SIDE,SIDE*LEVELS,false,Image.FORMAT_RGBA8,transport)
+	if not links:
+		links = ImageTexture.create_from_image(data)
+	else:
+		links.update(data)
 	var image := Image.create_from_data(SIDE, SIDE*LEVELS,false,Image.FORMAT_RGBAF,hdr.to_byte_array())
 	if not texture:
 		texture=ImageTexture.create_from_image(image)

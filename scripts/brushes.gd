@@ -1,8 +1,9 @@
 extends RefCounted
 
 const Joinery = preload("res://scripts/buildings/joinery.gd")
+const MANIFEST := "res://.local/fortress.json"
 
-# Each material number is the layer in tools/fortress_assets.py RECIPES.
+# Local library order, then furniture finishes.
 enum Mat {
 	ROCK,
 	DIRT,
@@ -26,7 +27,8 @@ enum Mat {
 	RED,
 	PAVING,
 	BRICK,
-	HARDWOOD
+	HARDWOOD,
+	DRESSED = 25
 }
 var bevels = preload("res://scripts/bevels.gd").new()
 var meshes := {}
@@ -39,31 +41,29 @@ var assets := preload("res://scripts/resident_mips.gd").new()
 var resident = preload("res://scripts/resident.gd").new()
 
 
-func load_local(fixtures) -> bool:
-	var path := "res://.local/fortress.json"
-	if not FileAccess.file_exists(path):
-		return false
-	var data = JSON.parse_string(FileAccess.get_file_as_string(path))
-	if not data is Dictionary or not data.has_all(["bytes","recipes","tiles"]):
-		return false
+func read_manifest() -> Dictionary:
+	if not FileAccess.file_exists(MANIFEST) or not FileAccess.file_exists(assets.PATH):
+		return {}
+	var data = JSON.parse_string(FileAccess.get_file_as_string(MANIFEST))
+	if not data is Dictionary or not data.has_all(["bytes", "recipes", "tiles", "fields", "brushes"]):
+		return {}
+	if not data.tiles is Array or data.tiles.is_empty() or not data.recipes is Array or data.recipes.size() != assets.LAYERS:
+		return {}
+	var file := FileAccess.open(assets.PATH, FileAccess.READ)
+	if not file or file.get_length() != data.bytes:
+		return {}
+	return data
+
+
+func load_local(fixtures, data: Dictionary) -> bool:
 	shader.shader = preload("res://shaders/voxel.gdshader")
-	if not assets.initialize(data,shader):
+	if not load_brushes(data.brushes) or not assets.initialize(data,shader,fixtures.material):
 		return false
 	tiles = data.tiles
-	fixtures.prepare_grain()
-	for key in Joinery.STRUCTURE+Joinery.GOODS+["bed_carved","chair_carved","table_carved"]:
+	for key in Joinery.GOODS+["bed_carved","chair_carved","table_carved"]:
 		var model := Joinery.new()
 		model.draw(key)
-		var structural: bool = key in Joinery.STRUCTURE
-		meshes[key] = model.finish(key,shader if structural else fixtures.material)
-		if structural:
-			sizes[key] = Vector3.ONE
-	sizes.steps = Vector3(8,8,1)
-	sizes.stone = Vector3(6,7,6)
-	density("soil",Vector3i(8,2,8))
-	density("rock",Vector3i(8,8,8))
-	density("ramp",Vector3i(8,8,8))
-	density("stone",Vector3i(6,7,6))
+		meshes[key] = model.finish(key,fixtures.material)
 	glass.shader = preload("res://shaders/window.gdshader")
 	var pane := QuadMesh.new()
 	pane.size = Vector2(.992,.992)
@@ -75,22 +75,38 @@ func load_local(fixtures) -> bool:
 	return true
 
 
-func density(key: String, size: Vector3i) -> void:
-	var cells := PackedByteArray()
-	for z in size.z:
-		for y in size.y:
-			for x in size.x:
-				var seam := sin(x*1.72+z*.91+y*.65)*cos(y*.74-z*.57)
-				var fill := 225.+28.*seam
-				match key:
-					"soil":
-						fill = 247.+7.*seam
-					"rock":
-						fill -= 47.*maxf(0.,cos(y*2.1+.57*seam))
-					"ramp":
-						fill = 128.+(z-y)*184.+seam*19.
-					"stone":
-						var p := (Vector3(x,y,z)+Vector3.ONE*.5)/Vector3(size)*2.-Vector3.ONE
-						fill = 128.+(1.-p.length()+.084*seam)*412.
-				cells.append(clampi(roundi(fill),0,255))
-	voxels[key] = {"size":size,"density":true,"cells":cells}
+func load_brushes(records: Dictionary) -> bool:
+	var file := FileAccess.open(assets.PATH,FileAccess.READ)
+	if not file:
+		return false
+	for key in records:
+		var record: Dictionary = records[key]
+		var size := Vector3i(record.size[0],record.size[1],record.size[2])
+		var count := size.x*size.y*size.z
+		var vertices := int(record.vertices)
+		var indices := int(record.indices)
+		file.seek(int(record.offset))
+		var cells := file.get_buffer(count)
+		if cells.size()!=count:
+			return false
+		if record.density:
+			voxels[key] = {"size":size,"density":true,"cells":cells}
+		if not vertices:
+			continue
+		var arrays := []
+		arrays.resize(Mesh.ARRAY_MAX)
+		arrays[Mesh.ARRAY_VERTEX] = file.get_buffer(12*vertices).to_vector3_array()
+		arrays[Mesh.ARRAY_NORMAL] = file.get_buffer(12*vertices).to_vector3_array()
+		arrays[Mesh.ARRAY_TEX_UV] = file.get_buffer(8*vertices).to_vector2_array()
+		arrays[Mesh.ARRAY_INDEX] = file.get_buffer(4*indices).to_int32_array()
+		if arrays[Mesh.ARRAY_INDEX].size()!=indices:
+			return false
+		preload("res://scripts/assets.gd").round_directions(arrays)
+		var mesh := ArrayMesh.new()
+		mesh.resource_name = key
+		mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES,arrays)
+		mesh.surface_set_material(0,shader)
+		preload("res://scripts/ray_scene.gd").retain(mesh,arrays)
+		meshes[key] = mesh
+		sizes[key] = Vector3(size)
+	return true

@@ -98,7 +98,6 @@ struct Space {
             }
         }
     }
-    Table<int> waiting;
     Set relabel;
     Table<int> cool;
     Set fine;
@@ -112,7 +111,6 @@ struct Space {
         auto &ptr=change.data;
         if (!ptr||!(ptr->flags&2)) {
             if (costs.erase(k)) place(k,false);
-            waiting.erase(k);
         } else {
             if (!costs.contains(k)) place(k,true);
             costs[k]=0;
@@ -304,7 +302,8 @@ struct Space {
                 Key k{2*s.x+(i&1),2*s.y+(i>>1),s.z};
                 if (layer) {self(self,k,layer-1);continue;}
                 Point c{16*k.x+8.f,k.z+.5f,16*k.y+8.f};
-                float distance=std::min(gap(eye,c,8),gap(focus,c,8));
+                float eye_distance=gap(eye,c,8);
+                float distance=std::min(eye_distance,gap(focus,c,8));
                 auto w=lens.project({k.x*16-2,k.y*16-2,k.z-1},{20,20,3}).overlap({});
                 bool in=w.valid()&&(!indoor||through.contains(k));
                 bool lease=warm.contains(k);
@@ -317,7 +316,10 @@ struct Space {
                     if (error>=.7f) cool.erase(k);
                     refine=error>=.7f||now-cool.try_emplace(k,now).first->second<350;
                 } else cool.erase(k);
-                const float scale=error*16.f;
+                // Rock relief also casts shadows behind the camera. Keep its
+                // tessellation independent of the viewing direction; projected
+                // depth can cross zero on a turn without the eye moving.
+                const float scale=focal<0 ? -focal : focal/std::max(.1f,eye_distance);
                 int levels=int(scale*.009f>1.2f)+int(scale*.004f>1.2f);
                 if (auto it=refinement.find(k);it!=refinement.end()&&levels<it->second) {
                     const float last=(it->second==2?.004f:.009f)*scale;
@@ -325,8 +327,9 @@ struct Space {
                     if (last>=.7f||now-relax.try_emplace(k,now).first->second<350) levels=it->second;
                 } else relax.erase(k);
                 float benefit=(in?(w.r-w.l)*(w.t-w.b):.01f)*std::min(error,1024.f);
-                float age=std::clamp(float(now-waiting.try_emplace(k,now).first->second)/1250.f,0.f,4.f);
-                float score=(1.f+age)*(1.f+benefit)/(1.f+distance*.3f)/(64+costs.at(k));
+                // A deferred page must not displace a visible surface merely
+                // because time passed. Keep incumbents across small lens changes.
+                float score=(fine.contains(k)?1.2f:1.f)*(1.f+benefit)/(1.f+distance*.3f)/(64+costs.at(k));
                 choices.push_back({k,score,distance<3.75?0:in?1:lease?2:3,levels,refine});
             }
         };
@@ -342,7 +345,6 @@ struct Space {
         int count=std::min<int>(choices.size(),limit);
         std::partial_sort(choices.begin(),choices.begin()+count,choices.end(),better);
         fine.clear();
-        Set deferred;
         Buffer out;
         for (int i=0;i<int(choices.size());++i) {
             auto &entry=choices[i];
@@ -352,11 +354,9 @@ struct Space {
             }
             bool detail=entry.refine&&int(fine.size())<details;
             if (detail) {fine.insert(entry.k);refinement[entry.k]=entry.levels;}
-            else if (entry.refine) deferred.insert(entry.k);
             put(out,entry.k);
             put(out,entry.bucket*2+int(detail)+(detail?entry.levels<<5:0));
         }
-        std::erase_if(waiting,[&](auto &item){return !deferred.contains(item.first);});
         std::erase_if(refinement,[&](auto &item){return !fine.contains(item.first);});
         std::erase_if(relax,[&](auto &item){return !fine.contains(item.first);});
         std::erase_if(cool,[&](auto &item){return !fine.contains(item.first);});

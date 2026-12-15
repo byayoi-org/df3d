@@ -24,7 +24,11 @@ const BOTH := [-1, 1]
 var tool := SurfaceTool.new()
 var count := 0
 var grain := Vector3.RIGHT
-var across := Vector3(0, 1, .71)
+var across := Vector3.UP
+var transverse := Vector3.BACK
+var part_origin := Vector3.ZERO
+var face_normal := Vector3.UP
+var curved_uv := Vector2.INF
 var shift := 0.0
 var distant := false
 
@@ -55,6 +59,11 @@ func finish(key: String, material: Material) -> ArrayMesh:
 			arrays = combined
 			arrays[Mesh.ARRAY_INDEX] = near
 			lods[.014] = far
+	# Negative U is reserved for bevel anchors on structural brushes. The
+	# part-local grain projection belongs only to the furniture material.
+	if material is ShaderMaterial and material.shader==preload("res://shaders/voxel.gdshader"):
+		var coords: PackedVector2Array = arrays[Mesh.ARRAY_TEX_UV]
+		coords.fill(Vector2(0,1))
 	var mesh := ArrayMesh.new()
 	var format := Mesh.ARRAY_CUSTOM_RGBA8_UNORM << Mesh.ARRAY_FORMAT_CUSTOM0_SHIFT
 	mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays, [], lods, format)
@@ -65,21 +74,35 @@ func finish(key: String, material: Material) -> ArrayMesh:
 	return mesh
 
 
-func surface(paint: Color, axis: Vector3) -> void:
+# A local part key survives bevel removal, skipped fittings and changes
+# in tessellation. No instance translation participates in the projection.
+func surface(paint: Color, axis: Vector3, center := Vector3.ZERO) -> void:
 	tool.set_custom(0, paint)
-	grain = axis
-	var side := axis.cross(Y if absf(axis.y) < .95 else X).normalized()
-	across = side + axis.cross(side) * .71
-	shift = fmod(count * .618034, 1.0)
+	part_origin = center
+	grain = axis.normalized()
+	across = grain.cross(Y if absf(grain.y) < .95 else X).normalized()
+	transverse = grain.cross(across)
+	var part_id := hash([center,grain,paint])
+	shift = (part_id & 65535)/65536.
 
 
 func vertex(p: Vector3) -> void:
-	tool.set_uv(Vector2(p.dot(grain), p.dot(across)) * .01 + Vector2(shift, shift))
+	var q := (p-part_origin)*.01
+	var end_cut := absf(face_normal.dot(grain))>.85
+	var along := across if end_cut else grain
+	var crosswise := transverse if end_cut or absf(face_normal.dot(across))>.707 else across
+	var uv := Vector2(q.dot(along),q.dot(crosswise))
+	if curved_uv.is_finite():
+		uv = curved_uv
+		end_cut = false
+	tool.set_uv(uv+Vector2(shift,shift*.73))
+	tool.set_uv2(Vector2(float(end_cut),0.))
 	tool.add_vertex(p * .01)
 	count += 1
 
 
 func set_normal(direction: Vector3) -> void:
+	face_normal = direction
 	tool.set_normal(direction)
 
 
@@ -126,7 +149,7 @@ func corners(p: Vector3, r: Vector3, cut: float, basis: Basis) -> PackedVector3A
 
 
 func box(p: Vector3, size: Vector3, paint: Color, edge := .65, basis := Basis.IDENTITY) -> void:
-	surface(paint, basis[size.max_axis_index()])
+	surface(paint, basis[size.max_axis_index()],p)
 	var r := size * .5
 	edge = 0.0 if distant else minf(edge, r[r.min_axis_index()] * .52)
 	var h := r - Y * edge
@@ -163,16 +186,38 @@ func circle(p: Vector3, basis: Basis, r: float, n: int) -> PackedVector3Array:
 	return ring
 
 
+# Unwrap the side once around the axis. Reprojecting each face separately
+# reverses the grain twice and changes its scale at every corner.
+func mantle(lo: PackedVector3Array, hi: PackedVector3Array, radius: float, start: float, end: float) -> void:
+	var n := lo.size()
+	var step_uv := TAU*radius*.01/n
+	for i in n:
+		var j := (i+1)%n
+		set_normal((lo[j]-lo[i]).cross(hi[i]-lo[i]).normalized())
+		for k in [0,1,2,0,2,3]:
+			tool.add_index(count+k)
+		curved_uv = Vector2(start*.01,i*step_uv)
+		vertex(lo[i])
+		curved_uv.x = end*.01
+		vertex(hi[i])
+		curved_uv.y = (i+1)*step_uv
+		vertex(hi[j])
+		curved_uv.x = start*.01
+		vertex(lo[j])
+	curved_uv = Vector2.INF
+
+
 func rod(a: Vector3, b: Vector3, r: float, paint: Color, n := 12, end_radius := -1.0) -> void:
 	if distant:
 		if r < 1.5:
 			return
 		n = mini(n, 7)
 	var basis := frame(a.direction_to(b))
-	surface(paint, basis.z)
+	surface(paint, basis.z,(a+b)*.5)
 	var lo := circle(a, basis, r, n)
-	var hi := circle(b, basis, r if end_radius < 0 else end_radius, n)
-	sides(lo, hi)
+	var top := r if end_radius < 0 else end_radius
+	var hi := circle(b, basis, top, n)
+	mantle(lo,hi,(r+top)*.5,0.,a.distance_to(b))
 	cap(lo, -basis.z, false)
 	cap(hi, basis.z, true)
 
@@ -181,7 +226,7 @@ func rim(p: Vector3, axis: Vector3, radius: float, width: float, depth: float, p
 	if distant:
 		n = mini(n, 12)
 	var basis := frame(axis)
-	surface(paint, basis.x)
+	surface(paint, basis.x,p)
 	var d := axis * depth * .5
 	var lo := circle(p-d, basis, radius, n)
 	var hi := circle(p+d, basis, radius, n)
@@ -196,23 +241,28 @@ func rim(p: Vector3, axis: Vector3, radius: float, width: float, depth: float, p
 func oval(p: Vector3, r: Vector3, paint: Color, n := 12, basis := Basis.IDENTITY) -> void:
 	if distant:
 		n = mini(n, 8)
-	surface(paint, basis.y)
+	surface(paint, basis.y,p)
 	var rows := maxi(4, n / 2)
+	# Duplicate the seam so the longitudinal UV never wraps inside a
+	# triangle. Latitude and longitude are independent of segment count.
+	var circumference := TAU*(r.x+r.z)*.005
 	for j in rows + 1:
 		var lat := PI * (float(j) / rows - .5)
-		for i in n:
+		for i in n+1:
 			var a := TAU * i / n
 			var dir := Vector3(cos(lat)*cos(a), sin(lat), -cos(lat)*sin(a))
 			set_normal(basis * (dir / r).normalized())
-			if j:
-				var prev := count - i + (i+n-1) % n
+			curved_uv = Vector2(lat*r.y*.01,float(i)/n*circumference)
+			if j and i:
+				var prev := count-1
 				if j > 1:
-					for k in [prev-n, prev, count-n]:
+					for k in [prev-n-1, prev, count-n-1]:
 						tool.add_index(k)
 				if j < rows:
-					for k in [prev, count, count-n]:
+					for k in [prev, count, count-n-1]:
 						tool.add_index(k)
 			vertex(p + basis * (dir * r))
+	curved_uv = Vector2.INF
 
 
 func stud(p: Vector3, r := 1.25, paint := BRASS) -> void:

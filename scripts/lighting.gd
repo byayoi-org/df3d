@@ -84,7 +84,7 @@ func configure(v:Viewport, c:Camera3D, light:DirectionalLight3D, environment:Env
 	shadows = "--no-shadows" not in args
 	indirect = "--direct" not in args
 	static_gi = world and high and indirect and "--gi" in args
-	automatic = high and "--auto-exposure" in args
+	automatic = high and ("--auto-exposure" in args if world else option("exposure","").is_empty())
 	climate = WEATHER.get(option("weather","clear"),Vector3.ZERO)
 	weather_target=climate
 	airborne=Vector2(climate.x,climate.y)
@@ -112,15 +112,10 @@ func configure(v:Viewport, c:Camera3D, light:DirectionalLight3D, environment:Env
 				effects.append(history)
 			camera.compositor=Compositor.new()
 			camera.compositor.compositor_effects=effects
-	if automatic:
+	if automatic and world:
 		var exposure := CameraAttributesPractical.new()
 		exposure.auto_exposure_enabled = true
 		exposure.auto_exposure_speed = 1.4
-		if fortress:
-			# Keep dark rooms dark and reserve headroom for sunlit pale stone.
-			exposure.auto_exposure_min_sensitivity = 28.0
-			exposure.auto_exposure_max_sensitivity = 72.0
-			exposure.auto_exposure_scale = .042
 		camera.attributes = exposure
 	env.sky = Sky.new()
 	env.reflected_light_source = Environment.REFLECTION_SOURCE_SKY
@@ -328,8 +323,6 @@ func region_changed(box:=AABB()) -> void:
 func invalidate() -> void:
 	if not high:
 		return
-	if history:
-		history.reject()
 	if optics:
 		optics.invalidate()
 	reset = 2
@@ -444,7 +437,6 @@ func tick(span:float) -> void:
 		var height:=eye.origin.y+36. if fortress else cloud_level
 		clouds.position=Vector3(eye.origin.x,height,eye.origin.z)
 		clouds.visible=climate.z>.001 and env.background_mode==Environment.BG_SKY and (fortress or env.fog_enabled)
-	var turn := eye.basis.z.dot(last.basis.z)
 	if eye.origin.distance_to(last.origin)>maxf(3,span*.4):
 		invalidate()
 	elif reset>0:
@@ -454,18 +446,16 @@ func tick(span:float) -> void:
 			env.ssr_enabled = not fortress and screenspace_reflections
 			env.volumetric_fog_temporal_reprojection_enabled = true
 	if history:
-		if turn<.93:
-			history.reject()
-		history.update(not automatic)
+		history.update(automatic)
 	frames+=1
 	history_frames+=int(high and not viewport.use_taa)
 	last=eye
 	# Quantized distances with hysteresis avoid rescaling every cascade every frame.
 	if distance<span or distance>span*1.5:
 		distance = maxf(12,ceilf(span*.15)*8)
-	# Smooth split changes while keeping the entire requested range covered.
+	# Fortress cascades snap once per distance band.
 	var current:=sun.directional_shadow_max_distance
-	sun.directional_shadow_max_distance=maxf(span,move_toward(current,distance,maxf(1.,current*.03)))
+	sun.directional_shadow_max_distance=distance if fortress else maxf(span,move_toward(current,distance,maxf(1.,current*.03)))
 
 
 func select_fog_lights() -> void:

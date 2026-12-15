@@ -5,11 +5,13 @@ const CAVERN := 1 << 14
 const EXCAVATED := 1 << 15
 const OUTSIDE := 1 << 20
 const MOSS := 1 << 21
-const FIRE := Color("#ffad58")
+# The wick has its own orange emissive material. The light illuminating
+# the room is the integrated colour of the whole flame, including its core.
+const FIRE := Color("#ffd4a3")
 const SIDES := [Vector3i.LEFT, Vector3i.RIGHT, Vector3i.DOWN, Vector3i.UP]
 enum Kind { NONE, MUSHROOM, CARPET, TORCH, OIL }
 const KEYS := ["", "auto_lamp_mushroom", "auto_lamp_carpet", "auto_lamp_torch", "auto_lamp_oil"]
-const COLORS := [Color.WHITE, Color("#50d8ff"), Color("#54ffbc"), Color("#ffa150"), Color("#ffb36a")]
+const COLORS := [Color.WHITE, Color("#50d8ff"), Color("#54ffbc"), FIRE, Color("#ffdeb9")]
 
 # Cache only for the duration of a section build. Values are rank, kind
 # and the direction from the walking surface towards the supporting wall.
@@ -20,7 +22,6 @@ static var soot: GradientTexture2D
 
 
 static func initialize(meshes: Dictionary, fixtures) -> void:
-	fixtures.prepare_grain()
 	soot = GradientTexture2D.new()
 	soot.width = 64
 	soot.height = 96
@@ -123,7 +124,7 @@ func place(terrain, batch, at: Vector3i) -> void:
 	else:
 		batch.put(KEYS[kind], p, Vector3.ONE, 0, 0, 1, 0, (choice.x & 255) / 64.0)
 		p.y += .145 if kind == Kind.CARPET else .32
-	sources[p] = COLORS[kind]
+	sources[p] = [COLORS[kind],kind in [Kind.TORCH,Kind.OIL]]
 
 
 func add_stains(section: Node3D) -> void:

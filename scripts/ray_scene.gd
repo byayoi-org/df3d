@@ -11,9 +11,9 @@ const HARDWARE := 4
 const LEAF := 8
 const MOVING := 16
 const PAINTED := 32
-const FINISH := 256
-const UNIFORM_FINISH := 2048
-const STONE := 4096
+const BRUSH := 64
+const BOUNDARY := 128
+const FOLIAGE := 256
 const WATER := 8192
 const GLASS := 16384
 const TILE_RADIUS := 12
@@ -28,13 +28,12 @@ var interfaces := []
 var dynamic := []
 var characters := {}
 var skin := preload("res://scripts/ray_skin.gd").new()
-var last_pose := 0
 var last_motion := {}
-var truncated := false
+var omitted := []
 var epoch := 0
 
 
-static func retain(mesh: ArrayMesh, arrays: Array, flags := 0) -> void:
+static func retain(mesh: Mesh, arrays: Array, flags := 0) -> void:
 	var positions: PackedVector3Array = arrays[Mesh.ARRAY_VERTEX]
 	var indices: PackedInt32Array = arrays[Mesh.ARRAY_INDEX] if arrays[Mesh.ARRAY_INDEX]!=null else PackedInt32Array()
 	if positions.is_empty():
@@ -51,12 +50,22 @@ static func retain(mesh: ArrayMesh, arrays: Array, flags := 0) -> void:
 		var lookup := PackedByteArray()
 		if flags & VOXEL:
 			lookup = (arrays[Mesh.ARRAY_CUSTOM0] as PackedFloat32Array).to_byte_array()
-		elif flags & PAINTED:
+		elif flags & FOLIAGE:
 			lookup = arrays[Mesh.ARRAY_CUSTOM0]
+		elif flags & PAINTED:
+			var paints: PackedByteArray = arrays[Mesh.ARRAY_CUSTOM0]
+			var coords: PackedVector2Array = arrays[Mesh.ARRAY_TEX_UV]
+			var cuts: PackedVector2Array = arrays[Mesh.ARRAY_TEX_UV2]
+			lookup.resize(positions.size()*8)
+			for j in positions.size():
+				var paint := paints.decode_u32(4*j)
+				lookup.encode_u32(8*j,(paint&0xfeffffff)|(int(cuts[j].x)<<24))
+				lookup.encode_half(8*j+4,coords[j].x)
+				lookup.encode_half(8*j+6,coords[j].y)
 		if count!=indices.size() or positions.size()>MAX_TRIANGLES*3:
 			var by_vertex := {}
 			var compact := PackedByteArray()
-			var stride := 16 if flags&VOXEL else 4
+			var stride := 16 if flags&VOXEL else (4 if flags&FOLIAGE else 8)
 			subset = subset.duplicate()
 			points = PackedVector3Array()
 			for j in subset.size():
@@ -96,6 +105,7 @@ func clear() -> void:
 	characters.clear()
 	last_motion.clear()
 	interfaces = []
+	omitted = []
 	instances = []
 	dynamic = []
 	anchor = Vector3i(-500,-500,-500)
@@ -111,9 +121,6 @@ func actors(objects, focus: Vector3, pressure: bool) -> bool:
 		done.key = "actor/%d/%d" % [done.id,done.slot]
 		characters[done.id] = done
 	var now := Time.get_ticks_msec()
-	if now-last_pose<80 and done.is_empty():
-		return false
-	last_pose = now
 	var candidates := []
 	for actor in objects.actors.values():
 		var node: Node3D = actor.node
@@ -139,7 +146,7 @@ func actors(objects, focus: Vector3, pressure: bool) -> bool:
 		var transform := skeleton.global_transform
 		current[id] = [transform,shape.get("pose",-1)]
 		if not shape.is_empty():
-			groups.append([shape,transform,Color.WHITE,MOVING,transform.origin,hash([id,shape.pose])])
+			groups.append([shape,transform,Color.WHITE,MOVING,transform.origin,hash([id,shape.pose]),transform*shape.bounds])
 		if shape.get("pose",-1)!=pose:
 			var age: int = now-shape.get("time",0)
 			if age>priority:
@@ -160,7 +167,7 @@ func actors(objects, focus: Vector3, pressure: bool) -> bool:
 
 
 func snapshot() -> Dictionary:
-	return {"revision":revision,"fixed":instances,"interfaces":interfaces,"actors":dynamic,"truncated":truncated}
+	return {"revision":revision,"fixed":instances,"interfaces":interfaces,"actors":dynamic,"omitted":omitted}
 
 
 func add_batch(group: Array, mm: MultiMesh, terrain) -> void:
@@ -168,6 +175,7 @@ func add_batch(group: Array, mm: MultiMesh, terrain) -> void:
 	var rows: PackedFloat32Array = batch_data.rows
 	var name: String = batch_data.kind
 	var emitter := name.begins_with("wick_") or name in ["auto_lamp_mushroom","auto_lamp_carpet"]
+	var brush: bool = mm.mesh.surface_get_material(0)==terrain.brushes.shader
 	var shapes: Array = mm.mesh.get_meta(&"ray_geometry")
 	var bounds := mm.mesh.get_aabb()
 	var center := bounds.get_center()
@@ -177,7 +185,7 @@ func add_batch(group: Array, mm: MultiMesh, terrain) -> void:
 			Vector3(rows[i+2],rows[i+6],rows[i+10]),Vector3(rows[i+3],rows[i+7],rows[i+11]))
 		pose = batch_data.poses.get(k,pose)
 		var mat := int(rows[i+12])
-		var finish := (mat>>5) | ((int(rows[i+13])>>5)<<6)
+		var finish := ((mat>>5)&63) | (((int(rows[i+13])>>5)&63)<<6)
 		var raw: Dictionary = terrain.materials.entries.get(finish,{})
 		var color: Color
 		if not raw.is_empty():
@@ -185,22 +193,13 @@ func add_batch(group: Array, mm: MultiMesh, terrain) -> void:
 		else:
 			var tint: Vector3 = terrain.brushes.assets.diffuse.get(mat&31,Vector3(.28,.2,.13))
 			color = Color(tint.x,tint.y,tint.z)
-		var state := int(rows[i+15])
-		if state<0:
-			var rgb := (-state-1)>>1
-			color = Color(float(rgb>>14)/127,float((rgb>>7)&127)/127,float(rgb&127)/127).srgb_to_linear()
-			state = (-state-1)&1
 		var metal: bool = raw.get("family",-1)==terrain.Materials.Family.METAL
-		var paint := 0
-		if not raw.is_empty() or rows[i+15]<0.:
-			paint |= FINISH
-			if int(rows[i+13])&31:
-				paint |= UNIFORM_FINISH
-		if mat&31:
-			paint |= STONE
+		var custom := rows.slice(i+12,i+16)
 		for shape in shapes:
 			var transform: Transform3D = pose
-			var flags: int = shape.flags | paint | (EMITTER if emitter else 0) | (HARDWARE if metal else 0)
+			var flags: int = shape.flags | (EMITTER if emitter else 0) | (HARDWARE if metal else 0)
+			if brush:
+				flags |= BRUSH
 			if name=="glazing":
 				flags |= GLASS
 				if raw.is_empty():
@@ -210,11 +209,9 @@ func add_batch(group: Array, mm: MultiMesh, terrain) -> void:
 			if flags&LEAF or name=="hatch" or name.begins_with("inlay_"):
 				flags |= MOVING
 			var shade := color
-			if flags&PAINTED:
-				flags |= int(rows[i+14]*.25)<<16
 			shade.a = clampf(fmod(rows[i+14],4.)*.5,0.,1.)
 			var id := hash([mm.get_instance_id(),k,shape.key,pose])
-			group.append([shape,transform,shade,flags,transform*center,id,transform*bounds])
+			group.append([shape,transform,shade,flags,transform*center,id,transform*bounds,custom])
 
 
 func include_node(current: Dictionary, node: Node3D, map, revision: int) -> void:
@@ -243,6 +240,23 @@ func include_node(current: Dictionary, node: Node3D, map, revision: int) -> void
 	cached[id] = group
 
 
+# Reuse the terrain unit box, whose origin is on its bottom face. A merged
+# hidden rectangle may cover the eye even when its centre is outside the
+# ray radius. Only its public bounds and the two generic rock layers enter
+# the scene, never the contents of a masked cell.
+func add_boundaries(map, boxes: Array, center: Vector3, radius: int, tiers: Array) -> void:
+	var shape: Dictionary = map.brushes.meshes.post.get_meta(&"ray_geometry")[0]
+	var custom := PackedFloat32Array([map.M.ROCK,map.M.CAVE,1.,0.])
+	for box: AABB in boxes:
+		var distance := center.distance_squared_to(center.clamp(box.position,box.end))
+		if distance>radius*radius:
+			continue
+		var p := box.get_center()
+		var pose := Transform3D(Basis.from_scale(box.size),Vector3(p.x,box.position.y,p.z))
+		var id := hash([BOUNDARY,box])
+		tiers[0 if distance<64. else 2].append([shape,pose,Color.WHITE,BRUSH|BOUNDARY,p,id,box,custom])
+
+
 # Only spatial changes or an actual change of membership rebuild the list.
 # The camera basis and the rasterizer's visibility flags are never keys.
 func collect(viewer, focus: Vector3) -> bool:
@@ -250,6 +264,7 @@ func collect(viewer, focus: Vector3) -> bool:
 	var objects = viewer.entities
 	var cell := Vector3i(floori(focus.x/2)*2,floori(focus.z/2)*2,floori(focus.y))
 	var current := {}
+	var masks := []
 	var pressure: bool = viewer.frame_budget.pressure
 	var radius := 8 if pressure else TILE_RADIUS
 	if last_materials!=map.materials.revision:
@@ -258,6 +273,10 @@ func collect(viewer, focus: Vector3) -> bool:
 		anchor = Vector3i(-500,-500,-500)
 		last_materials = map.materials.revision
 	for z in range(maxi(cell.z-2,map.lower),mini(cell.z+3,map.upper+1)):
+		if map.unexplored.nodes.has(z):
+			var mask: MultiMeshInstance3D = map.unexplored.nodes[z]
+			current[mask.get_instance_id()] = mask.multimesh.get_instance_id()
+			masks.append(z)
 		for y in range((cell.y-radius)>>4,((cell.y+radius)>>4)+1):
 			for x in range((cell.x-radius)>>4,((cell.x+radius)>>4)+1):
 				var key := Vector3i(x,y,z)
@@ -281,6 +300,8 @@ func collect(viewer, focus: Vector3) -> bool:
 	var center := Vector3(cell.x+1,cell.z+.5,cell.y+1)
 	interfaces = []
 	var tiers := [[],[],[],[]]
+	for z in masks:
+		add_boundaries(map,map.unexplored.bounds[z],center,radius,tiers)
 	for group in cached.values():
 		for part in group:
 			if part[3]&(WATER|GLASS):
@@ -294,11 +315,11 @@ func collect(viewer, focus: Vector3) -> bool:
 			elif distance<=radius*radius:
 				tiers[0 if part[3]&LEAF else (1 if distance<20 else (2 if distance<56 else 3))].append(part)
 	instances = []
-	truncated = false
+	omitted = []
 	for tier in tiers:
-		if instances.size()+tier.size()>MAX_INSTANCES-RESERVED:
-			truncated = true
-			instances.append_array(tier.slice(0,MAX_INSTANCES-RESERVED-instances.size()))
-			break
-		instances.append_array(tier)
+		for row: Array in tier:
+			if instances.size()<MAX_INSTANCES-RESERVED:
+				instances.append(row)
+			else:
+				omitted.append(row[6])
 	return true

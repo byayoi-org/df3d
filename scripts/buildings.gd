@@ -17,16 +17,6 @@ func _init() -> void:
 	material.shader = preload("res://shaders/building.gdshader")
 
 
-func prepare_grain() -> void:
-	var noise := FastNoiseLite.new()
-	noise.seed = 4087
-	noise.frequency = .045
-	noise.fractal_octaves = 5
-	var image := noise.get_seamless_image(256, 256)
-	image.generate_mipmaps()
-	material.set_shader_parameter("grain_map", ImageTexture.create_from_image(image))
-
-
 func mesh_key(kind: String, meshes: Dictionary, design := {}) -> String:
 	var key := "building_" + kind
 	if kind == "statue" and design:
@@ -34,8 +24,6 @@ func mesh_key(kind: String, meshes: Dictionary, design := {}) -> String:
 		key += "_%d_%d" % [hash([art.get("elements",[]),art.get("relations",[])]),design.quality]
 	if meshes.has(key):
 		return key
-	if not material.get_shader_parameter("grain_map"):
-		prepare_grain()
 	var model: RefCounted = Statue.new(design) if kind == "statue" else Furniture.new()
 	if not model.draw(kind):
 		model = Structures.new()

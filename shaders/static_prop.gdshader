@@ -130,5 +130,5 @@ void fragment() {
 		EMISSION=display==4 ? n*.5+.5 : (display==8 ? vec3(distance(point,CAMERA_POSITION_WORLD)/256.0) : ALBEDO);
 		ALBEDO=vec3(0.0); SPECULAR=0.0; METALLIC=0.0;
 	}
-	EMISSION += local_direct(SCREEN_UV,ALBEDO,METALLIC,SPECULAR,dot(NORMAL,VIEW));
+	EMISSION += local_direct(SCREEN_UV,ALBEDO,METALLIC,SPECULAR);
 }

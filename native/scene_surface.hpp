@@ -14,10 +14,24 @@ constexpr int stem = 7, branch = 9, ground = 16, down = 32, up = 64;
 constexpr int boulder = 10, pebbles = 11;
 constexpr int cap_wall = 12, cap_ramp = 13, cap_floor = 14;
 constexpr int built_slab = 15;
+constexpr int hidden_cell = 128; // Local to the job. No shape or material from DF.
+constexpr float slab_depth = .24f; // Terrain.SLAB_DEPTH, also used by the mask boxes.
 constexpr bool is_tree(int shape) { return shape >= stem && shape <= branch; }
 constexpr bool is_cap(int shape) { return shape >= cap_wall && shape <= cap_floor; }
 constexpr uint32_t grass_soil = 2 | (1 << 5);
 constexpr uint32_t bark = 15 | (15 << 5);
+constexpr uint32_t mask_rock = 0 | (9 << 5); // ROCK / CAVE, as in unexplored.gd
+
+// The roof is cut from below. A polished floor on the storey above
+// must not polish the underside, or stamp its pavers on the ceiling.
+static bool cut_roof(const Stack &tiles, int index) {
+    if (index < area) return false;
+    const auto &tile = tiles[index];
+    const int shape = tile[0]&15, cap = tile[1]&31;
+    if ((shape != 1 && shape != 2) || (cap != 0 && cap != 9 && cap != 20)) return false;
+    const int below = tiles[index-area][0];
+    return below == built_slab || ((below&15) == 1 && (below&48));
+}
 
 // Tree tiles repurpose the two material bytes as a palette slot and a
 // diameter percentage.
@@ -284,9 +298,16 @@ std::array<Mesh,4> partition(Mesh &mesh, const Stack &tiles) {
                 const int x = std::clamp(int(std::floor(p[0]-.075f*n[0]))+1,0,17);
                 const int z = std::clamp(int(std::floor(p[2]-.075f*n[2]))+1,0,17);
                 const int y = std::clamp(int(std::floor(p[1]-.075f*n[1]+.25f))+1,0,2);
-                const auto &tile = tiles[x+18*z+area*y];
-                if ((tile[0]&15) <= 6)
-                    attr[3] += float((tile[0]>>4) * 65536u);
+                const int index = x+18*z+area*y;
+                const auto &tile = tiles[index];
+                if ((uint32_t(attr[3]) & mask_contact) && n[1] < -.7f) {
+                    // Match the generic hewn stone on the box underside, even
+                    // when the inward sample falls on the hidden side.
+                    attr = {float(mask_rock),0,0,float(mask_contact | (1u << 16))};
+                } else if (tile[0] != hidden_cell && (tile[0]&15) <= 6) {
+                    const int finish = n[1] < -.5f && cut_roof(tiles,index) ? 1 : tile[0]>>4;
+                    attr[3] += float(finish * 65536u);
+                }
                 part.styles.push_back(attr);
                 local = uint32_t(part.vertices.size());
             }
@@ -374,7 +395,7 @@ struct Brushes {
         bool has_details = false;
         for (int i = 0; i < 3 * area; ++i) {
             const auto &entry = tiles[i];
-            if (!entry[0] || entry[0] == built_slab) continue;
+            if (!entry[0] || entry[0] == built_slab || entry[0] == hidden_cell) continue;
             const int shape = entry[0] & 15;
             const bool tree = is_tree(shape) && entry[0] < 128;
             const bool cap = is_cap(shape) && entry[0] < 128;
@@ -395,6 +416,17 @@ struct Brushes {
                 for (int level = -1; level <= 1; ++level) {
                     const int index = (level + 1) * area + east / 8 + south / 8 * 18;
                     const auto &tile = tiles[index];
+                    if (tile[0] == hidden_cell) {
+                        // The box spans exactly one storey. It also supersedes
+                        // the two overlapping rows of a wall from below.
+                        const int bottom = halo + 8 * level;
+                        for (int y = std::max(0,bottom); y < std::min(bottom+8,grid.size[1]); ++y) {
+                            const auto i = grid.at(col,y,depth);
+                            grid.samples[i] = mask_sample;
+                            grid.owned[i] = 0;
+                        }
+                        continue;
+                    }
                     const int shape = tile[0] & 15;
                     if (!shape || shape == built_slab) continue;
                     const bool tree = is_tree(shape);
@@ -417,6 +449,19 @@ struct Brushes {
                         if (y < 0 || y >= grid.size[1]) continue;
                         uint8_t density;
                         if (cap) density = cap_density(tile, local_x + .5f, row - 1.5f, local_z + .5f);
+                        else if (row == 0 && cut_roof(tiles,index)) {
+                            // Broad overlapping pick sweeps, registered to world
+                            // samples so that neighbouring slabs share the halo.
+                            const float u = origin[0]*8 + col - halo;
+                            const float v = origin[2]*8 + depth - halo;
+                            const float sweep = std::sin(.41f*u+.23f*v+std::sin(.54f*v));
+                            const float cuts = std::cos(1.76f*v-.37f*u+.7f*sweep);
+                            density = uint8_t(213.f + 23.f*sweep + 16.f*cuts);
+                        }
+                        else if (row == 1 && shape == 1 && (tile[0]&48)) {
+                            // Keep the bearing plane at the DF walking height.
+                            density = 255;
+                        }
                         else if (row < 2) density = soil[local_x + 8 * row + 16 * local_z];
                         else if (shape == 2) {
                             density = rock[local_x + 8 * (row - 2) + 64 * local_z];
@@ -446,8 +491,50 @@ struct Brushes {
         }
         Mesh mesh = Surface(grid).build();
         if (has_details) refine_details(grid, mesh);
-        for (auto &point : mesh.vertices) {
+        for (size_t i=0; i<mesh.vertices.size(); ++i) {
+            auto &point = mesh.vertices[i];
+            auto &n = mesh.normals[i];
+            const bool pinned = uint32_t(mesh.styles[i][3]) & mask_contact;
+            if (pinned) {
+                // In sample space the dual cell is centred on an integer.
+                // Only snap axes crossing a tile plane, including both at
+                // a corner. The mask starts at -.24 rather than -2/8.
+                for (int axis=0; axis<3; ++axis) {
+                    const int plane = int(std::round(point[axis]));
+                    if (plane%8 != 0) continue;
+                    point[axis] = float(plane);
+                    if (axis == 1) {
+                        point[1] += 2 - 8*slab_depth;
+                        if (n[1] < -.7f) n = {0,-1,0};
+                    }
+                }
+            }
             point = {point[0] / 8, (point[1] - 2) / 8, point[2] / 8};
+            // A thin slab's lower samples also influence its surface net
+            // above. Fit the bearing face independently before carving art.
+            const int level = point[1] > .5f ? 1 : 0;
+            if (pinned || n[1] <= .94f || std::abs(point[1]-level) > .024f) continue;
+            const int x = 1+int(std::floor(point[0]-.075f*n[0]));
+            const int z = 1+int(std::floor(point[2]-.075f*n[2]));
+            const auto &tile = tiles[area*(1+level)+x+18*z];
+            const int cap = tile[1]&31;
+            if ((tile[0]&15) != 1 || !(tile[0]&48) || (cap!=0 && cap!=9 && cap!=20)) continue;
+            const float blend = std::min(1.f,(n[1]-.94f)*25.f);
+            float y=0, nx=0, nz=0;
+            if (tile[0]&16) {
+                // Shallow scallops share world phase across page boundaries.
+                // The deepest point stays within the furniture foot inset.
+                float u = origin[0]+point[0], v = origin[2]+point[2];
+                float a = 9.f*u+5.f*v, b = 17.f*v-3.f*u;
+                float s = 1.f+std::sin(a), t = 1.f+std::cos(b);
+                y = -.0008f*s*t;
+                nx = .0008f*(9.f*std::cos(a)*t+3.f*s*std::sin(b));
+                nz = .0008f*(5.f*std::cos(a)*t-17.f*s*std::sin(b));
+            }
+            point[1] += (level+y-point[1])*blend;
+            n[0] += (nx-n[0])*blend;
+            n[2] += (nz-n[2])*blend;
+            n[1] = std::sqrt(std::max(0.f,1.f-n[0]*n[0]-n[2]*n[2]));
         }
         refine_rock(mesh,tiles,origin,levels);
         if (!cuts.empty()) Relief(cuts).carve(mesh);

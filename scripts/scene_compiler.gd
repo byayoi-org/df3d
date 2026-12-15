@@ -100,6 +100,7 @@ static func configure(tiles: Array, source: PackedByteArray) -> bool:
 		elif shape.begins_with("STAIR") or shape=="RAMP":
 			outline = 4
 		if recipe&WOODY:
-			outline = 5 if shape in ["BRANCH","TWIG"] else (6 if shape=="WALL" else 0)
+			# The sparse plant list supplies the actual species and joints.
+			outline = 0
 		source.append_array(PackedByteArray([form,cap,side,tint,recipe,access,outline]))
 	return submit(&"setup",source)==PackedByteArray([1])

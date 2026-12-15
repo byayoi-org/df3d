@@ -27,7 +27,7 @@ static func sample_density(cells: PackedByteArray, size: Vector3i, point: Vector
 
 
 func initialize(brushes, source: PackedByteArray) -> bool:
-	var voxel: Dictionary = brushes.voxels[brushes.meshes.stone.resource_name]
+	var voxel: Dictionary = brushes.voxels.stone
 	var size: Vector3i = voxel.size
 	if not voxel.density or size != Vector3i(6, 7, 6):
 		push_error("Unexpected stone density brush")

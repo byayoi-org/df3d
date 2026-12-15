@@ -25,7 +25,7 @@ var mean := 0.0
 var busy := 0.0
 var spare := 0.0
 var pressure := false
-var factor := 1.0
+var target_scale := 1.0
 var last_height := 0.0
 var reduced_fog := false
 var ray_scale := 1.
@@ -51,6 +51,7 @@ const SHARE := [.60,.25,.15]
 var requested := PackedInt32Array([0,0,0])
 var protected_bytes := PackedInt32Array([0,0,0])
 var idle_time := 0.
+var scene_reserve := 0
 
 
 func begin() -> void:
@@ -58,6 +59,9 @@ func begin() -> void:
 	frame += 1
 	lock.lock()
 	upload = (2 if cpu_busy or pressure else 4)*MIB
+	if scene_reserve:
+		upload = maxi(upload,scene_reserve+MIB)
+		scene_reserve = 0
 	for i in 3:
 		protected_bytes[i] = mini(int(upload*SHARE[i]),requested[i])
 	protected_bytes[0] = maxi(protected_bytes[0],MIB/8)
@@ -141,6 +145,12 @@ func reserve(bytes: int, increase: int, category: int, essential := false) -> bo
 	return fits
 
 
+func prioritize_scene(bytes: int) -> void:
+	lock.lock()
+	scene_reserve = maxi(scene_reserve,bytes)
+	lock.unlock()
+
+
 func publication_deadline() -> int:
 	return Time.get_ticks_usec()+(650 if cpu_busy else 1500)
 
@@ -177,6 +187,14 @@ func sample_heap() -> void:
 	reserved_at_sample = at_start
 	serial += 1
 	reading = false
+	lock.unlock()
+
+
+# Charge the entire immutable allocation until the next device sample
+# includes it. This also covers the six layers shared by furniture.
+func reserve_materials(bytes: int) -> void:
+	lock.lock()
+	committed += bytes
 	lock.unlock()
 
 
@@ -236,6 +254,15 @@ func tick(viewport: Viewport, terrain, dt: float) -> void:
 		return
 	seconds = 0.0
 	update_memory(terrain)
+	if auto_scale:
+		var height := viewport.get_visible_rect().size.y
+		if height != last_height:
+			last_height = height
+			# Start near 1080 lines. Track the actual scale so a large
+			# viewport can recover detail when GPU time becomes available.
+			target_scale = clampf(1080./maxf(1.,height),.6,1.)
+			spare = 0.
+			busy = 0.
 	cpu_busy = main_ms>6. or submit_ms>3.5
 	slots = 12 if cpu_busy else 32
 	var ray_cost: float = timings.get("rays",0.)
@@ -254,23 +281,15 @@ func tick(viewport: Viewport, terrain, dt: float) -> void:
 		reduced_fog = true
 	elif busy>=.5 and auto_scale:
 		var estimate := sqrt(maxf(.01,14.9-fixed)/maxf(.01,pixels))
-		factor = maxf(.6,factor*clampf(estimate,.95,.99))
+		target_scale = maxf(.6,target_scale*clampf(estimate,.95,.99))
 		busy = 0.
 	elif spare>=2.:
-		if auto_scale and factor<1.:
-			factor = minf(1.,factor*1.05)
+		if auto_scale and target_scale<1.:
+			target_scale = minf(1.,target_scale*1.05)
 		elif reduced_fog:
 			reduced_fog = false
 		else:
 			ray_scale = minf(1.,ray_scale+.1)
 		spare = 0.
-	if not auto_scale:
-		return
-	var height := viewport.get_visible_rect().size.y
-	last_height = height
-	var nominal := clampf(1080.0/maxf(1,height),.6,.85)
-	if height<=1080.:
-		nominal = 1.
-	var scale := clampf(nominal*factor,.6,.85 if height>1080. else 1.)
-	if absf(viewport.scaling_3d_scale-scale)>.005:
-		viewport.scaling_3d_scale = scale
+	if auto_scale and absf(viewport.scaling_3d_scale-target_scale)>.005:
+		viewport.scaling_3d_scale = target_scale

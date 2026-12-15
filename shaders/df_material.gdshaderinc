@@ -40,6 +40,15 @@ float df_roughness(int family) {
 	return .76;
 }
 
+// Average the squared GGX slope over the pixel. The box filter's
+// variance is 1/12 on each axis, independent of camera orientation.
+float df_filtered_roughness(float rough, vec3 n) {
+	vec3 dx = dFdx(n), dy = dFdy(n);
+	float variance = min(.12,(dot(dx,dx)+dot(dy,dy))/12.);
+	float alpha = rough*rough;
+	return min(.99,sqrt(sqrt(alpha*alpha+variance)));
+}
+
 float df_metal(int family) {
 	return family == 2 ? .81 : (family == 8 ? .24 : 0.0);
 }

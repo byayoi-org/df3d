@@ -23,34 +23,55 @@ func build(key: String, material: ShaderMaterial, cut := 0) -> ArrayMesh:
 
 
 func sculpt() -> void:
-	# A low chin, a broad, gently flattened eye plane and a small projecting nose.
+	# One surface from inside the collar to the crown. Sections give side
+	# height, X/Z radii, Z centre, then front/back heights and chest weight.
 	var profile := [
-		[1576,1,1,83],[1580,23,19,79],[1589,46,45,61],[1604,69,72,39],
-		[1620,89,99,18],[1635,103,118,2],[1646,109,125,-3],
-		[1653,112,128,-5],[1660,115,132,-7],[1671,119,135,-8],
+		[1484,78+fit*6,73,-42,1484,1484,1.0],
+		[1523,64+fit*7,63,-38,1523,1523,1.0],
+		[1545,56+fit*7,56,-36,1543,1547,.97],
+		[1559,50+fit*6,52,-34,1556,1563,.76],
+		[1574,46+fit*5,49,-31,1570,1582,.48],
+		[1586,45+fit*4,50,-29,1581,1598,.16],
+		[1592,49+fit*4,55,-24,1584,1606,0.0],
+		# The chin projects and dips below the throat as the nape rises.
+		[1596,58,67,-17,1579,1613],[1602,69,82,-10,1576,1620],
+		[1608,78,98,-6,1579,1625],[1616,88,108,-3,1589,1629],
+		[1625,96,115,-3,1604,1634],[1635,103,120,-2,1620,1639],
+		[1646,109,125,-3,1635,1648],[1653,112,128,-5,1646,1653],
+		[1660,115,132,-7],[1671,119,135,-8],
 		[1685,122,137,-9],[1702,124,140,-9],[1723,125,143,-10],
 		[1752,124,144,-11],[1785,118,139,-13],[1815,103,123,-15],
-		[1840,81,95,-14],[1858,49,62,-13],[1868,1,1,-13]
+		[1840,81,95,-14],[1858,49,62,-13],[1865,25,32,-13]
 	]
 	for j in profile.size():
 		var ring: Array = profile[j]
-		var v := float(j)/(profile.size()-1)
+		var neck := ring.size() > 6
+		second = CHEST if neck else -1
+		blend = ring[6] if neck else 0.0
+		var v := float(j)/profile.size()
 		for i in 65:
 			var u := float(i)/64
 			var a := (u-.5)*TAU
+			var front := cos(a)
 			var y: float = ring[0]
+			if ring.size() > 4:
+				y = lerpf(y,ring[4 if front > 0 else 5],front*front)
 			var x: float = sin(a)*ring[1]
-			var z: float = ring[3]+cos(a)*ring[2]
-			var chin := 1.-smoothstep(1582.,1654.,y)
+			var z: float = ring[3]+front*ring[2]
+			if neck:
+				vertex(Vector3(x,y,z),SKIN,u,v,65)
+				continue
+			var chin := (1.-smoothstep(1582.,1654.,y))*smoothstep(-.75,.55,front)
 			x *= 1.+fit*chin*.15
 			if fit>0:
 				y -= 10.*chin
-				z += chin*8.*cos(a)
-			if cos(a) > 0:
+				z += chin*8.*front
+			if front > 0:
 				z += 12.0*sin(2*a)*sin(2*a)*smoothstep(1580,1640,y)*(1.0-smoothstep(1740,1820,y))
 				z += (7.+fit*3.)*exp(-pow(x/12.0,2)-pow((y-1652)/11.0,2))
 				z += maxf(fit,0)*4.*exp(-pow((y-1706.)/13.,2))
 			vertex(Vector3(x,y,z),FACE,u,v,65)
+	close_ring(count-65,64,Vector3(0,1868,-13),FACE,true)
 	for s in [-1,1]:
 		# Tilt the helix out from the cheek, with the lobe tucked below.
 		bead(Vector3(s*119,1662,-2),Vector3(18,30,15),SKIN,22)
@@ -61,9 +82,6 @@ func sculpt() -> void:
 		cord([Vector4(s*128,1677,10,2),Vector4(s*126,1665,13,3),
 			Vector4(s*121,1658,14,1)],SKIN,8)
 		bead(Vector3(s*124,1643,3),Vector3(10,12,10),SKIN,14)
-	joint = 16
-	var radius := 50+fit*8
-	loft([[1480,67,61,-46],[1540,radius+4,53,-33],[1614,radius,55,-17],[1708,60,58,-7]],SKIN)
 
 
 # Interpolate cross sections instead of stretching a sphere into a strand.
@@ -171,23 +189,44 @@ func hair(style: int, length: float) -> void:
 func beard(style: int, length: float) -> void:
 	var drop := minf(570,length*1.24)
 	var braided := style in [1,2]
-	var bottom := 1594-minf(drop,63) if braided else 1594-drop
-	loft([[bottom,12,15,152],[(1580+bottom)*.5,73,46,119],
-		[1581,94,66,75],[1611,85,52,66],[1616,57,23,66]],HAIR)
+	var fall := minf(drop,63.) if braided else drop
+	var full := smoothstep(0.,75.,fall)
+	var sweep := smoothstep(38.,245.,fall)
+	var width := 76.+fit*8.
+	var bottom := lerpf(1566. if fit>0 else 1576.,1594.,full)-fall
+	var tip_z := 94.+54.*full+45.*sweep
+	# Close the undercoat above the free tips. Long beards curve out over
+	# the chest, while short ones follow the underside of the chin.
+	var base := count
+	loft([[lerpf(bottom,1586.,.39),width*.48,19.+7.*full,tip_z-17.],
+		[lerpf(bottom,1586.,.68),width*.83,30.+9.*full,71.+31.*full+42.*sweep],
+		[1586,width,51.+9.*full,65],[1602,width-5.,47,69],[1614,51,26,75]],HAIR,PI,32)
+	close_ring(base,32,Vector3(0,lerpf(bottom,1586.,.24),tip_z-9.),HAIR,false)
 	for i in range(-4,5):
 		var a := i/4.0
-		var side := absf(a)
-		var y := bottom+(1585-bottom)*.31*side+10*sin(17*a)
-		lock([Vector4(a*95,1606+side*29,108-64*side*side,10),
-			Vector4(a*91,1584+side*16,137-62*side*side,22),
-			Vector4(a*70,lerpf(1570,y,.59),160-37*side*side,22),
-			Vector4(a*48,lerpf(1570,y,.86),168-16*side*side,13),
-			Vector4(a*41,y,171,1)],.74)
+		var side := a*a
+		var x := a*width
+		var root := 1586.+18.*side
+		var wave := sin(i*2.4)
+		var y := lerpf(bottom,root,.38*side+.11*absf(wave))
+		var z := tip_z-19.*side+7.*wave
+		var r := 13.+8.*full
+		lock([Vector4(x*1.1,1612.+24.*side,111.-56.*side,6.),
+			Vector4(x,root,120.+12.*full-51.*side,r),
+			Vector4(x*.94,lerpf(root,y,.17),115.+26.*full+13.*sweep-43.*side,r),
+			Vector4(x*.78+5.*wave,lerpf(root,y,.49),108.+47.*full+32.*sweep-30.*side,r*.91),
+			Vector4(x*.53,lerpf(root,y,.81),z+8.,r*.56),
+			Vector4(x*.41+6.*wave,y,z,0.)],.74)
+	if not braided:
+		return
+	var tie := lerpf(1586.,bottom,.49)
+	var braid_z := lerpf(107.,137.,full)
+	var size := minf(1.,drop/63.)
 	if style == 2:
 		for s in [-1,1]:
-			plait(Vector3(s*42,1560,136),Vector3(s*52,1557-drop,155),29)
-	elif style == 1:
-		plait(Vector3(0,1552,140),Vector3(0,1550-drop,172),44)
+			plait(Vector3(s*38,tie,braid_z),Vector3(s*52,tie-drop,braid_z+18.*size),29.*size)
+	else:
+		plait(Vector3(0,tie,braid_z),Vector3(0,tie-drop,braid_z+35.*size),44.*size)
 
 
 func moustache(length: float) -> void:

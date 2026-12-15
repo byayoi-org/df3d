@@ -3,10 +3,11 @@ render_mode cull_disabled, specular_schlick_ggx;
 
 #include "res://shaders/surface.gdshaderinc"
 
-uniform float wind_time = -1.0;
+uniform float wind_time = 0.0;
 uniform float ambient_scale = .5;
 uniform sampler2D grain : filter_linear_mipmap, repeat_enable;
 varying vec3 point;
+varying vec2 grain_uv;
 varying flat vec4 tint;
 varying vec4 paint;
 varying float root;
@@ -15,20 +16,23 @@ void vertex() {
 	point = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz;
 	// Use one continuous displacement field for wood and leaves, including
 	// their shared attachment points. The root stays below the soil.
-	float t = wind_time < 0.0 ? TIME : wind_time;
+	grain_uv = point.xz + point.y*vec2(.61, .92);
 	float h = max(0.0, point.y - MODEL_MATRIX[3].y);
 	root = 1.0-smoothstep(.0,.07,h);
-	float gust = sin(dot(point.xz, vec2(.86, .65)) + 1.85*t);
-	gust += .35*cos(point.z*3.7 - t*2.65);
+	float gust = sin(dot(point.xz, vec2(.86, .65)) + 1.85*wind_time);
+	gust += .35*cos(point.z*3.7 - wind_time*2.65);
 	vec3 breeze = vec3(.93, 0.0, .37) * (gust*h*.036);
-	if (INSTANCE_CUSTOM.w < .5) { VERTEX += breeze * MODEL_NORMAL_MATRIX; }
+	if (INSTANCE_CUSTOM.w < .5) {
+		VERTEX += breeze * MODEL_NORMAL_MATRIX;
+		point = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz;
+	}
 	tint = INSTANCE_CUSTOM;
 	paint = CUSTOM0;
 }
 
-uniform sampler2D fort_sun_filter : filter_nearest, repeat_disable;
 
 varying vec3 sun_path;
+varying float leaf_transmission;
 
 void fragment() {
 	sun_path = fort_optics ? textureLod(fort_sun_filter,SCREEN_UV,0.).rgb : vec3(1.);
@@ -42,7 +46,6 @@ void fragment() {
 	bool fan = paint.a > .73 && paint.a < .84;
 	float rib = 1.0 - smoothstep(.016, .08, width);
 	// Sample in rest space. Wind then moves the pattern with the branch.
-	vec2 grain_uv = point.xz + point.y*vec2(.61, .92);
 	float fleck = texture(grain, grain_uv*8.5).r - .5;
 	float stain = texture(grain, grain_uv*1.42).r - .5;
 	float veins = abs(fract(UV.y*7.0 - width*(1.75-.7*width) + .16*stain) - .5);
@@ -101,14 +104,15 @@ void fragment() {
 	vec3 n = mat3(INV_VIEW_MATRIX) * NORMAL;
 	n = normalize(n + vec3(fleck, .32*soft, fibre*.7) * vec3(.23, 1.0, .23));
 	NORMAL = mat3(VIEW_MATRIX) * n;
-	BACKLIGHT = ALBEDO * (fan ? .31 : .44*soft)*(1.0-.7*root);
+	leaf_transmission = (fan ? .31 : .44*soft)*(1.0-.7*root);
 	float weather_sky;
 	vec4 field = sample_probes(point,n,abs(tint.w),weather_sky);
 
 	IRRADIANCE = surface_diffuse(SCREEN_UV,fortress_ambient(field,n,ambient_scale));
 	RADIANCE = surface_gloss(SCREEN_UV,fortress_radiance(field));
-	weather(point,n,weather_sky,TIME,ALBEDO,ROUGHNESS);
-	EMISSION += local_direct(SCREEN_UV,ALBEDO,METALLIC,SPECULAR,dot(NORMAL,VIEW));
+	weather(point,n,weather_sky,wind_time,ALBEDO,ROUGHNESS);
+	EMISSION += local_direct(SCREEN_UV,ALBEDO,METALLIC,SPECULAR);
 }
 
+#define VEGETATION_SURFACE
 #include "res://shaders/fortress_light.gdshaderinc"

@@ -5,6 +5,9 @@ extends CompositorEffect
 const Program = preload("res://shaders/fortress_optics.glsl")
 const FORMAT := RenderingDevice.DATA_FORMAT_R16G16B16A16_SFLOAT
 const USAGE := RenderingDevice.TEXTURE_USAGE_STORAGE_BIT | RenderingDevice.TEXTURE_USAGE_SAMPLING_BIT | RenderingDevice.TEXTURE_USAGE_CAN_COPY_TO_BIT
+const SURFACE_MAPS := ["local_light","diffuse","glossy","clear_hdr","sun_filter","front","back","interface_gloss"]
+const FOG_MAPS := ["fog0","fog1"]
+const FRAME_WORDS := 239*4 # Through the twelve lamp shadow weights.
 var rd: RenderingDevice
 var shader := RID()
 var pipeline := RID()
@@ -26,16 +29,28 @@ var last := Projection()
 var last_pose := Transform3D.IDENTITY
 var slot := 0
 var valid := false
+var history_readable := false
 var maps := {}
 var atmosphere_key := Vector3.INF
 var shared := {}
+var retired: Array[RID] = []
+var resized := false
+var new_screen := false
+var new_fog := false
+var published := {}
+var current_clip := Projection()
+var current_inverse_clip := Projection()
+var current_pose := Transform3D.IDENTITY
+var resolved := false
+var composited := false
+var ray_complete := false
+var metering_ready := false
 var operational := false
 var bound := false
 var timings := {}
 var last_timing := -1
 var shadow_buffer := RID()
 var empty_shadows := RID()
-var allocation := RID()
 var scene_ranges := {}
 var scatter := preload("res://scripts/scatter.gd").new()
 var may_cull := false
@@ -74,7 +89,7 @@ func _init() -> void:
 	effect_callback_type = EFFECT_CALLBACK_TYPE_PRE_OPAQUE
 	access_resolved_depth = true
 	needs_normal_roughness = true
-	for name in ["local_light","diffuse","glossy","clear_hdr","sun_filter","prefix","front","back","interface_gloss"]:
+	for name in SURFACE_MAPS+FOG_MAPS:
 		shared[name] = Texture2DRD.new()
 	RenderingServer.call_on_render_thread(initialize)
 
@@ -100,10 +115,9 @@ func initialize() -> void:
 	nearest = rd.sampler_create(RDSamplerState.new())
 	scatter.initialize(rd)
 	depth_pages.initialize(rd,nearest)
-	buffer = rd.storage_buffer_create(233*16)
+	buffer = rd.storage_buffer_create(4*FRAME_WORDS+4+4*depth_pages.CELLS)
 	empty_shadows = rd.storage_buffer_create(16)
-	allocation = rd.storage_buffer_create(16)
-	operational = depth_pages.shader.is_valid() and pipeline.is_valid() and nearest.is_valid() and buffer.is_valid()
+	operational = depth_pages.usable and pipeline.is_valid() and nearest.is_valid() and buffer.is_valid()
 
 
 func close() -> void:
@@ -112,10 +126,11 @@ func close() -> void:
 		texture.texture_rd_rid = RID()
 	scatter.close()
 	depth_pages.close()
-	for rid: RID in maps.values()+[buffer,nearest,pipeline,shader,empty_shadows,allocation]:
+	for rid: RID in maps.values()+retired+[buffer,nearest,pipeline,shader,empty_shadows]:
 		if rid.is_valid():
 			rd.free_rid(rid)
 	maps.clear()
+	retired.clear()
 
 
 func texture(extent: Vector2i, format := FORMAT) -> RID:
@@ -134,37 +149,58 @@ func allocate(extent: Vector2i, reduced: bool) -> bool:
 	var step := 16 if reduced else 12
 	var grid := (extent+Vector2i.ONE*(step-1))/step
 	var clusters := (extent+Vector2i.ONE*63)/64*Vector2i(1,16)
-	var atlas := grid*Vector2i(8,count/8)
-	var extra := maxi(1,grid.x*grid.y/10)
-	var next := {"aerial":texture(Vector2i(128,32)),
-		"bricks":texture(Vector2i(512,1 if reduced else 512),RenderingDevice.DATA_FORMAT_R16_SFLOAT),
-		"clouds":texture(Vector2i(256,256)),"refine":texture(grid,RenderingDevice.DATA_FORMAT_R32_UINT),
+	var atlas := grid*Vector2i(8,count/8)+Vector2i(0,1)
+	var next := {}
+	if maps.is_empty():
+		next = {"aerial":texture(Vector2i(128,32)), "clouds":texture(Vector2i(256,256)),
+			"beam":texture(Vector2i(32,192)), "blank":texture(Vector2i.ONE),
+			"bricks":texture(Vector2i(512,512),RenderingDevice.DATA_FORMAT_R16_SFLOAT)}
+	if size!=extent:
+		next.merge({"local_light":texture(extent*Vector2i(1,2)), "glossy":texture(extent), "diffuse":texture(extent),
+			"interface_gloss":texture(extent),"clear_hdr":texture(extent),"sun_filter":texture(extent),
+			"hierarchy":texture(Vector2i((extent.x+1)/2,extent.y+16),RenderingDevice.DATA_FORMAT_R32G32_SFLOAT),
+			"clusters":texture(clusters,RenderingDevice.DATA_FORMAT_R32G32_UINT),
+			"velocity":texture(extent,RenderingDevice.DATA_FORMAT_R16G16_SFLOAT)})
+	var blocks := (grid+Vector2i.ONE*7)/8
+	var extra := blocks.x*blocks.y*6 if not reduced else 1
+	next.merge({"refine":texture(grid,RenderingDevice.DATA_FORMAT_R32G32_UINT),
 		"fine":texture(Vector2i(512,((extra*4+511)/512)*count)),
-		"local_light":texture(extent*Vector2i(1,2)),"glossy":texture(extent),"diffuse":texture(extent),
-		"interface_gloss":texture(extent),"clear_hdr":texture(extent),"sun_filter":texture(extent),"beam":texture(Vector2i(32,192)),"fog0":texture(atlas),"fog1":texture(atlas),
-		"hierarchy":texture(Vector2i((extent.x+1)/2,extent.y+16),RenderingDevice.DATA_FORMAT_R32G32_SFLOAT),
-		"omitted":texture(clusters,RenderingDevice.DATA_FORMAT_R32G32B32A32_SFLOAT),"clusters":texture(clusters,RenderingDevice.DATA_FORMAT_R32G32_UINT),
-		"velocity":texture(extent,RenderingDevice.DATA_FORMAT_R16G16_SFLOAT),"blank":texture(Vector2i.ONE)}
-	if next.values().has(RID()):
+		"fog0":texture(atlas),"fog1":texture(atlas)})
+	if next.values().has(RID()) or (size!=extent and not depth_pages.resize_interfaces(extent,retired)):
 		for rid: RID in next.values():
 			if rid.is_valid():
 				rd.free_rid(rid)
 		return false
-	var old := maps
-	maps = next
-	atmosphere_key = Vector3.INF
+	for key in next:
+		if maps.has(key):
+			if shared.has(key) and shared[key].texture_rd_rid==maps[key]:
+				retired.append(maps[key])
+			else:
+				rd.free_rid(maps[key])
+		maps[key] = next[key]
+	rd.texture_clear(maps.refine,Color(0,0,0,0),0,1,0,1)
+	new_fog = true
+	new_screen = new_screen or size!=extent
+	resized = true
 	size = extent
 	columns = grid
 	cluster_size = clusters
 	slices = count
 	pitch = step
-	for key in ["local_light","glossy","diffuse","clear_hdr","sun_filter","interface_gloss"]:
-		shared[key].texture_rd_rid = maps[key]
-	shared.prefix.texture_rd_rid = maps.fog0
-	for rid: RID in old.values():
-		rd.free_rid(rid)
-	valid = false
 	return true
+
+
+# Texture2DRD replacement invalidates material uniform sets. Wait until
+# Forward+ has finished both opaque and transparent draws before swapping.
+func publish_maps() -> void:
+	for key in shared:
+		var rid: RID = maps[key] if maps.has(key) else depth_pages.targets[key].color
+		if shared[key].texture_rd_rid!=rid:
+			shared[key].texture_rd_rid = rid
+	for rid: RID in retired:
+		rd.free_rid(rid)
+	retired.clear()
+	resized = false
 
 
 func invalidate() -> void:
@@ -196,11 +232,37 @@ func retire_scene() -> void:
 
 
 func invalidate_region(box: AABB) -> void:
-	if dirty.size()>=256:
-		invalidate()
-		return
-	box = box.grow(.4)
-	dirty.append_array(PackedFloat32Array([box.position.x,box.position.y,box.position.z,1.,box.end.x,box.end.y,box.end.z,1.]))
+	merge_region(dirty,box.grow(.4))
+
+
+# Merge overlapping neighbourhoods first. At capacity expand the least
+# expensive box instead of invalidating history for the entire viewport.
+func merge_region(regions: PackedFloat32Array, box: AABB) -> void:
+	var best := INF
+	var offset := -1
+	var merged := box
+	for i in range(0,regions.size(),8):
+		var p := Vector3(regions[i],regions[i+1],regions[i+2])
+		var other := AABB(p,Vector3(regions[i+4],regions[i+5],regions[i+6])-p)
+		var union := other.merge(box)
+		var cost := union.get_volume()-other.get_volume()
+		if cost<best:
+			best = cost
+			offset = i
+			merged = union
+	if regions.size()<256 and best>box.get_volume()*1.1:
+		offset = regions.size()
+		regions.resize(offset+8)
+		merged = box
+	for j in 3:
+		regions[offset+j] = merged.position[j]
+		regions[offset+4+j] = merged.end[j]
+
+
+func merge_edits(dst: PackedFloat32Array, src: PackedFloat32Array) -> void:
+	for i in range(0,src.size(),8):
+		var p := Vector3(src[i],src[i+1],src[i+2])
+		merge_region(dst,AABB(p,Vector3(src[i+4],src[i+5],src[i+6])-p))
 
 
 func submit(viewer, dt: float) -> void:
@@ -226,39 +288,39 @@ func submit(viewer, dt: float) -> void:
 		color.r,color.g,color.b,air.sim,climate.x,climate.z,dt,phase,
 		camera.near,camera.far,extent,float(ortho)]))
 	var lamps := PackedFloat32Array()
+	var shadow_weights := PackedFloat32Array()
 	for p: Vector3 in viewer.pool:
 		var source: Dictionary = viewer.pool[p]
 		var tint: Color = source.light_color.srgb_to_linear()
 		lamps.append_array(PackedFloat32Array([p.x,p.y,p.z,source.radius,tint.r,tint.g,tint.b,source.light_energy]))
+		if viewer.shadow_weights.has(p):
+			shadow_weights.append(viewer.shadow_weights[p])
 	var focus: Vector3 = viewer.detail_center()
 	focus.y = viewer.lighting_level()+.45
-	var packet := {"sky":viewer.lighting.sky.get_shader_parameter("columns"),"section":not viewer.immersion and not viewer.tour and viewer.lighting.indirect,
+	var packet := {"settled":probes.remaining==0,"rays":viewer.lighting.rays.frame_input(),"sky":viewer.lighting.sky.get_shader_parameter("columns"),"section":not viewer.immersion and not viewer.tour and viewer.lighting.indirect,
 		"inspection":viewer.interior.position,"inspect":viewer.interior.visible,"bricks":air.brick_count if air.visible and not viewer.frame_budget.reduced_fog else 0,"residual":probes.residual,"edits":dirty,"clouds":clouds,"ceiling":viewer.dims.z+36.,"ranges":scene_ranges,"focus":focus,"inside":inside,
-		"shadows":viewer.lighting.shadows,"budget":viewer.frame_budget,"textures":[probes.texture,probes.links,probes.surfaces,air.exchange.texture,air.scattering],
+		"shadows":viewer.lighting.shadows,"shadow_weights":shadow_weights,"budget":viewer.frame_budget,"textures":[probes.texture,probes.links,probes.surfaces,air.exchange.texture,air.scattering],
+		"water_time":Vector2(viewer.terrain.water.wave_clock,viewer.terrain.water.clock),
 		"reduced":viewer.frame_budget.reduced_fog,"epoch":epoch,"lamps":lamps,"params":inputs,"count":count,
 		"extent":extent,"ortho":ortho,"ssr":viewer.lighting.screenspace_reflections and "--no-ssr" not in OS.get_cmdline_user_args()}
 	mutex.lock()
 	if not mailbox.is_empty() and not mailbox.edits.is_empty():
-		packet.edits.append_array(mailbox.edits)
-		if packet.edits.size()>256:
-			packet.epoch = epoch+1
-			epoch += 1
-			packet.edits = PackedFloat32Array()
+		merge_edits(packet.edits,mailbox.edits)
 	dirty = PackedFloat32Array()
 	mailbox = packet
 	var times := timings
 	var available := valid
+	var layout := published
 	mutex.unlock()
 	viewer.frame_budget.consume_times(times)
 	if available:
-		var air_layout := Vector4(extent,48 if packet.reduced else 64,16 if packet.reduced else 12,float(ortho))
+		for material: ShaderMaterial in [viewer.terrain.water.water,viewer.brushes.glass,air.particles]:
+			material.set_shader_parameter("fort_prefix",shared[FOG_MAPS[layout.slot]])
 		for material: ShaderMaterial in probes.materials+[air.particles]:
 			if not bound:
-				for key in shared:
+				for key in SURFACE_MAPS:
 					material.set_shader_parameter("fort_"+key,shared[key])
 				material.set_shader_parameter("fort_optics",true)
-			material.set_shader_parameter("fort_air",air_layout)
-			material.set_shader_parameter("fort_near",camera.near)
 		bound = true
 
 
@@ -267,21 +329,21 @@ func bindings(buffers: RenderSceneBuffersRD, stage: int) -> RID:
 	for source: Texture2D in frame.textures:
 		resources.append(RenderingServer.texture_get_rd_texture(source.get_rid()))
 	resources.append_array([buffers.get_color_layer(0) if stage==4 else maps.blank,maps.clear_hdr,
-		maps["fog"+str(slot)],maps["fog"+str(1-slot)],maps.local_light,maps.glossy,maps.diffuse,
-		maps.hierarchy,maps.clusters,maps.velocity,buffers.get_velocity_layer(0) if stage==5 else resources[0],buffer,shadow_buffer if shadow_buffer.is_valid() else empty_shadows,maps.sun_filter,maps.beam,maps.refine,maps.fine,allocation,
+		maps[FOG_MAPS[frame.slot]],maps[FOG_MAPS[1-frame.slot]],maps.local_light,maps.glossy,maps.diffuse,
+		maps.hierarchy,maps.clusters,maps.velocity,buffers.get_velocity_layer(0) if stage==5 else resources[0],buffer,shadow_buffer if shadow_buffer.is_valid() else empty_shadows,maps.sun_filter,maps.beam,maps.refine,maps.fine,
 		depth_pages.targets.sun.color,depth_pages.targets.lamps.color,depth_pages.targets.front.color,
-		depth_pages.targets.back.color,maps.interface_gloss,maps.clouds,maps.omitted,RenderingServer.texture_get_rd_texture(frame.residual.get_rid()),maps.bricks,depth_pages.targets.moving_sun.color,depth_pages.targets.moving_lamps.color,RenderingServer.texture_get_rd_texture(frame.sky.get_rid()),maps.aerial])
+		depth_pages.targets.back.color,maps.interface_gloss,maps.clouds,RenderingServer.texture_get_rd_texture(frame.residual.get_rid()),maps.bricks,depth_pages.targets.moving_sun.color,depth_pages.targets.moving_lamps.color,RenderingServer.texture_get_rd_texture(frame.sky.get_rid()),maps.aerial])
 	var uniforms: Array[RDUniform] = []
 	for i in resources.size():
 		if not resources[i].is_valid():
 			return RID()
 		var u := RDUniform.new()
 		u.binding = i
-		if i<7 or i==17 or i in [32,34,35,36] or (i>=25 and i<=28):
+		if i<7 or i==17 or i in [30,32,33,34] or (i>=24 and i<=27):
 			u.uniform_type = RenderingDevice.UNIFORM_TYPE_SAMPLER_WITH_TEXTURE
 			u.add_id(nearest)
 		else:
-			u.uniform_type = RenderingDevice.UNIFORM_TYPE_STORAGE_BUFFER if i in [18,19,24] else RenderingDevice.UNIFORM_TYPE_IMAGE
+			u.uniform_type = RenderingDevice.UNIFORM_TYPE_STORAGE_BUFFER if i in [18,19] else RenderingDevice.UNIFORM_TYPE_IMAGE
 		u.add_id(resources[i])
 		uniforms.append(u)
 	return UniformSetCacheRD.get_cache(shader,0,uniforms)
@@ -333,44 +395,58 @@ func _render_callback(kind: int, data: RenderData) -> void:
 	if not operational or kind!=effect_callback_type:
 		return
 	read_times()
+	metering_ready = false
+	resolved = false
+	composited = false
+	ray_complete = false
 	mutex.lock()
-	frame = mailbox
+	frame = mailbox.duplicate()
 	if not mailbox.is_empty():
-		mailbox = mailbox.duplicate()
+		frame.slot = 1-slot
 		mailbox.edits = PackedFloat32Array()
 	mutex.unlock()
 	var buffers: RenderSceneBuffersRD = data.get_render_scene_buffers()
 	if frame.is_empty() or not buffers or buffers.get_view_count()!=1 or not buffers.has_texture(&"forward_clustered",&"normal_roughness"):
-		frame = {}
+		abort_frame()
 		return
 	if not allocate(buffers.get_internal_size(),frame.reduced):
-		frame = {}
+		abort_frame()
 		return
 	var scene := data.get_render_scene_data()
 	var pose := scene.get_cam_transform()
 	var lens := scene.get_cam_projection()
-	# Camera projection is in Godot clip space. Convert Y and reversed Z
-	# once, keeping off-centre projections and the current lens jitter.
-	var correction := Projection(Vector4(1,0,0,0),Vector4(0,-1,0,0),Vector4(0,0,-.5,0),Vector4(0,0,.5,1))
-	var clip := correction*lens*Projection(pose.affine_inverse())
-	var reusable: bool = valid and frame.epoch==last_epoch and last_pose.origin.distance_squared_to(pose.origin)<.64 and last_pose.basis.z.dot(pose.basis.z)>.94
+	# RenderSceneDataRD already includes the viewport Y flip, reversed Z
+	# and TAA jitter used by the normal/depth prepass.
+	var clip := lens*Projection(pose.affine_inverse())
+	var inverse_clip := Projection(pose)*lens.inverse()
+	var reusable: bool = valid and history_readable and not new_screen and frame.slot!=slot and frame.epoch==last_epoch and last_pose.origin.distance_squared_to(pose.origin)<.64 and last_pose.basis.z.dot(pose.basis.z)>.94
 	may_cull = reusable
+	history_readable = false
 	shadow_buffer = RID()
+	# Bind every output before clearing the screen signals. The ray
+	# shadow buffer is optional and joins this transaction at resolve.
+	var table := bindings(buffers,0)
+	frame.surface_set = table
+	frame.composite_set = bindings(buffers,4)
+	frame.motion_set = bindings(buffers,5)
+	if not table.is_valid() or not frame.composite_set.is_valid() or not frame.motion_set.is_valid():
+		abort_frame()
+		return
 	var values := PackedFloat32Array()
-	write_matrix(values,clip.inverse())
+	write_matrix(values,inverse_clip)
 	write_matrix(values,last)
-	values.append_array(PackedFloat32Array([pose.origin.x,pose.origin.y,pose.origin.z,0.]))
+	values.append_array(PackedFloat32Array([pose.origin.x,pose.origin.y,pose.origin.z,float(reusable and not new_fog and published.air.w==float(frame.ortho))]))
 	values.append_array(frame.params)
 	values.append_array(PackedFloat32Array([slices,pitch,float(reusable),frame.count]))
 	values.append_array(frame.lamps)
 	values.resize(160*4)
 	write_matrix(values,clip)
 	rd.capture_timestamp("fort/pages/start")
-	depth_pages.draw(frame,size,values.slice(160*4,164*4),pose,maps.blank)
+	var depth_ok := depth_pages.draw(frame,values.slice(160*4,164*4),pose,maps.blank)
 	rd.capture_timestamp("fort/pages/end")
-	for key in ["front","back"]:
-		if shared[key].texture_rd_rid!=depth_pages.targets[key].color:
-			shared[key].texture_rd_rid = depth_pages.targets[key].color
+	if not depth_ok:
+		abort_frame()
+		return
 	var page: Vector3 = depth_pages.origin
 	values.append_array(PackedFloat32Array([0.,float(frame.ssr),0.,0.,
 		page.x,page.y,page.z,depth_pages.span,depth_pages.max_lights,float(frame.shadows),float(frame.ssr),float(frame.clouds),
@@ -379,13 +455,15 @@ func _render_callback(kind: int, data: RenderData) -> void:
 	values.resize(232*4)
 	var inspection: Vector3 = frame.inspection
 	values.append_array(PackedFloat32Array([inspection.x,inspection.y,inspection.z,float(frame.inspect)]))
+	for index in depth_pages.slots:
+		values.append(float(index))
+	values.resize(236*4)
+	values.append_array(frame.shadow_weights)
+	values.resize(FRAME_WORDS)
 	var bytes := values.to_byte_array()
-	rd.buffer_update(buffer,0,bytes.size(),bytes)
-	slot = 1-slot
-	shared.prefix.texture_rd_rid = maps["fog"+str(slot)]
-	var table := bindings(buffers,0)
-	if not table.is_valid():
-		frame = {}
+	bytes.append_array(depth_pages.pending_bounds(Vector3(frame.params[0],frame.params[1],frame.params[2])))
+	if rd.buffer_update(buffer,0,bytes.size(),bytes)!=OK:
+		abort_frame()
 		return
 	rd.capture_timestamp("fort/surface/start")
 	var list := begin(table)
@@ -411,9 +489,9 @@ func _render_callback(kind: int, data: RenderData) -> void:
 	dispatch(list,size,6)
 	rd.compute_list_end()
 	rd.capture_timestamp("fort/surface/end")
-	last = clip
-	last_pose = pose
-	last_epoch = frame.epoch
+	current_clip = clip
+	current_inverse_clip = inverse_clip
+	current_pose = pose
 
 
 # Called on this same device after the query commands have been encoded.
@@ -428,46 +506,74 @@ func receive_visibility(pages: RID, keys: PackedFloat32Array, focus: Vector3) ->
 func resolve(buffers: RenderSceneBuffersRD) -> void:
 	if not operational or frame.is_empty() or not buffers:
 		return
-	var table := bindings(buffers,2)
+	var table: RID = bindings(buffers,2) if shadow_buffer.is_valid() else frame.surface_set
 	if not table.is_valid():
-		return
+		# Raster shadows and the shared lamp table remain usable.
+		table = frame.surface_set
+		rd.buffer_update(buffer,164*16,16,PackedFloat32Array([0.,float(frame.ssr),0.,0.]).to_byte_array())
+		ray_complete = false
 	rd.capture_timestamp("fort/direct/start")
 	var list := begin(table)
 	dispatch(list,size,2)
 	rd.compute_list_end()
 	rd.capture_timestamp("fort/direct/end")
 	rd.capture_timestamp("fort/volume/start")
-	rd.buffer_clear(allocation,0,16)
 	list = begin(table)
 	dispatch(list,columns,3)
+	if new_fog:
+		rd.compute_list_add_barrier(list)
+		dispatch(list,columns*Vector2i(8,slices/8)+Vector2i(0,1),12)
 	if not frame.reduced:
+		rd.compute_list_add_barrier(list)
+		dispatch(list,(columns+Vector2i.ONE*7)/8,11)
 		rd.compute_list_add_barrier(list)
 		dispatch(list,columns*2,7)
 	rd.compute_list_end()
 	rd.capture_timestamp("fort/volume/end")
+	resolved = true
 
 
 func composite(buffers: RenderSceneBuffersRD) -> void:
-	if not operational or frame.is_empty() or not buffers:
+	if not operational or not resolved or frame.is_empty() or not buffers:
 		return
-	var table := bindings(buffers,4)
-	if not table.is_valid():
-		return
-	var list := begin(table)
+	var list := begin(frame.composite_set)
 	dispatch(list,size,4)
 	rd.compute_list_end()
+	composited = true
+
+
+func abort_frame() -> void:
+	mutex.lock()
+	if not mailbox.is_empty() and not frame.is_empty() and mailbox.epoch==frame.epoch:
+		merge_edits(mailbox.edits,frame.edits)
+	mutex.unlock()
+	frame = {}
+	may_cull = false
+	history_readable = false
+	metering_ready = false
 
 
 func motion(buffers: RenderSceneBuffersRD) -> void:
-	if not operational or frame.is_empty():
+	if not operational or frame.is_empty() or not composited or buffers.get_internal_size()!=size:
+		abort_frame()
 		return
-	var table := bindings(buffers,5)
-	if not table.is_valid():
-		return
-	var list := begin(table)
+	var list := begin(frame.motion_set)
 	dispatch(list,size,5)
 	rd.compute_list_end()
-	scatter.compact(last,last_pose,size,maps.hierarchy,may_cull)
+	scatter.compact(current_clip,current_pose,size,maps.hierarchy,may_cull)
 	mutex.lock()
-	valid = not mailbox.is_empty() and mailbox.epoch==frame.epoch
+	if not mailbox.is_empty() and mailbox.epoch==frame.epoch:
+		if resized:
+			publish_maps()
+		last = current_clip
+		last_pose = current_pose
+		last_epoch = frame.epoch
+		slot = frame.slot
+		published = {"air":Vector4(frame.extent,slices,pitch,float(frame.ortho)),
+			"near":frame.params[20],"size":size,"slot":slot,"projection":last}
+		metering_ready = valid and not new_screen and not new_fog and frame.settled and depth_pages.complete() and (frame.rays.is_empty() or ray_complete)
+		history_readable = true
+		new_screen = false
+		new_fog = false
+		valid = true
 	mutex.unlock()

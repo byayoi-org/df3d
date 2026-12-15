@@ -84,6 +84,7 @@ func deform(parts: Array, matrices: Dictionary, id: int, near: bool, pose: int, 
 	var vertices := PackedVector3Array()
 	var indices := PackedInt32Array()
 	var colors := PackedInt32Array()
+	var bounds := AABB()
 	for row in parts:
 		var part := reduce_part(row[0],near)
 		if indices.size()+part.faces.size()>16384*3:
@@ -94,12 +95,13 @@ func deform(parts: Array, matrices: Dictionary, id: int, near: bool, pose: int, 
 			var v: Vector3 = matrices[part.bones[2*i]]*p
 			if part.weights[i]>0.:
 				v = v.lerp(matrices[part.bones[2*i+1]]*p,part.weights[i])
+			bounds = AABB(v,Vector3.ZERO) if vertices.is_empty() else bounds.expand(v)
 			vertices.append(v)
 		for index in part.faces:
 			indices.append(index+offset)
 		for i in part.faces.size()/3:
 			colors.append(row[1])
-	result = {"id":id,"pose":pose,"epoch":epoch,"vertices":vertices,"indices":indices,"colors":colors}
+	result = {"id":id,"pose":pose,"epoch":epoch,"vertices":vertices,"indices":indices,"colors":colors,"bounds":bounds}
 
 
 func take() -> Dictionary:

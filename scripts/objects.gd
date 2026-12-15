@@ -26,6 +26,8 @@ var assembled := {}
 const Batch = preload("res://scripts/batch.gd")
 const Buildings = preload("res://scripts/buildings.gd")
 const MAX_HEIGHT := Buildings.MAX_HEIGHT
+const TABLE_TOP := .30
+const FOOT_INSET := .004
 const Stairs = preload("res://scripts/stairs.gd")
 const Appearance = preload("res://scripts/appearance.gd")
 const ArtCatalog = preload("res://scripts/art_catalog.gd")
@@ -332,6 +334,8 @@ func refresh_statues() -> void:
 
 func mark_hosts(keys: Array) -> void:
 	for id in keys:
+		if id>=0 and object_rows.has(id):
+			geometry_revision += 1
 		assembled.erase(id)
 		if object_rows.has(id):
 			mark(page_for(object_rows[id]))
@@ -638,8 +642,9 @@ func publish_pages(focus: Vector3, deadline: int, capacity: int) -> int:
 
 
 func build_page(page: Vector3i) -> void:
-	if obstacles.has(page):
-		obstacles_changed[page] = true
+	# Item and material updates also rebuild this batch. Only a change to
+	# fitted bounds invalidates the surrounding masonry and room lighting.
+	var prior_bounds: Array = obstacles.get(page,[])
 	for id in page_joints.get(page,[]):
 		if joints[id].has("occluder"):
 			Batch.retire(joints[id].occluder)
@@ -663,6 +668,8 @@ func build_page(page: Vector3i) -> void:
 	loose.erase(page)
 	expanded.erase(page)
 	if not pages.has(page):
+		if not prior_bounds.is_empty():
+			obstacles_changed[page] = true
 		Batch.retire(prior)
 		stationary.erase(page)
 		return
@@ -711,13 +718,9 @@ func build_page(page: Vector3i) -> void:
 			continue
 		var stage := row.decode_s16(16)
 		var sub: int = gates.get(id,row.decode_s16(18)) if key>=0 else row.decode_s16(18)
-		var finish := row.decode_u16(row.size()-2)
 		var parts: Array = products.parts.get(key,[])
-		for part in parts:
-			if part.slot==1 and part.material:
-				finish = part.material
-				break
-		var raw: Dictionary = terrain.materials.entries.get(finish,{})
+		var finish := resolve_parts(row,parts,kind)
+		var raw: Dictionary = terrain.materials.entries.get(finish.host,{})
 		var slot_index: int = display.get(key,MAX_VISIBLE_ITEMS_PER_TILE)
 		locations[at] = true
 		var reusable: bool = key>=0 and kind not in ["building_door","building_hatch","building_statue","building_gear_assembly",
@@ -737,13 +740,10 @@ func build_page(page: Vector3i) -> void:
 		b.offset = pos
 		b.factor = .59 if stage<=0 else 1.0
 		b.use_material(raw)
-		b.craftsmanship = 0
-		for part in parts:
-			if part.slot==1 or (kind=="building_workshop" and part.slot==2):
-				b.craftsmanship = clampi(part.quality,0,7)+8*clampi(part.wear,0,3)
-				for trim in part.trim:
-					if trim.type==6 and trim.dye>=0:
-						b.dye = trim.dye
+		b.craftsmanship = finish.craft
+		b.textile = finish.textile
+		b.textile_craft = finish.textile_craft
+		b.textile_dye = finish.dye
 		b.obstacles = null
 		if key<0 and products.mounted.has(key):
 			var parent: int = products.mounted[key]
@@ -797,7 +797,7 @@ func build_page(page: Vector3i) -> void:
 			if not fitted_boxes.is_empty():
 				obstacles.get_or_add(page,[]).append_array(fitted_boxes)
 	contents[page] = locations.keys()
-	if obstacles.has(page):
+	if prior_bounds!=obstacles.get(page,[]):
 		obstacles_changed[page] = true
 	if not used.is_empty():
 		page_statues[page] = used
@@ -834,6 +834,53 @@ func build_page(page: Vector3i) -> void:
 	stationary[page] = node
 
 
+# Resolve by use, independently of the order of installed components.
+# A piece of bedding must never recolour a structural frame.
+func resolve_parts(row: PackedByteArray, parts: Array, kind: String) -> Dictionary:
+	var result := {"host":row.decode_u16(row.size()-2),"craft":0,"textile":0,"textile_craft":0,"dye":-1}
+	var bedding := kind in ["building_bed","item_bed"]
+	var textile_priority := -1
+	var families: Dictionary = terrain.materials.entries
+	for part in parts:
+		var soft: bool = part.slot==3 or families.get(part.material,{}).get("family",-1) in [4,5]
+		var craft := clampi(part.quality,0,7)+8*clampi(part.wear,0,3)
+		var main: bool = part.slot==1 or (kind=="building_workshop" and part.slot==2)
+		if main and not (bedding and soft):
+			if part.material and part.slot==1:
+				result.host = part.material
+			result.craft = craft
+		if not main and part.slot!=3:
+			continue
+		# Keep colour and wear attached to the selected piece. An installed
+		# blanket wins over a cloth cover or a thread trim on the frame.
+		var priority := 4 if part.slot==3 else (3 if soft else 0)
+		var textile: int = part.material if soft else 0
+		var textile_craft := craft
+		var dye := -1
+		for trim in part.trim:
+			if trim.type==6 and trim.dye>=0:
+				dye = trim.dye
+			if trim.type not in [7,8] or families.get(trim.material,{}).get("family",-1) not in [4,5]:
+				continue
+			var rank := 2 if trim.type==8 else 1
+			if rank>priority:
+				priority = rank
+				textile = trim.material
+				textile_craft = clampi(trim.quality,0,7)+8*clampi(part.wear,0,3)
+			if trim.dye>=0 and (priority==rank or trim.material==textile) and dye<0:
+				dye = trim.dye
+		if priority>textile_priority:
+			textile_priority = priority
+			result.textile = textile
+			result.textile_craft = textile_craft
+			result.dye = dye
+	if bedding and families.get(result.host,{}).get("family",-1) in [4,5]:
+		if not result.textile:
+			result.textile = result.host
+		result.host = 0
+	return result
+
+
 func mount_item(b, kind: String, parent: int, slot: int, at: Vector3i) -> void:
 	var host: String = structures.get(parent,"")
 	if object_rows.has(parent):
@@ -850,7 +897,7 @@ func mount_item(b, kind: String, parent: int, slot: int, at: Vector3i) -> void:
 		var p := Vector3((slot%8-3.5)*.055,.10+(slot/8)*.161,.02)
 		b.prop(key,p.rotated(Vector3.UP,turn*PI/2),Vector3(.052,.13,.14),turn)
 	elif slot<4 and host in ["building_table","building_display_furniture","building_workshop","building_furnace"]:
-		var height := .30 if host=="building_table" else (.06 if host=="building_workshop" else .43)
+		var height := TABLE_TOP if host=="building_table" else (.06 if host=="building_workshop" else .43)
 		var p := Vector3((slot%2-.5)*.21,height,(slot/2-.5)*.16)
 		if host=="building_workshop":
 			p.z += .73
@@ -893,7 +940,7 @@ func decorate(b, kind: String, at: Vector3i, parts: Array, joint: Dictionary) ->
 			var design: Dictionary = catalog.images.get(trim.ref,{})
 			if trim.type in [0,1,9] and design.is_empty():
 				continue
-			if trim.type>9 or trim.type==6:
+			if trim.type>9 or trim.type==6 or (kind=="bed" and trim.type in [7,8]):
 				continue
 			var key := "inlay_%d_%d" % [trim.type,hash(design)]
 			if not brushes.meshes.has(key):
@@ -907,6 +954,7 @@ func decorate(b, kind: String, at: Vector3i, parts: Array, joint: Dictionary) ->
 			var raw: Dictionary = terrain.materials.entries.get(trim.material,{})
 			b.use_material(raw)
 			b.dye = trim.dye
+			b.craftsmanship = clampi(trim.quality,0,7)+8*clampi(part.wear,0,3)
 			var pose := Transform3D(panel.basis.scaled_local(Vector3(size.x,size.y,.22)),panel*p)
 			if not joint.is_empty():
 				pose.origin += b.offset
@@ -940,6 +988,8 @@ func item(b, kind: String, count: int, id: int, sculpture := "") -> void:
 			b.prop(key,loc,Vector3(.46,.33,.46),id%4,6 if key=="stone" and not b.finish_id else 0)
 		"barrel","bin","box","bag","goblet","seeds","cloth","anvil":
 			var key := "crate" if kind in ["bin","box"] else kind
+			if kind=="box" and terrain.materials.entries.get(b.finish_id,{}).get("family",-1) in [4,5]:
+				key = "bag"
 			var small := kind in ["goblet","seeds"]
 			var side := .21 if small else .41
 			pos.z = (floori(count/2.0)%2-.5)*.43
@@ -1039,7 +1089,9 @@ func building(b, kind: String, span: Vector2, mat: int, sub: int, at: Vector3i, 
 		"hatch":
 			Stairs.hatch(b, (sub & 16) != 0, MAX_HEIGHT)
 		"table":
-			prop(b,"table",Vector3(.63,.30,.47),table_axis(at))
+			# Seat the feet through the slab relief without lowering the
+			# surface used by mounted items and the fitted inlay transform.
+			prop(b,"table",Vector3(.63,TABLE_TOP+FOOT_INSET,.47),table_axis(at),Vector3.DOWN*FOOT_INSET)
 		"chair":
 			var turn := facing(at,0)
 			for i in 4:
@@ -1047,7 +1099,7 @@ func building(b, kind: String, span: Vector2, mat: int, sub: int, at: Vector3i, 
 				if objects.get(at+Vector3i(int(dir.x),int(dir.z),0))=="building_table":
 					turn=i
 					break
-			prop(b,"chair",Vector3(.22,.42,.22),turn)
+			prop(b,"chair",Vector3(.22,.42,.22),turn,Vector3.DOWN*FOOT_INSET)
 		"well":
 			prop(b,"well",Vector3(.97,MAX_HEIGHT,.97))
 		"workshop":

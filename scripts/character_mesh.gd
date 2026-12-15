@@ -105,10 +105,20 @@ func vertex(p: Vector3, paint: Color, u: float, v: float, stride: int) -> void:
 	tool.set_bones(PackedInt32Array([joint,maxi(second,0),0,0]))
 	tool.set_weights(PackedFloat32Array([1.0-weight,weight,0,0]))
 	tool.add_vertex(p * .001)
-	if u > 0 and v > 0:
+	if stride > 0 and u > 0 and v > 0:
 		for i in [count-stride-1, count-1, count, count-stride-1, count, count-stride]:
 			tool.add_index(i)
 	count += 1
+
+
+# Finish a section at a single pole, with the winding of the adjacent strip.
+func close_ring(first: int, sides: int, tip: Vector3, paint: Color, top: bool) -> void:
+	var pole := count
+	vertex(tip,paint,.5,float(top),0)
+	for i in sides:
+		tool.add_index(pole)
+		tool.add_index(first+i+int(top))
+		tool.add_index(first+i+int(not top))
 
 
 # Horizontal sections, bottom to top. Each carries height, X and Z radii, Z centre,
@@ -141,6 +151,9 @@ func cord(path: Array, paint: Color, sides := 8, depth := 1.0) -> void:
 		var v := float(j)/(path.size()-1)
 		if second >= 0:
 			blend = smoothstep(.35,.7,v)
+		if p.w == 0.0 and j == path.size()-1:
+			close_ring(count-sides-1,sides,Vector3(p.x,p.y,p.z),paint,true)
+			return
 		for i in sides+1:
 			var u := float(i)/sides
 			var offset := axis*cos(TAU*u)*depth + across*sin(TAU*u)

@@ -1,7 +1,8 @@
 extends RefCounted
 
 # Fully hidden pages need a mask but no detailed terrain slot.
-const CAVE = preload("res://scripts/brushes.gd").Mat.CAVE
+const M = preload("res://scripts/brushes.gd").Mat
+var material := ShaderMaterial.new()
 var changed := {}
 var layers := {} # DF level -> block XY -> sixteen little-endian row masks
 var bounds := {} # DF level -> merged world-space boxes
@@ -13,12 +14,13 @@ var immersive := false
 
 
 func initialize(brushes) -> void:
-	var material := ShaderMaterial.new()
 	material.shader = preload("res://shaders/unexplored.gdshader")
-	for channel in ["albedo","normal"]:
-		var source := "pigment_tail" if channel=="albedo" else "finish_tail"
-		material.set_shader_parameter(channel + "_map", brushes.shader.get_shader_parameter(source))
-		material.set_shader_parameter(channel + "_layer", CAVE)
+	var rock: Vector4 = brushes.assets.surfaces[M.ROCK]
+	var cave: Vector4 = brushes.assets.surfaces[M.CAVE]
+	# Both rock faces are in the native 2048 array.
+	for channel in brushes.assets.NAMES:
+		material.set_shader_parameter(channel, brushes.shader.get_shader_parameter("large_"+channel))
+	material.set_shader_parameter("rock_layers",Vector4(-1.-rock.x,-1.-cave.x,rock.y,cave.y))
 	cube.material = material
 
 

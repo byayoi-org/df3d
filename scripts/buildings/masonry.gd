@@ -8,6 +8,7 @@ const NORMALS := [Vector3i.UP, Vector3i.RIGHT, Vector3i.DOWN, Vector3i.LEFT]
 const EMPTY := ["", "EMPTY", "ENDLESS_PIT"]
 const GRADE := ["FLOOR", "SHRUB", "PEBBLES", "SAPLING"]
 const Ramps = preload("res://scripts/ramps.gd")
+const M = preload("res://scripts/brushes.gd").Mat
 const DRAIN := 1 << 11
 enum Work { HEWN, POLISHED, ASHLAR, DRY, FIRED, TIMBER }
 const PROFILES := [
@@ -21,7 +22,8 @@ static func initialize(library) -> void:
 	var pieces := PARTS.duplicate()
 	for family in 6:
 		for variant in 4:
-			pieces.append("field_%d_%d"%[family,variant])
+			if family>=Work.ASHLAR:
+				pieces.append("field_%d_%d"%[family,variant])
 			pieces.append("lintel_%d_%d"%[family,variant])
 	for part in pieces:
 		var model = library_model.new()
@@ -139,6 +141,16 @@ func lintel(family: int, variant: int) -> void:
 					box(Vector3(x,5+2*sin(x),15.4*s),Vector3(11,4,.9),BODY,.34,Basis(Z,sin(x)*.22))
 
 
+# A fitted piece already has its own joints. Keep the tiled mortar and
+# plank gaps on the solid brushes used outside the detail range.
+static func piece_layers(cap: int, side: int) -> Vector2i:
+	if side == M.MASONRY or side == M.BRICK:
+		return Vector2i(M.DRESSED,M.DRESSED)
+	if side == M.PLANK:
+		return Vector2i(cap,cap)
+	return Vector2i(cap,side)
+
+
 static func head(map, batch, at: Vector3i) -> void:
 	var roof := at+Vector3i.BACK
 	if not map.known(roof) or not map.has_floor_slab(roof.x,roof.y,roof.z):
@@ -153,16 +165,21 @@ static func head(map, batch, at: Vector3i) -> void:
 	var phase := posmod(at.x*3+at.y+at.z*7,4)
 	if not supported:
 		phase &= 1
-	var y: float = 1.-map.SLAB_DEPTH if tile[1]=="CONSTRUCTION" else .98
+	var y: float = 1.-map.SLAB_DEPTH
 	var material: Dictionary = map.material_at(roof.x,roof.y,roof.z)
 	batch.use_material(material)
 	var p := Vector3(at.x+.5,at.z+.68,at.y+.5)
 	var pair: Vector2i = material.get("built" if tile[1]=="CONSTRUCTION" else "natural",Vector2i(map.M.ROCK,map.M.CAVE))
+	pair = piece_layers(pair.x,pair.y)
 	batch.put("stone_lintel_%d_%d"%[family,phase],p,Vector3(1,(y-.68)/.12,1),pair.x,pair.y,1,map.SECTION_CAP if at.z==map.upper else 0,turn)
 	batch.use_material({})
 
 
 func field(family: int, variant: int) -> void:
+	# A recessed face closes the joints over the patterned core. Keep it
+	# inside the thinnest course and share it between both mesh LODs.
+	surface(DARK,X)
+	quad(Vector3(-50,0,.15),Vector3(-50,100,.15),Vector3(50,100,.15),Vector3(50,0,.15))
 	if family==Work.TIMBER:
 		for i in 7:
 			box(Vector3(0,(i+.5)*100/7.,.32),Vector3(100,14.15,1.8),BODY,.32)
@@ -170,13 +187,6 @@ func field(family: int, variant: int) -> void:
 		beam(Vector3(-44*sign_x,8,1.2),Vector3(44*sign_x,92,1.2),2.3,6.5,BODY)
 		if variant&2:
 			beam(Vector3(42*sign_x,8,1.2),Vector3(0,47,1.2),2.3,6.5,BODY)
-		return
-	if family in [Work.HEWN,Work.POLISHED]:
-		for i in (5 if family==Work.HEWN else 2):
-			var run := 11.+fmod(i*31.+variant*17.,26.)
-			var h := 8.+fmod(i*43.+variant*16.,81.)
-			var width := 1.7 if family==Work.HEWN else .48
-			box(Vector3(sin(i*9.+variant)*23,h,-.3),Vector3(run,width,1.4),BODY,.18,Basis(Z,.03*sin(h)))
 		return
 	var rows := 13 if family==Work.FIRED else (11 if family==Work.DRY else 9)
 	var height := 100./rows
@@ -194,7 +204,7 @@ func field(family: int, variant: int) -> void:
 				width = clampf(width+sin(variant*3.2+i*5.3+j*1.7)*2.6,
 					maxf(14.1,50.-x-(count-j-1)*32.8),minf(32.8,50.-x-(count-j-1)*14.1))
 			var joint := .36 if family==Work.DRY else .19
-			var lip := .98+(.63 if family==Work.DRY else .15)*sin(3.1*x+i*2.41)
+			var lip := .98+(.42 if family==Work.DRY else .15)*sin(3.1*x+i*2.41)
 			box(Vector3(x+width*.5,(end_y+y)*.5,-.15),Vector3(width-joint,end_y-y-joint,lip*2),BODY,.29)
 			x += width
 		y = end_y
@@ -276,7 +286,10 @@ static func stepped_foot(map,batch,q: Vector3i,origin: Vector3,i: int,top: float
 			band(batch,"plinth",cuts,origin,i,mat,side,grade-.054,-.01,.13,depth,x,x+.125,minf(1.,(top-grade+.054)/.13))
 
 
-static func place(map, batch, at: Vector3i, wall: bool, mat: int, side: int, top: float) -> void:
+static func place(map, batch, at: Vector3i, wall: bool, mat: int, side: int, height: float) -> void:
+	var layers := piece_layers(mat,side)
+	mat = layers.x
+	side = layers.y
 	var family := technique(map,at)
 	var profile: Array = PROFILES[family]
 	var p := Vector3(at.x+.5,at.z,at.y+.5)
@@ -289,6 +302,7 @@ static func place(map, batch, at: Vector3i, wall: bool, mat: int, side: int, top
 	var edges := 0
 	var front := 0
 	var corners := 0
+	var tops := Vector4.ONE*height
 	for i in 4:
 		var d: Vector3i = NORMALS[i]
 		var q := at+d
@@ -309,9 +323,17 @@ static func place(map, batch, at: Vector3i, wall: bool, mat: int, side: int, top
 			if soffit:
 				band(batch,"return",cuts,origin,i,mat,side,-map.SLAB_DEPTH,-.035,.05,profile[1])
 		if not wall:
-			if shape(map,q)=="FLOOR" and technique(map,q)!=family and at<q and not map.engravings.faces.has(Vector4i(at.x,at.y,at.z,0)):
-				band(batch,"fillet",cuts,origin,i,mat,side,0.,0.,.005,profile[1])
+			if floor_shape=="FLOOR" and not map.engravings.faces.has(Vector4i(at.x,at.y,at.z,0)):
+				var neighbour := technique(map,q)
+				if neighbour!=family and (at<q or neighbour<Work.ASHLAR):
+					band(batch,"fillet",cuts,origin,i,mat,side,0.,0.,.005,profile[1])
 			continue
+		# Trim faces the walkable cell. Its ceiling may be lower than the
+		# top of the solid wall, especially at the edge of a cut passage.
+		var roof := q+Vector3i.BACK
+		var covered: bool = roof.z<=map.upper and (map.has_floor_slab(roof.x,roof.y,roof.z) or map.unexplored.contains(roof.x,roof.y,roof.z))
+		var top := minf(height,1.-map.SLAB_DEPTH) if covered else height
+		tops[i] = top
 		var grounded := floor_shape in GRADE
 		var start := 0. if grounded or floor_shape=="RAMP" else -float(map.SLAB_DEPTH)
 		var along := at.x if i%2==0 else at.y
@@ -335,12 +357,12 @@ static func place(map, batch, at: Vector3i, wall: bool, mat: int, side: int, top
 				if width<.16 or h<.25:
 					batch.put("stone_belt",pos+Y*h*.5,Vector3(width,h/.06,.37),mat,side,1,0,i)
 				else:
-					batch.put("stone_field_%d_%d"%[family,phase],pos,Vector3(width,h,1),mat,side,1,DRAIN if crown else 0,i)
+					batch.put("stone_field_%d_%d"%[family,phase],pos,Vector3(width,h,1),mat,side,1,DRAIN if crown and not covered else 0,i)
 		if grounded:
-			band(batch,"plinth",cuts,origin,i,mat,side,0.,-.01,.13,profile[0],-.5,.5,.55 if family<2 else 1.)
+			band(batch,"plinth",cuts,origin,i,mat,side,0.,-.01,.13,profile[0])
 		elif floor_shape=="RAMP":
 			stepped_foot(map,batch,q,origin,i,top,mat,side,cuts,profile[0])
-		if crown:
+		if crown and not covered:
 			band(batch,"coping",cuts,origin,i,mat,side,top,-.05,.018,profile[1])
 		elif at.z<map.upper and map.known(above) and shape(map,above)=="FLOOR" and map.known(q+Vector3i.BACK) and shape(map,q+Vector3i.BACK) in EMPTY:
 			band(batch,"belt",cuts,origin,i,mat,side,top,-.03,.03,profile[1])
@@ -369,4 +391,5 @@ static func place(map, batch, at: Vector3i, wall: bool, mat: int, side: int, top
 			var corner: Vector3i = NORMALS[i]+NORMALS[(i+1)%4]
 			if map.known(at+corner) and shape(map,at+corner)!="WALL" and not map.building_tiles.has(at+corner):
 				var key := "stone_stud" if family==Work.TIMBER else "stone_corner"
-				batch.put(key,p+Vector3(corner.x,0,corner.y)*.5,Vector3(1,top,1),mat,side,1,0,i)
+				var corner_height := minf(tops[i],tops[(i+1)%4])
+				batch.put(key,p+Vector3(corner.x,0,corner.y)*.5,Vector3(1,corner_height,1),mat,side,1,0,i)

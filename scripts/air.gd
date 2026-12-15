@@ -272,12 +272,13 @@ func advance(viewer, dt: float) -> void:
 	var env: Environment = viewer.env
 	visible = enabled and viewer.lighting.high
 	var inside: bool = viewer.tour != null and not rooms.outdoors and not rooms.reached.is_empty()
-	var scale := 1.42 if inside else 1.
-	if viewer.lighting.history:
-		scale = viewer.lighting.history.target(scale,inside)
-	var target := exposure*scale
-	if not viewer.lighting.automatic:
-		env.tonemap_exposure = lerpf(env.tonemap_exposure,target,1.0-exp(-dt/(1.9 if target>env.tonemap_exposure else .42)))
+	if viewer.lighting.automatic and viewer.lighting.history:
+		var scale: float = viewer.lighting.history.target(1.,inside)
+		var stops := log(exposure*scale/maxf(.0001,env.tonemap_exposure))/log(2.)
+		var change := maxf(0.,absf(stops)-.075)*signf(stops)
+		env.tonemap_exposure *= pow(2.,clampf(change,-.85*dt,.42*dt))
+	else:
+		env.tonemap_exposure = exposure
 	var elapsed := sim
 	var now: int = viewer.stream.tick
 	if last_tick >= 0 and not viewer.paused:

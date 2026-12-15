@@ -47,7 +47,7 @@ void fragment() {
 		vec4 field = irradiance(point,n);
 		vec4 capture = vec4(0.);
 		if (use_room_atlas) { capture = room_capture(point+n*.018,dir,ROUGHNESS); }
-		RADIANCE = interface_reflection(SCREEN_UV,-VERTEX.z,capture.a>.5 ? capture : room_reflection(point,n,CAMERA_POSITION_WORLD,ROUGHNESS,field));
+		RADIANCE = interface_reflection(SCREEN_UV,VERTEX.z,capture,room_reflection(point,n,CAMERA_POSITION_WORLD,ROUGHNESS,field));
 		IRRADIANCE = fortress_ambient(field,n,ambient_scale);
 	}
 }

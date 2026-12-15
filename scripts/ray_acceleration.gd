@@ -6,7 +6,7 @@ const Sources = preload("res://scripts/ray_scene.gd")
 const INPUT := RenderingDevice.BUFFER_CREATION_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT | RenderingDevice.BUFFER_CREATION_DEVICE_ADDRESS_BIT
 const MAX_BYTES := 896*1024*1024
 const MAX_UPLOAD := 1536*1024
-const STRIDE := 32
+const STRIDE := 48
 const GRACE := 120
 var rd: RenderingDevice
 var tlas := RID()
@@ -31,6 +31,10 @@ var failed := false
 var limited := false
 var active := 0
 var triangles := 0
+var motion_edits: Array[AABB] = []
+var motion_bounds := {}
+var joint_bounds := {}
+var deferred: Array[AABB] = []
 
 
 func initialize(device: RenderingDevice) -> void:
@@ -60,13 +64,25 @@ func dispose() -> void:
 	active = 0
 
 
+func defer_changes(regions: Array[AABB], motions: Array[AABB]) -> void:
+	if not rebuild:
+		return
+	for bounds: AABB in regions+motions:
+		if bounds not in deferred:
+			deferred.append(bounds)
+			shadows.track(bounds,1)
+
+
 func commit(snapshot: Dictionary) -> void:
 	# Keep stationary instance objects and their GPU records when only the
 	# actors move. Unbuilt shapes join the same table once their BLAS exists.
 	if revision!=snapshot.revision:
 		revision = snapshot.revision
-		shadows.commit(snapshot.fixed,pool,snapshot.truncated)
+		shadows.commit(snapshot.fixed,pool,snapshot.omitted)
+		for bounds in deferred:
+			shadows.track(bounds,1)
 		has_mobile = false
+		joint_bounds.clear()
 		static_end = 0
 		membership.clear()
 		pending.clear()
@@ -75,6 +91,7 @@ func commit(snapshot: Dictionary) -> void:
 		for row in snapshot.fixed:
 			if row[3]&Sources.MOVING:
 				has_mobile = true
+				joint_bounds[row[5]] = row[6]
 			var mesh: Dictionary = row[0]
 			if pool.has(mesh.key):
 				additions.append(row)
@@ -87,6 +104,16 @@ func commit(snapshot: Dictionary) -> void:
 	else:
 		while not queue.is_empty() and queue.back().flags&Sources.MOVING:
 			queue.pop_back()
+	var changed := joint_bounds.duplicate()
+	for row: Array in snapshot.actors:
+		changed[row[0].key] = row[6]
+	for key in motion_bounds:
+		if changed.get(key)!=motion_bounds[key]:
+			motion_edits.append(motion_bounds[key])
+	for key in changed:
+		if motion_bounds.get(key)!=changed[key]:
+			motion_edits.append(changed[key])
+	motion_bounds = changed
 	actors = snapshot.actors
 	moving.clear()
 	for row in actors:
@@ -106,12 +133,17 @@ func commit(snapshot: Dictionary) -> void:
 func build_blas(mesh: Dictionary, cost: int) -> bool:
 	var vertices: PackedByteArray = mesh.vertices.to_byte_array()
 	var indices: PackedByteArray = mesh.indices.to_byte_array()
+	# Godot computes the maximum index over the entire index buffer. Keep
+	# material words after the position range, outside the BLAS vertex count.
+	var material_offset := vertices.size()/4
 	if mesh.has("lookup"):
-		indices.append_array(mesh.lookup)
+		vertices.append_array(mesh.lookup)
 	elif mesh.has("colors"):
-		indices.append_array(mesh.colors.to_byte_array())
+		vertices.append_array(mesh.colors.to_byte_array())
+	else:
+		material_offset = 0
 	var vertex := rd.vertex_buffer_create(vertices.size(),vertices,INPUT)
-	var index := rd.index_buffer_create(indices.size()/4,RenderingDevice.INDEX_BUFFER_FORMAT_UINT32,indices,false,INPUT)
+	var index := rd.index_buffer_create(mesh.indices.size(),RenderingDevice.INDEX_BUFFER_FORMAT_UINT32,indices,false,INPUT)
 	var blas := RID()
 	if vertex.is_valid() and index.is_valid():
 		var shape := RDAccelerationStructureGeometry.new()
@@ -131,6 +163,7 @@ func build_blas(mesh: Dictionary, cost: int) -> bool:
 		return false
 	entry.vertex_address = rd.buffer_get_device_address(vertex)
 	entry.index_address = rd.buffer_get_device_address(index)
+	entry.material_offset = material_offset
 	if not entry.vertex_address or not entry.index_address:
 		release(entry)
 		return false
@@ -157,7 +190,10 @@ func append_instance(row: Array, data: PackedByteArray, start: int) -> void:
 	data.encode_u32(offset+16,base.to_abgr32())
 	data.encode_u32(offset+20,row[3])
 	data.encode_u32(offset+24,row[5]&0xffffffff)
-	data.encode_u32(offset+28,shape.indices.size() if shape.has("colors") or shape.has("lookup") else 0)
+	data.encode_u32(offset+28,entry.material_offset)
+	if row[3]&(Sources.PAINTED|Sources.BRUSH|Sources.FOLIAGE):
+		for i in 4:
+			data.encode_float(offset+32+i*4,row[7][i])
 	instances.append(instance)
 
 
@@ -183,6 +219,9 @@ func publish() -> void:
 			failed = true
 			return
 		active = instances.size()
+	for bounds in deferred:
+		shadows.track(bounds,-1)
+	deferred.clear()
 	rebuild = false
 
 
@@ -194,6 +233,15 @@ func advance(pressure: bool, busy: bool, budget) -> void:
 	var groups := 0
 	var available := MAX_BYTES/2 if pressure else MAX_BYTES
 	limited = false
+	# Reserve the complete current publication before optional BLAS uploads.
+	# A refused reservation keeps the existing TLAS and all its RIDs alive.
+	var reserved := 0
+	if rebuild:
+		reserved = static_end*64+(additions.size()+actors.size())*(64+STRIDE)
+		if not budget.reserve(reserved,0,0,true):
+			limited = true
+			budget.prioritize_scene(reserved)
+			return
 	while not queue.is_empty() and groups<(1 if busy else 12):
 		var shape: Dictionary = queue.back()
 		var input_bytes: int = shape.vertices.size()*12+shape.indices.size()*4
@@ -206,9 +254,15 @@ func advance(pressure: bool, busy: bool, budget) -> void:
 		var cost := 65536+input_bytes+count*160
 		if triangles+count>limit or bytes+input_bytes>MAX_UPLOAD:
 			break
-		if estimate+cost>available or not budget.reserve(input_bytes,cost,2):
+		var extra := (pending.get(shape.key,[]) as Array).size()*(64+STRIDE)
+		if reserved==0:
+			extra += static_end*64+actors.size()*(64+STRIDE)
+		if estimate+cost>available or not budget.reserve(input_bytes+extra,cost,2):
+			if estimate+cost<=available:
+				budget.prioritize_scene(reserved+input_bytes+extra)
 			limited = true
 			break
+		reserved += extra
 		queue.pop_back()
 		if not build_blas(shape,cost):
 			failed = true
@@ -223,13 +277,6 @@ func advance(pressure: bool, busy: bool, budget) -> void:
 		groups += 1
 		rebuild = true
 	if rebuild:
-		# Godot takes the complete instance array even when only a short
-		# suffix of the material records needs writing.
-		var count := static_end+additions.size()+actors.size()
-		var upload := count*64+(additions.size()+actors.size())*STRIDE
-		if not budget.reserve(upload,0,0,true):
-			active = 0
-			return
 		publish()
 		if not failed:
 			for entry in retiring:

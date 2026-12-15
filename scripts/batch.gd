@@ -13,6 +13,9 @@ var factor := 1.0
 var craftsmanship := 0
 var finish_id := 0
 var dye := -1
+var textile := 0
+var textile_craft := 0
+var textile_dye := -1
 var layers := Vector2i(-1, -1)
 var brushes
 # Optional world-space bounds for solid fixtures, using the exact fitted instance.
@@ -27,6 +30,10 @@ func _init(library) -> void:
 func use_material(row: Dictionary, replace_layers := true) -> void:
 	finish_id = row.get("id", 0)
 	dye = -1
+	textile = 0
+	textile_craft = 0
+	textile_dye = -1
+	craftsmanship = 0
 	layers = row.built if finish_id and replace_layers else Vector2i(-1, -1)
 
 
@@ -68,20 +75,29 @@ func put_basis(key: String, p: Vector3, transform: Basis, mat: int, side := -1, 
 		side = layers.y
 	if side < 0:
 		side = mat
-	# Reserve five low bits per channel for the original texture IDs.
-	# Even on half-float MultiMesh backends both integers fit exactly.
-	if finish_id:
-		mat += (finish_id & 63) << 5
-		side += (finish_id >> 6) << 5
-	if dye>=0 and not brushes.sizes.has(key):
-		# Negative W carries three 7-bit dye channels and the hinge bit.
-		var rgb := ((dye>>17)<<14) | (((dye>>9)&127)<<7) | ((dye>>1)&127)
-		style = -1-(rgb<<1)-(style&1)
+	# X/Y bits 5..10 contain the host palette index. Forward+ stores
+	# full floats, so the upper bits can carry a separate textile finish.
+	mat += (finish_id & 63) << 5
+	side += (finish_id >> 6) << 5
 	var strength := light*factor
-	if craftsmanship:
+	if not brushes.sizes.has(key) and key!="glazing":
 		var material: Material = brushes.meshes[key].surface_get_material(0)
 		if material is ShaderMaterial and material.shader==preload("res://shaders/building.gdshader"):
+			mat |= textile << 11
+			side |= textile_craft << 11
 			strength += 4.*craftsmanship
+			# W carries 7 bits per dye channel plus the hinge bit. Dye
+			# belongs to cloth/hide, or to the independently submitted inlay.
+			var color := textile_dye if textile_dye>=0 else dye
+			if color>=0:
+				var rgb := ((color>>17)<<14) | (((color>>9)&127)<<7) | ((color>>1)&127)
+				style = -1-(rgb<<1)-(style&1)
+			if key.begins_with("inlay_"):
+				side |= 1<<16
+			elif key.begins_with("wick_"):
+				side |= 1<<17
+			elif key=="anvil":
+				side |= 1
 	if not buffers.has(key):
 		buffers[key] = PackedFloat32Array()
 	if host_key!=null:

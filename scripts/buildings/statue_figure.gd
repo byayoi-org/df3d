@@ -6,6 +6,10 @@ var pose := Transform3D.IDENTITY
 const RECESS := Color(.16,.13,.10,0)
 
 
+func surface(paint: Color, axis: Vector3, center := Vector3.ZERO) -> void:
+	super.surface(paint,pose.basis*axis,pose*center)
+
+
 func vertex(p: Vector3) -> void:
 	super.vertex(pose*p)
 

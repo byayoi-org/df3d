@@ -74,7 +74,7 @@ func receive_histogram(bytes:PackedByteArray,stamp:int) -> void:
 	var middle:=pow(2.,average/maxi(1,upper-lower))
 	mutex.lock()
 	if stamp==epoch and total>64:
-		adaptation=clampf(minf(.18/maxf(middle,.001),1.65/maxf(highlight,.001)),.56,1.55)
+		adaptation=clampf(minf(.18/maxf(middle,.001),1.65/maxf(highlight,.001)),.56,2.15 if local else 1.55)
 		measured=true
 	waiting=false
 	mutex.unlock()
@@ -114,7 +114,7 @@ func _render_callback(kind:int,data:RenderData) -> void:
 		optics.motion(buffers)
 	mutex.lock()
 	counter += 1
-	var meter := metering and not waiting and counter%6==1
+	var meter: bool = metering and optics!=null and optics.metering_ready and not waiting and counter%6==1
 	var stamp := epoch
 	var bias := 2. if local else .5
 	if meter:
@@ -122,8 +122,9 @@ func _render_callback(kind:int,data:RenderData) -> void:
 	mutex.unlock()
 	if not meter:
 		return
-	var projection := data.get_render_scene_data().get_cam_projection()
-	var constants := PackedFloat32Array([projection.get_z_near(),projection.get_z_far(),float(projection.is_orthogonal()),bias]).to_byte_array()
+	# Use the same physical clipping distances as the illumination pass.
+	var lens: PackedFloat32Array = optics.frame.params
+	var constants := PackedFloat32Array([lens[20],lens[21],lens[23],bias]).to_byte_array()
 	var textures := [buffers.get_color_layer(0),buffers.get_depth_layer(0),histogram]
 	rd.buffer_clear(histogram,0,64*4)
 	var uniforms: Array[RDUniform] = []

@@ -10,6 +10,10 @@ using Point = std::array<float, 3>;
 using Coord = std::array<int32_t, 3>;
 using Layers = std::array<uint8_t, 8>;
 constexpr int halo = 3;
+// The scene's opaque masks contribute density but own neither mesh faces
+// nor a material. Bit 3 of the treatment byte locks their shared vertices.
+constexpr uint16_t mask_sample = 0xff00;
+constexpr uint32_t mask_contact = 1u << 19;
 
 struct Grid {
     Coord size;
@@ -110,6 +114,7 @@ inline Layers material_weights(const Grid &grid, ptrdiff_t cell, Point local, Po
     const bool styled = !grid.styles.empty();
     int total = 0;
     uint8_t special = 0;
+    uint32_t contact = 0;
     for (int i = 0; i < (wide ? 64 : 8); ++i) {
         Coord offset;
         float distance = 0;
@@ -120,7 +125,9 @@ inline Layers material_weights(const Grid &grid, ptrdiff_t cell, Point local, Po
             distance += normal[axis] * (local[axis] - offset[axis]);
         }
         const auto index = cell + grid.at(offset[0],offset[1],offset[2]);
-        const uint8_t material = grid.samples[index] & 255;
+        const auto sample = grid.samples[index];
+        const uint8_t material = sample & 255;
+        if (styled && inner && sample == mask_sample) contact = mask_contact;
         if (material >= 128 && inner) ++special;
         if (!material || material >= 128 || !(grid.samples[index] >> 8)) continue;
         const uint32_t key = styled ? grid.styles[index] + 1 : material;
@@ -140,7 +147,7 @@ inline Layers material_weights(const Grid &grid, ptrdiff_t cell, Point local, Po
     const auto w2 = uint8_t(256 * slots[2].weight / std::max(total, 1));
     if (styled) {
         auto style = [&](int i) { return slots[i].id ? float(slots[i].id - 1) : 0.f; };
-        mesh.styles.push_back({style(0), style(1), style(2), float(w1 + 256 * w2)});
+        mesh.styles.push_back({style(0), style(1), style(2), float(contact | w1 | (w2 << 8))});
         return {};
     }
     const uint16_t region = grid.regions.empty() ? 0 : grid.regions[cell];

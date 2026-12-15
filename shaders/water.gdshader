@@ -9,6 +9,7 @@ uniform sampler2D scene_map : hint_screen_texture, filter_linear_mipmap, repeat_
 uniform bool magma;
 #include "res://shaders/room_capture.gdshaderinc"
 uniform float snapshot_time=-1.;
+uniform float wave_clock=-1.;
 
 float view_depth(vec2 uv, mat4 inv_projection) {
 	float depth=textureLod(depth_map,uv,0.0).r;
@@ -22,7 +23,7 @@ varying float blend;
 
 // Whole cycles per minute keep the wave phases continuous when TIME rolls over.
 float wave_time() {
-	return mod(TIME, 60.0) * (TAU / 60.0);
+	return (wave_clock>=0. ? wave_clock : mod(TIME,60.)) * (TAU / 60.0);
 }
 
 float swell(vec2 p) {
@@ -94,7 +95,7 @@ void fragment() {
 		if (use_room_atlas) {
 			capture = room_capture(p+n*.018,reflect(normalize(p-CAMERA_POSITION_WORLD),n),ROUGHNESS);
 		}
-		RADIANCE = interface_reflection(SCREEN_UV,-VERTEX.z,capture.a>.5 ? capture : room_reflection(p,n,CAMERA_POSITION_WORLD,ROUGHNESS,field));
+		RADIANCE = interface_reflection(SCREEN_UV,-VERTEX.z,capture,room_reflection(p,n,CAMERA_POSITION_WORLD,ROUGHNESS,field));
 		IRRADIANCE = fortress_ambient(field,n,ambient_scale);
 	}
 	ALPHA=1.0;

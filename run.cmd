@@ -23,10 +23,18 @@ if errorlevel 1 set "NEED_HEAP=1"
 copy /y "native\heap.gdextension.in" ".local\bin\heap.gdextension" >nul || goto failed
 set "NEED_READER="
 set "NEED_VOXEL="
+set "WORLD_MODE="
 powershell.exe -NoProfile -NonInteractive -Command "$exe=Get-Item '.local\reader.exe' -ErrorAction SilentlyContinue; if (!$exe -or (Get-ChildItem native -Include reader.cpp,*.hpp,*.inc -Recurse | Where-Object LastWriteTimeUtc -gt $exe.LastWriteTimeUtc)) { exit 1 }"
 if errorlevel 1 set "NEED_READER=1"
+rem Only the independent world browser and its Python tools run voxel.exe.
+if /i "%~1"=="-BuildOnly" if /i "%~2"=="world" goto world
+for %%F in (%*) do if /i "%%~nxF"=="world.gd" goto world
+goto targets
+:world
+set "WORLD_MODE=1"
 powershell.exe -NoProfile -NonInteractive -Command "$exe=Get-Item '.local\bin\voxel.exe' -ErrorAction SilentlyContinue; if (!$exe -or (Get-Item 'native\voxel.cpp','native\*.hpp' | Where-Object LastWriteTimeUtc -gt $exe.LastWriteTimeUtc)) { exit 1 }"
 if errorlevel 1 set "NEED_VOXEL=1"
+:targets
 if not defined NEED_HEAP if not defined NEED_READER if not defined NEED_VOXEL goto built
 
 :build
@@ -72,10 +80,20 @@ if errorlevel 1 (
     "%GODOT%" --headless --path "%CD%" --import --quiet
     if errorlevel 1 goto failed
 )
+if defined WORLD_MODE goto compiled
 if not defined DFCN_DIR set "DFCN_DIR=%~dp0..\dfcn"
+if not defined PYTHON (
+    set "LOCAL_PYTHON=%USERPROFILE%\.cache\codex-runtimes\codex-primary-runtime\dependencies\python\python.exe"
+    for %%F in (python.exe) do set "PYTHON=%%~$PATH:F"
+)
+if defined LOCAL_PYTHON if exist "%LOCAL_PYTHON%" (
+    if not defined PYTHON set "PYTHON=%LOCAL_PYTHON%"
+    if /i "%PYTHON%"=="%LOCALAPPDATA%\Microsoft\WindowsApps\python.exe" set "PYTHON=%LOCAL_PYTHON%"
+)
 if not defined PYTHON set "PYTHON=python"
 "%PYTHON%" tools\fortress_assets.py
 if errorlevel 1 goto failed
+:compiled
 if /i "%~1"=="-BuildOnly" exit /b 0
 
 :godot

@@ -43,7 +43,8 @@ void fragment() {
 	ALBEDO = vec3(.94,.86,.72);
 	vec2 twist = vec2(cos(phase),sin(phase));
 	float shape = 1.+.16*dot(twist,uv);
-	float dist = fort_air.w>.5 ? -VERTEX.z-fort_near : length(VERTEX)*(1.-fort_near/max(.0001,-VERTEX.z));
+	float fort_near = fort_optics ? prefix_info(1).x : 0.;
+	float dist = fort_optics && prefix_info(0).w>.5 ? -VERTEX.z-fort_near : length(VERTEX)*(1.-fort_near/max(.0001,-VERTEX.z));
 	float visibility = path_prefix(SCREEN_UV,max(0.,dist)).a;
 	ALPHA = visibility*energy*soft*exp(-3.8*dot(uv,uv)*shape)*.36;
 }

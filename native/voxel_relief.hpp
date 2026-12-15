@@ -67,6 +67,7 @@ struct Relief {
             std::vector<uint8_t> marked(mesh.vertices.size());
             size_t count = 0;
             for (size_t i=0; i<marked.size(); ++i) {
+                if (uint32_t(mesh.styles[i][3]) & mask_contact) continue;
                 if (!sample(mesh.vertices[i],mesh.normals[i]).cut) continue;
                 marked[i] = 1;
                 ++count;
@@ -93,6 +94,7 @@ struct Relief {
             split_edges(mesh,marked,midpoint,[](uint32_t,uint32_t,uint32_t){});
         }
         for (size_t i=0;i<mesh.vertices.size();++i) {
+            if (uint32_t(mesh.styles[i][3]) & mask_contact) continue;
             auto &p = mesh.vertices[i];
             auto &n = mesh.normals[i];
             const auto s = sample(p,n);

@@ -56,6 +56,7 @@ var root := Node3D.new()
 var dirty := {}
 var sparse := {}
 var completed := {}
+var detail_first := true
 var urgent := {}
 var ranges := {}
 var landing: Variant
@@ -67,12 +68,13 @@ var pending := {}
 var lower := 0
 var upper := 0
 var changes := {}
-var light_sources := {} # DF block -> world position -> light colour
+var light_sources := {} # DF block -> world position -> [colour, flame]
 var water = preload("res://scripts/water.gd").new()
 var unexplored = preload("res://scripts/unexplored.gd").new()
 var engravings = preload("res://scripts/engravings.gd").new()
 const MAX_SECTIONS := 384
 const MAX_RESIDENT := 6144
+const MAX_PENDING := 8
 var resident_limit := MAX_RESIDENT
 var detail_limit := MAX_SECTIONS
 var hold_detail := false
@@ -82,7 +84,7 @@ var blends := {}
 var overview := preload("res://scripts/overview.gd").new()
 var view = preload("res://scripts/section_view.gd").new()
 signal uploaded
-signal object_surface_changed(block: Vector3i, withdraw: bool)
+signal object_surface_changed(block: Vector3i, withdraw: bool, bounds: AABB)
 var surface = preload("res://scripts/voxel_surface.gd").new()
 var vegetation = preload("res://scripts/vegetation.gd").new()
 var trees := Trees.new()
@@ -123,6 +125,7 @@ func clear() -> void:
 		cancel(key)
 	ranges.clear()
 	completed.clear()
+	detail_first = true
 	sparse.clear()
 	view = preload("res://scripts/section_view.gd").new()
 	revision += 1
@@ -183,7 +186,11 @@ func receive_page(data: PackedByteArray, mode: int) -> void:
 		observed[key] = true
 	if topology or visibility:
 		rooms.invalidate(key)
-		object_surface_changed.emit(key,withdraw)
+		var bounds := AABB(Vector3(key.x*16,key.z,key.y*16),Vector3(16,1,16))
+		if xmin<=xmax and ymin<=ymax:
+			bounds.position += Vector3(xmin,0,ymin)
+			bounds.size = Vector3(xmax-xmin+1,1,ymax-ymin+1)
+		object_surface_changed.emit(key,withdraw,bounds)
 		if nodes.has(key):
 			urgent[key] = true
 	if (withdraw or topology) and nodes.has(key):
@@ -198,10 +205,10 @@ func receive_page(data: PackedByteArray, mode: int) -> void:
 		water.snapshot(key,blocks[key],cells)
 	if engravings.blocks.has(key):
 		engravings.dirty = true
-	light_sources.erase(key)
 	# Retain a known empty page for vertical passages, without reserving a mesh.
 	sky_pages.erase(key)
 	if not occupied:
+		light_sources.erase(key)
 		urgent.erase(key)
 		if data[11]&1:
 			sky_pages[key] = cells
@@ -221,7 +228,9 @@ func receive_page(data: PackedByteArray, mode: int) -> void:
 		if not was_present:
 			layout += 1
 			counts[key.z] = counts.get(key.z, 0) + 1
-		invalidate(key,mask)
+		# The first occupied patch may describe only one quadrant of a
+		# previously empty page. All four need a base on first publication.
+		invalidate(key,mask if was_present else 15)
 	if not was_known and not occupied and mode == 2:
 		return
 	if (topology or visibility) and not stair_spans.is_empty():
@@ -232,6 +241,8 @@ func receive_page(data: PackedByteArray, mode: int) -> void:
 				if not dx and not dy and not dz:
 					continue
 				var adjacent := key + Vector3i(dx, dy, dz)
+				if overview.plants.has(adjacent):
+					overview.withdraw(adjacent)
 				if blocks.has(adjacent) and (nodes.has(adjacent) or pending.has(adjacent)):
 					var changed := Rect2i(xmin-2,ymin-2,xmax-xmin+5,ymax-ymin+5)
 					var related := 0
@@ -410,7 +421,6 @@ func set_pressure(high: bool, critical: bool) -> void:
 	if critical:
 		resident_limit = MAX_RESIDENT/2
 		detail_limit = MAX_SECTIONS/4
-	if high:
 		for key in pending.keys():
 			cancel(key)
 	layout += 1
@@ -420,11 +430,20 @@ func withdraw_range(key: Vector3i, q: int) -> void:
 	if not ranges.has(key) or not ranges[key].has(q):
 		return
 	var node: Node3D = ranges[key][q]
+	# Lamps have the same lifetime as their published quadrant. A patch
+	# can leave the other three quadrants untouched for many frames.
+	if light_sources.has(key):
+		var sources: Dictionary = light_sources[key]
+		for p: Vector3 in node.get_meta(&"sources"):
+			sources.erase(p)
+		if sources.is_empty():
+			light_sources.erase(key)
 	finish_transition(node)
 	node.visible = false
 	node.queue_free()
 	ranges[key].erase(q)
-	detailed.erase(key)
+	if detailed.has(key):
+		detailed[key] = -1
 
 
 func replace_range(key: Vector3i, q: int) -> void:
@@ -443,72 +462,121 @@ func replace_range(key: Vector3i, q: int) -> void:
 	dirty[key] = int(dirty.get(key,15))&~(1<<q)
 	if not dirty[key]:
 		dirty.erase(key)
-	var emitters := {}
-	for node: Node3D in ranges[key].values():
-		emitters.merge(node.get_meta(&"sources"))
-	publish_lights(key,emitters)
-	uploaded.emit()
+	var emitters: Dictionary = next.get_meta(&"sources")
+	if not emitters.is_empty():
+		light_sources.get_or_add(key,{}).merge(emitters)
 
 
 func publish_pages(deadline: int, capacity: int) -> int:
 	if capacity<=0 or not surface.ready:
 		return 0
-	var submitted := 0
 	for target in landing_pages:
 		if blocks.has(target) and (not nodes.has(target) or dirty.has(target)) and target not in view.coverage:
 			view.coverage.append(target)
+	# One base range can cost the entire time slice. Alternate on actual
+	# terrain turns, independently of the outer object/terrain rotation.
+	var first := detail_first and not pending.is_empty()
+	if not pending.is_empty() and not view.coverage.is_empty():
+		detail_first = not detail_first
+	var submitted := 0
+	if first:
+		submitted = publish_detail(deadline,capacity)
+	if submitted<capacity and (not submitted or Time.get_ticks_usec()<deadline):
+		submitted += publish_coverage(deadline,mini(capacity-submitted,maxi(1,capacity*3/5)))
+	if not first and submitted<capacity and (not submitted or Time.get_ticks_usec()<deadline):
+		submitted += publish_detail(deadline,capacity-submitted)
+	dispatch_detail(deadline)
+	return submitted
+
+
+func publish_coverage(deadline: int, capacity: int) -> int:
+	var submitted := 0
 	while submitted<capacity and not view.coverage.is_empty():
 		var key: Vector3i = view.coverage.back()
 		if not blocks.has(key) or (nodes.has(key) and not dirty.has(key)):
 			view.coverage.pop_back()
 			continue
 		var mask: int = dirty.get(key,15)
+		# Topology and visibility withdrawals already removed unsafe ranges.
+		# Keep any other fine surface until its replacement is ready.
+		if view.fine.has(key) and not hold_detail and ranges.has(key):
+			for q in ranges[key]:
+				if ranges[key][q].has_node("Detail"):
+					mask &= ~(1<<q)
+		if not mask:
+			view.coverage.pop_back()
+			continue
 		for q in 4:
 			if mask&(1<<q):
 				var warm: bool = view.preheat.has(key) and not landing_pages.has(key)
 				if not budget.reserve(16384,16384,int(warm),not warm):
 					return submitted
 				replace_range(key,q)
+				uploaded.emit()
 				submitted += 1
 				break
 		if not dirty.has(key):
 			view.coverage.pop_back()
-		if Time.get_ticks_usec()>=deadline or submitted>=maxi(1,capacity*3/5):
+		if Time.get_ticks_usec()>=deadline:
 			break
-	while not hold_detail and pending.size()<8 and not view.detail.is_empty():
-		var key: Vector3i = view.detail.back()
-		if pending.has(key) or not view.fine.has(key) or detailed.get(key,-1)==view.fine[key] or not blocks.has(key):
-			view.detail.pop_back()
+	return submitted
+
+
+func dispatch_detail(deadline: int) -> void:
+	# The worker reads committed map data, not the temporary draw nodes.
+	# A missing base must never block generation of this or the next page.
+	while not hold_detail and not view.detail.is_empty():
+		var key: Vector3i = view.detail.pop_back()
+		if pending.has(key) or not view.fine.has(key) or not blocks.has(key):
 			continue
-		if not nodes.has(key) or dirty.has(key):
+		# A jump to a new floor can leave every slot occupied by distant
+		# work. Reclaim only work that hasn't started uploading.
+		if pending.size()>=MAX_PENDING and view.nearby.has(key):
+			for other in pending.keys():
+				if not view.nearby.has(other) and not completed.has(other):
+					cancel(other)
+					break
+		if pending.size()>=MAX_PENDING:
+			view.detail.append(key)
 			break
-		view.detail.pop_back()
-		var mask := 0
+		var mask: int = dirty.get(key,0)
 		var levels: int = view.fine[key]
+		var parts: Dictionary = ranges.get(key,{})
 		for q in 4:
-			if not ranges[key][q].has_node("Detail") or ranges[key][q].get_meta(&"refinement",-1)!=levels:
+			if not parts.has(q) or not parts[q].has_node("Detail") or parts[q].get_meta(&"refinement",-1)!=levels:
 				mask |= 1<<q
 		if mask:
 			var organic := vegetation_cells(key)
-			requested_level[key] = levels
-			pending[key] = surface.dispatch(key,lower,upper,mask,levels,organic,engravings.relief.get(key,PackedByteArray()))
+			var ticket: int = surface.dispatch(key,lower,upper,mask,levels,organic,engravings.relief.get(key,PackedByteArray()))
+			if ticket:
+				requested_level[key] = levels
+				pending[key] = ticket
+		else:
+			detailed[key] = levels
 		if Time.get_ticks_usec()>=deadline:
 			break
-	while submitted<capacity and Time.get_ticks_usec()<deadline:
-		if completed.is_empty():
+
+
+func publish_detail(deadline: int, capacity: int) -> int:
+	var submitted := 0
+	while not pending.is_empty() and submitted<capacity and (not submitted or Time.get_ticks_usec()<deadline):
+		if completed.size()<pending.size():
 			var packet: PackedByteArray = surface.collect()
-			if packet.size()<20:
-				break
-			var owner := Vector3i(packet.decode_s32(4),packet.decode_s32(8),packet.decode_s32(12))
-			if pending.get(owner)!=packet.decode_s32(0):
-				continue
-			if not packet.decode_u32(16):
-				cancel(owner)
-				continue
-			completed[owner] = [packet,20,packet.decode_u32(16),null,0]
+			if packet.size()>=20:
+				var owner := Vector3i(packet.decode_s32(4),packet.decode_s32(8),packet.decode_s32(12))
+				if pending.get(owner)==packet.decode_s32(0):
+					if not packet.decode_u32(16):
+						cancel(owner)
+					else:
+						completed[owner] = [packet,20,packet.decode_u32(16),null,0]
+		if completed.is_empty():
+			break
 		var key: Vector3i = completed.keys()[0]
+		for candidate: Vector3i in completed:
+			if view.nearby.get(candidate,INF)<view.nearby.get(key,INF):
+				key = candidate
 		var job: Array = completed[key]
-		if hold_detail or not view.fine.has(key) or not nodes.has(key):
+		if hold_detail or not view.fine.has(key) or not blocks.has(key):
 			cancel(key)
 			continue
 		for q in 4:
@@ -523,16 +591,23 @@ func publish_pages(deadline: int, capacity: int) -> int:
 				var overlay: Node3D = job[3]
 				if job[4]:
 					var bytes := packet.decode_u32(job[1])*48+packet.decode_u32(job[1]+4)*4
-					if not budget.reserve(bytes,bytes,1 if view.preheat.has(key) else 2):
+					var category := 0 if view.nearby.has(key) else (1 if view.preheat.has(key) else 2)
+					if not budget.reserve(bytes,bytes,category):
 						return submitted
 					job[1] = surface.upload(job[0],job[1],overlay)
 					job[4] -= 1
 					if job[4]:
+						submitted += 1
 						break
+				if dirty.get(key,0)&(1<<q) or not ranges.get(key,{}).has(q):
+					if not budget.reserve(16384,16384,0,not view.preheat.has(key)):
+						return submitted
+					replace_range(key,q)
 				job[3] = null
 				add_scatter(key,q,overlay)
 				var part: Node3D = ranges[key][q]
 				transition(part,overlay,requested_level[key])
+				detailed[key] = -1 # Mixed refinement until the last quadrant lands.
 				job[2] &= ~(1<<q)
 				submitted += 1
 				uploaded.emit()
@@ -576,7 +651,6 @@ func distant_section(key: Vector3i, quadrant: int) -> Node3D:
 	var cells: PackedInt32Array = blocks[key]
 	var lamps := TerrainLights.new()
 	var wet := false
-	var surfaces := 0
 	var sites: Array[Vector3i] = []
 	for local in 64:
 		var i := (quadrant&1)*8+(quadrant>>1)*128+(local&7)+(local>>3)*16
@@ -599,52 +673,13 @@ func distant_section(key: Vector3i, quadrant: int) -> Node3D:
 				sites.append(at)
 		var mat := (entry >> 8) & 31
 		var side := (entry >> 16) & 31
-		surfaces |= (1<<mat)|(1<<side) if form<STEM or form==BUILT_SLAB else 1<<M.BARK
 		proxy.finish_id = finish_from_entry(entry)
 		var tint := 0 if proxy.finish_id else (entry >> 24) & 15
 		if form == Stone.BOULDER or form == Stone.PEBBLES:
 			Stone.proxy(proxy, p, entry, mat, side, tint)
-		elif form >= Trees.CAP_WALL:
-			var slot := (entry >> 8) & 127
-			if form == Trees.CAP_WALL and not (entry & (255 << 24)):
-				proxy.put("far_cap", p + Vector3.UP * .48, Vector3(1, 1.04, 1), M.BARK, -1, 1, slot)
-			elif form == Trees.CAP_FLOOR:
-				if entry & DOWN and not (entry & (255 << 24)) and key.z > lower:
-					continue
-				proxy.put("post", p + Vector3.DOWN * SLAB_DEPTH, Vector3(1, SLAB_DEPTH, 1), M.BARK, -1, 1, slot)
-			elif form == Trees.CAP_RAMP:
-				var walls := (entry >> 28) & 15
-				var turn := 0
-				while turn < 3 and not (walls & (1 << turn)):
-					turn += 1
-				proxy.put(Ramps.mesh_key(brushes,3,SLAB_DEPTH), p, Vector3.ONE, M.BARK, -1, 1, slot, turn)
-			else:
-				proxy.put("post", p, Vector3.ONE, M.BARK, -1, 1, slot)
-			continue
 		elif form >= STEM:
-			var slot := (entry >> 8) & 127
-			var width := (.43 if form == STEM else (.26 if form == FORK else .1)) * ((entry >> 16) & 127) * .01
-			if entry & GROUND:
-				# Extend each half of a shared trunk all the way to its neighbours.
-				var sides := base_edges(x, y, key.z)
-				var extent := Vector3(width, 1, width)
-				var center := p
-				for side_index in 4:
-					if sides & (1 << side_index):
-						var d: Vector2i = CARDINAL[side_index]
-						var extra := Vector3(d.x, 0, d.y) * ((1.0 - width) * .5)
-						extent += extra.abs()
-						center += extra * .5
-				if sides:
-					proxy.put("post", center, extent, M.BARK, -1, 1, slot)
-				else:
-					proxy.put("far_stem", p + Vector3.UP * .5, extent, M.BARK, -1, 1, slot)
-			else:
-				distant_limb(proxy, Vector3i(x, y, key.z), entry, width, slot, wood)
-				continue
-			mat = M.GRASS
-			side = M.DIRT
-			tint = 0
+			place_wood(proxy,Vector3i(x,y,key.z),entry,wood)
+			continue
 		elif form == 2:
 			# The upper slab owns the surface and its exposed rim. Extending
 			# the wall through it puts two different materials at the same depth.
@@ -659,13 +694,6 @@ func distant_section(key: Vector3i, quadrant: int) -> Node3D:
 		proxy.put("post", p + Vector3.DOWN * SLAB_DEPTH, Vector3(1, SLAB_DEPTH, 1), mat, side, 1, tint | FLOOR_TOP)
 	var section := Node3D.new()
 	var simplified := Node3D.new()
-	for kind in batch.buffers:
-		if not brushes.sizes.has(kind):
-			continue
-		var rows: PackedFloat32Array = batch.buffers[kind]
-		for i in range(12,rows.size(),16):
-			surfaces |= (1<<(int(rows[i])&31))|(1<<(int(rows[i+1])&31))
-	section.set_meta(&"layers",surfaces)
 	section.set_meta(&"craft",batch.craft_jobs)
 	section.set_meta(&"sites",sites)
 	batch.make(section)
@@ -675,11 +703,6 @@ func distant_section(key: Vector3i, quadrant: int) -> Node3D:
 	lamps.add_stains(section)
 	simplified.name = "Proxy"
 	section.add_child(simplified)
-	# Keep direct shadows on the detailed neighbourhood and built structures.
-	# Avoid resubmitting distant terrain and foliage for every shadow cascade.
-	for instance: MultiMeshInstance3D in simplified.get_children():
-		if instance.multimesh.mesh in [brushes.meshes.far_stem, brushes.meshes.far_cap]:
-			instance.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 	if wet:
 		water.add_to(section,key,self,quadrant)
 	section.set_meta(&"sources",lamps.sources)
@@ -689,17 +712,10 @@ func distant_section(key: Vector3i, quadrant: int) -> Node3D:
 func collect_light(lamps: TerrainLights, batch, at: Vector3i, entry: int, code: int) -> void:
 	if is_fire(entry, code):
 		var p := Vector3(at.x + .5, at.z + maxf(.3, (code >> 16 & 7) * .13 + .04), at.y + .5)
-		lamps.sources[p] = TerrainLights.FIRE
+		lamps.sources[p] = [TerrainLights.FIRE,true]
 	elif ambience and (entry & 15) <= 1:
 		# A natural floor has form 1, construction is batched separately as 0.
 		lamps.place(self, batch, at)
-
-
-func publish_lights(key: Vector3i, emitters: Dictionary) -> void:
-	if emitters.is_empty():
-		light_sources.erase(key)
-	else:
-		light_sources[key] = emitters
 
 
 # Density, material decoding and the 18×18×3 halo belong to the native
@@ -764,18 +780,28 @@ func add_scatter(key: Vector3i, quadrant: int, overlay: Node3D) -> void:
 
 func update_visibility(low: int, high: int) -> void:
 	unexplored.update_visibility(low, high, unexplored.immersive)
+	for key: Vector3i in overview.plants.keys():
+		if (low!=lower and key.z in [lower,low]) or (high!=upper and key.z in [upper,high]):
+			overview.withdraw(key)
 	for p in overview.groups:
 		overview.groups[p].visible = p.z>=low and p.z<=high
 	for key: Vector3i in nodes:
 		nodes[key].visible = key.z >= low and key.z <= high
-		if key.z in [lower, upper, low, high] and (lower != low or upper != high):
+		if (low!=lower and key.z in [lower,low]) or (high!=upper and key.z in [upper,high]):
 			invalidate(key)
+	# Jobs can precede the first base range. Their halo must use the new cut too.
+	for key: Vector3i in pending.keys():
+		if (low!=lower and key.z in [lower,low]) or (high!=upper and key.z in [upper,high]):
+			cancel(key)
 	lower = low
 	upper = high
 
 
 func toggle_trees() -> void:
 	canopy = not canopy
+	overview.refresh_plants()
+	for key in pending.keys():
+		cancel(key)
 	for key in nodes:
 		invalidate(key)
 
@@ -894,6 +920,13 @@ func upright_corners(x: int, y: int, z: int, exposed: int, wall: bool) -> int:
 		var diagonal := tile_info(x+d.x,y+d.y,z)
 		if diagonal[0] == "WALL" or (not wall and diagonal[0] not in OPEN_SHAPES):
 			corners &= ~(16 << i)
+		elif wall:
+			# The upright bevel spans the full brush. At a step only one
+			# side has a slab, so cutting below grade exposes its end seam.
+			var a: Vector2i = CARDINAL[i]
+			var b: Vector2i = CARDINAL[(i+1)%4]
+			if has_floor_slab(x+a.x,y+a.y,z) != has_floor_slab(x+b.x,y+b.y,z):
+				corners &= ~(16 << i)
 	return corners
 
 
@@ -1122,7 +1155,45 @@ func tree_joint(at: Vector3i, entry: int) -> Vector3:
 
 # Match the voxel centreline even when only one side of a section
 # boundary has been promoted. Vertical neighbours share a half-way joint.
-func distant_limb(proxy, at: Vector3i, entry: int, width: float, slot: int, wood: Dictionary) -> void:
+func place_wood(proxy, at: Vector3i, entry: int, wood: Dictionary) -> void:
+	var form := entry & 15
+	var slot := (entry >> 8) & 127
+	var p := Vector3(at.x+.5,at.z,at.y+.5)
+	proxy.finish_id = 0
+	if form >= Trees.CAP_WALL:
+		if form == Trees.CAP_WALL and not (entry & (255 << 24)):
+			proxy.put("far_cap",p+Vector3.UP*.48,Vector3(1,1.04,1),M.BARK,-1,1,slot)
+		elif form == Trees.CAP_FLOOR:
+			if entry & DOWN and not (entry & (255 << 24)) and at.z > lower:
+				return
+			proxy.put("post",p+Vector3.DOWN*SLAB_DEPTH,Vector3(1,SLAB_DEPTH,1),M.BARK,-1,1,slot)
+		elif form == Trees.CAP_RAMP:
+			var walls := (entry >> 28) & 15
+			var turn := 0
+			while turn < 3 and not (walls & (1 << turn)):
+				turn += 1
+			proxy.put(Ramps.mesh_key(brushes,3,SLAB_DEPTH),p,Vector3.ONE,M.BARK,-1,1,slot,turn)
+		else:
+			proxy.put("post",p,Vector3.ONE,M.BARK,-1,1,slot)
+		return
+	var width := (.43 if form == STEM else (.26 if form == FORK else .1)) * ((entry >> 16) & 127) * .01
+	if entry & GROUND:
+		# Extend each half of a shared trunk all the way to its neighbours.
+		var sides := base_edges(at.x,at.y,at.z)
+		var extent := Vector3(width,1,width)
+		var center := p
+		for side_index in 4:
+			if sides & (1 << side_index):
+				var d: Vector2i = CARDINAL[side_index]
+				var extra := Vector3(d.x,0,d.y)*((1.-width)*.5)
+				extent += extra.abs()
+				center += extra*.5
+		if sides:
+			proxy.put("post",center,extent,M.BARK,-1,1,slot)
+		else:
+			proxy.put("far_stem",p+Vector3.UP*.5,extent,M.BARK,-1,1,slot)
+		proxy.put("post",p+Vector3.DOWN*SLAB_DEPTH,Vector3(1,SLAB_DEPTH,1),M.GRASS,M.DIRT,1,FLOOR_TOP)
+		return
 	var joint := tree_joint(at, entry)
 	var parent := (entry >> 24) & 15
 	if parent & PARENT:
@@ -1340,8 +1411,8 @@ func tile(batch, x: int, y: int, z: int, code: int, distant := false, overlay :=
 	if stairs:
 		var flight := Stairs.new(mat, side, shade, tint)
 		flight.draw(self, batch, p, Vector3i(x, y, z), shape, artificial)
-	if craft and not artificial and shape in ["WALL","FLOOR"] and entry&48:
-		batch.craft_jobs.append([Vector3i(x,y,z),shape=="WALL",mat,side,1. if shape=="WALL" else 0.,finish])
+	# Quarry cuts follow the continuous rock. Only constructed faces have
+	# a flat attachment plane for separate masonry and timberwork.
 	if shape == "WALL":
 		if artificial:
 			# The solid brush already fills both corners, including the jambs.

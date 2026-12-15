@@ -9,6 +9,7 @@ const SIDES := [Vector2i.UP, Vector2i.RIGHT, Vector2i.DOWN, Vector2i.LEFT]
 
 var snapshots:={}
 var clock:=0.
+var wave_clock := 0.
 var water := ShaderMaterial.new()
 var lava := ShaderMaterial.new()
 
@@ -27,10 +28,13 @@ func snapshot(key:Vector3i,old:PackedInt32Array,next:PackedInt32Array) -> void:
 		snapshots[tile]=[old[i],clock]
 
 
-func tick(dt:float) -> void:
+func tick(dt:float, paused:bool) -> void:
 	clock+=dt
+	if not paused:
+		wave_clock = fmod(wave_clock+dt,60.)
 	for mat in [water,lava]:
 		mat.set_shader_parameter("snapshot_time",clock)
+		mat.set_shader_parameter("wave_clock",wave_clock)
 	for tile in snapshots.keys():
 		if clock-snapshots[tile][1]>.24:
 			snapshots.erase(tile)
@@ -136,6 +140,22 @@ class Surface:
 				flow.append(Vector2.ZERO)
 			indices.append_array(PackedInt32Array([n, n + 1, n + 2, n + 2, n + 1, n + 3]))
 
+	# One record per vertex for the two optical depth layers. Use the
+	# same interpolation, flow and shoreline weights as the water mesh.
+	func depth_vertices() -> PackedByteArray:
+		var values := PackedFloat32Array()
+		values.resize(points.size()*11)
+		for i in points.size():
+			for j in 3:
+				values[i*11+j] = points[i][j]
+				values[i*11+3+j] = normals[i][j]
+			values[i*11+6] = flow[i].x
+			values[i*11+7] = flow[i].y
+			values[i*11+8] = uv[i].y
+			values[i*11+9] = previous[i].x
+			values[i*11+10] = previous[i].y
+		return values.to_byte_array()
+
 	func mesh() -> ArrayMesh:
 		var arrays := []
 		arrays.resize(Mesh.ARRAY_MAX)
@@ -164,7 +184,7 @@ func add_to(section: Node3D, key: Vector3i, terrain, quadrant: int) -> void:
 		node.mesh = surface.mesh()
 		if not hot:
 			section.set_meta(&"water_geometry",{"key":"water/%d" % node.get_instance_id(),"vertices":surface.points,
-				"indices":surface.indices,"flags":0})
+				"indices":surface.indices,"depth_vertices":surface.depth_vertices(),"flags":0})
 		node.material_override = lava if hot else water
 		node.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 		section.add_child(node)

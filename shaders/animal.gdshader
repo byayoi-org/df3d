@@ -24,7 +24,6 @@ float grain(vec3 p) {
 	return mix(mix(r.x,r.y,w.x),mix(r.z,r.w,w.x),w.y) - .5;
 }
 
-uniform sampler2D fort_sun_filter : filter_nearest, repeat_disable;
 
 varying vec3 sun_path;
 
@@ -52,7 +51,7 @@ void fragment() {
 	IRRADIANCE = surface_diffuse(SCREEN_UV,fortress_ambient(field,n,ambient_scale));
 	RADIANCE = surface_gloss(SCREEN_UV,fortress_radiance(field));
 	weather(point,n,field.a,TIME,ALBEDO,ROUGHNESS);
-	EMISSION += local_direct(SCREEN_UV,ALBEDO,METALLIC,SPECULAR,dot(NORMAL,VIEW));
+	EMISSION += local_direct(SCREEN_UV,ALBEDO,METALLIC,SPECULAR);
 }
 
 #include "res://shaders/fortress_light.gdshaderinc"

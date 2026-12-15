@@ -7,6 +7,7 @@ const AREA := 21
 const PATCH := 0
 const ERASE := 2
 const UNAVAILABLE := 3
+var reader_path := "res://.local/reader.exe" if OS.get_name() == "Windows" else "res://.local/reader"
 var child: Dictionary
 var next_attempt := 0
 var worker := Thread.new()
@@ -151,13 +152,11 @@ func poll() -> void:
 		if Time.get_ticks_msec() < next_attempt:
 			return
 		next_attempt = Time.get_ticks_msec() + 2000
-		var windows := OS.get_name() == "Windows"
-		var path := "res://.local/reader.exe" if windows else "res://.local/reader"
-		var launcher := "run.cmd" if windows else "run.sh"
-		if not FileAccess.file_exists(path):
+		var launcher := "run.cmd" if OS.get_name() == "Windows" else "./run.sh"
+		if not FileAccess.file_exists(reader_path):
 			offline.emit("缺少采集器，请运行 " + launcher)
 			return
-		child = OS.execute_with_pipe(ProjectSettings.globalize_path(path), [], false)
+		child = OS.execute_with_pipe(ProjectSettings.globalize_path(reader_path), [], false)
 		if child.is_empty():
 			offline.emit("无法启动采集器，请运行 " + launcher)
 			return

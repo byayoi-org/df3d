@@ -34,7 +34,7 @@ func initialize() -> void:
 		bone(side+"toe",rest.size()-1,Vector3(152*s,37,83))
 	bone("spine",1,Vector3(0,1070,-18))
 	bone("chest",10,Vector3(0,1334,-24))
-	bone("head",11,Vector3(0,1536,-38))
+	bone("head",Wardrobe.CHEST,Vector3(0,1536,-38))
 	for s in [-1,1]:
 		var side := "left_" if s<0 else "right_"
 		bone(side+"shoulder",11,Vector3(183*s,1430,-68))
@@ -268,13 +268,12 @@ func make(short_body: bool, look := {}) -> Node3D:
 	var depth := (.34 if short_body else .314)*pow(bulk,.20)
 	skeleton.scale = Vector3(width*(1.+fit*.047),minf(.335,tall),depth)*growth
 	skeleton.set_bone_pose_scale(10,Vector3(1.07 if short_body else 1.0,1,1))
-	var lift := skin.get_bind_pose(skeleton.get_bone_parent(12)).basis * Vector3.UP
-	skeleton.set_bone_pose_position(12,rest[12].origin+lift.normalized()*.055)
+	skeleton.set_bone_pose_position(Wardrobe.HEAD,rest[Wardrobe.HEAD].origin+Vector3.UP*.055)
 	var head_size := Vector3(1.65,1.19,1.22) if short_body else Vector3(1.29,1.23,1.20)
 	if look.has("contour"):
-		head_size.x *= look.contour[5]*.01
-		head_size.y *= look.contour[4]*.01
-	skeleton.set_bone_pose_scale(12,head_size*(1.0+.35*(1-growth)))
+		head_size.x *= look.contour[4]*.01
+		head_size.y *= look.contour[5]*.01
+	skeleton.set_bone_pose_scale(Wardrobe.HEAD,head_size*(1.0+.35*(1-growth)))
 	relax(skeleton)
 	var complexion := tint(look.get("skin",-1))
 	head(skeleton,look,complexion)

@@ -71,18 +71,19 @@ struct Job {
     std::vector<std::pair<int,uint32_t>> organic;
     std::vector<voxel::Cut> relief;
 
-    struct Cell {uint32_t code; uint16_t material; Type type;};
+    struct Cell {uint32_t code; uint16_t material; Type type; bool hidden;};
     Cell read(int x,int y,int z) const {
         if (z<-1||z>1) return {};
         auto &page=neighbours[13+(x>>4)+3*(y>>4)+9*z];
         if (!page) return {};
         int i=(x&15)+16*(y&15);
         uint32_t code=page->cells[i];
-        return {code,page->materials[i],catalog->type(code)};
+        return {code,page->materials[i],catalog->type(code),!page->known(i)};
     }
 
     uint32_t tile(int x,int y,int z) const {
-        const auto [code,word,t]=read(x,y,z);
+        const auto [code,word,t,hidden]=read(x,y,z);
+        if (hidden) return voxel::hidden_cell;
         if (!(code&0xfffff) || !t.form) return 0;
         if (t.form==voxel::built_slab) return t.form;
         uint32_t form=t.form, cap=t.cap, side=t.side, tint=t.tint;

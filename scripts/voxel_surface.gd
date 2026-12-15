@@ -34,7 +34,10 @@ func dispatch(key: Vector3i, low: int, high: int, mask: int, levels: int, organi
 	var packet := PackedInt32Array([key.x,key.y,key.z,serial,low,high,mask,levels,organic.size()/2]).to_byte_array()
 	packet.append_array(organic.to_byte_array())
 	packet.append_array(relief)
-	Compiler.submit(&"generate",packet)
+	# A rejected request never enters the native queue and cannot be collected.
+	if not Compiler.submit(&"generate",packet).is_empty():
+		push_error("体素网格请求未入队 %s" % key)
+		return 0
 	return serial
 
 

@@ -5,14 +5,22 @@ render_mode specular_schlick_ggx;
 #include "res://shaders/df_material.gdshaderinc"
 #include "res://shaders/engravings.gdshaderinc"
 
-uniform sampler2DArray pigment_tail : source_color, filter_linear_mipmap_anisotropic, repeat_enable;
-uniform sampler2DArray orientation_tail : filter_linear_mipmap_anisotropic, repeat_enable;
-uniform sampler2DArray orientation_pages : filter_linear, repeat_disable;
-uniform sampler2DArray finish_tail : filter_linear_mipmap_anisotropic, repeat_enable;
-uniform sampler2DArray pigment_pages : source_color, filter_linear, repeat_disable;
-uniform sampler2DArray finish_pages : filter_linear, repeat_disable;
-uniform sampler2D material_pages : filter_nearest, repeat_disable;
-uniform float relief[23];
+uniform sampler2DArray pigment_map : source_color, filter_linear_mipmap_anisotropic, repeat_enable;
+uniform sampler2DArray orientation_map : filter_linear_mipmap_anisotropic, repeat_enable;
+uniform sampler2DArray finish_map : filter_linear_mipmap_anisotropic, repeat_enable;
+uniform sampler2DArray large_pigment_map : source_color, filter_linear_mipmap_anisotropic, repeat_enable;
+uniform sampler2DArray large_orientation_map : filter_linear_mipmap_anisotropic, repeat_enable;
+uniform sampler2DArray large_finish_map : filter_linear_mipmap_anisotropic, repeat_enable;
+uniform sampler2DArray height_fields : filter_linear, repeat_disable;
+uniform sampler2DArray grass_height : filter_linear_mipmap_anisotropic, repeat_enable;
+uniform sampler2DArray metal_mask : filter_linear_mipmap_anisotropic, repeat_enable;
+uniform sampler2D ice_glow : source_color, filter_linear_mipmap_anisotropic, repeat_enable;
+uniform sampler2D mineral_glow : source_color, filter_linear_mipmap_anisotropic, repeat_enable;
+// Slot, repeats per DF tile, metallic and dielectric reflectance.
+uniform vec4 surfaces[29];
+// Native field index, width, amplitude in DF tiles and height bias per projection.
+uniform vec4 relief[46];
+const int DRESSED = 25;
 uniform float ambient_scale = .5;
 uniform bool continuous = false;
 instance uniform float lod_coverage = 1.;
@@ -22,7 +30,7 @@ uniform vec4 bevel_view = vec4(0.0);
 uniform vec4 tree_paint[128];
 uniform sampler2D tree_grain : filter_linear_mipmap, repeat_enable;
 varying vec4 wood_paint;
-varying vec3 pos;
+varying vec3 rest_position;
 varying vec4 face;
 varying vec4 df_finish;
 varying vec3 norm;
@@ -54,35 +62,32 @@ struct SampleSet {
 };
 
 SampleSet sample_set(int layer, vec2 uv, vec2 du, vec2 dv) {
-	float level = max(0.,log2(max(length(du),length(dv))*1024.+.00001));
-	vec4 pigment = vec4(0.);
-	vec4 finish = vec4(0.);
-	float remaining = 1.;
-	for (int i = int(floor(level)); i < 3; i++) {
-		int size = 8 >> i;
-		vec2 page = fract(uv)*float(size);
-		int offset = i == 0 ? 0 : (i == 1 ? 64 : 80);
-		vec2 entry = texelFetch(material_pages,ivec2(offset+int(page.x)+size*int(page.y),layer),0).rg;
-		int slot = int(entry.x)-1;
-		if (slot < 0) { continue; }
-		vec3 address = vec3((fract(page)*128.+4.)/136.,float(slot));
-		float amount = entry.y*min(remaining,clamp(float(i+1)-level,0.,1.));
-		pigment += amount*textureLod(pigment_pages,address,0.);
-		finish += amount*vec4(textureLod(orientation_pages,address,0.).rg,textureLod(finish_pages,address,0.).rg);
-		remaining -= amount;
-		if (remaining <= .001) { break; }
+	float slot = surfaces[layer].x;
+	vec3 coord = vec3(uv,slot < 0.0 ? -1.0-slot : slot);
+	vec3 base;
+	vec2 rg;
+	vec2 finish;
+	if (slot < 0.0) {
+		base = textureGrad(large_pigment_map,coord,du,dv).rgb;
+		rg = textureGrad(large_orientation_map,coord,du,dv).rg;
+		finish = textureGrad(large_finish_map,coord,du,dv).rg;
+	} else {
+		base = textureGrad(pigment_map,coord,du,dv).rgb;
+		rg = textureGrad(orientation_map,coord,du,dv).rg;
+		finish = textureGrad(finish_map,coord,du,dv).rg;
 	}
-	if (remaining>.001) {
-		pigment += remaining*textureGrad(pigment_tail,vec3(uv,float(layer)),du,dv);
-		finish += remaining*vec4(textureGrad(orientation_tail,vec3(uv,float(layer)),du,dv).rg,textureGrad(finish_tail,vec3(uv,float(layer)),du,dv).rg);
+	// Only the part-local furniture maps use a positive V normal.
+	if (layer == DRESSED) {
+		base *= vec3(.44,.40,.35);
+		rg.y = 1.0-rg.y;
 	}
-	return SampleSet(pigment.rgb, finish.rg, finish.b, finish.a);
+	return SampleSet(base,rg,finish.x,finish.y);
 }
 
 SampleSet terrain_set(int ids, vec2 uv, vec2 du, vec2 dv, float fade) {
 	if (fade <= 0.0) { return sample_set(ids,uv,du,dv); }
 	SampleSet far_set = sample_set(ids,uv*.237+vec2(.32,.77),du*.237,dv*.237);
-	far_set.rg = mix(vec2(.5),far_set.rg,.46);
+	far_set.rg = mix(vec2(.5),far_set.rg,.237);
 	far_set.occ = mix(1.0,far_set.occ,.72);
 	if (fade >= 1.0) { return far_set; }
 	SampleSet s = sample_set(ids,uv,du,dv);
@@ -93,10 +98,13 @@ SampleSet terrain_set(int ids, vec2 uv, vec2 du, vec2 dv, float fade) {
 	return s;
 }
 
+bool underside(vec3 normal) {
+	return -normal.y >= max(abs(normal.x),abs(normal.z));
+}
+
 vec2 projected(vec3 point, vec3 normal, bool side) {
-	if (!side) { return point.xz; }
-	float across = abs(normal.z) < abs(normal.x) ? -point.z : point.x;
-	return vec2(normal.z + normal.x > 0.0 ? -across : across, -point.y);
+	if (!side || underside(normal)) { return point.xz; }
+	return vec2(abs(normal.x)>abs(normal.z) ? point.z*sign(normal.x) : -point.x*sign(normal.z), -point.y);
 }
 
 bool has_cover(int cap, int side) {
@@ -110,7 +118,8 @@ void vertex() {
 		float pixels = abs(bevel_view.w)*CUSTOM0.w / depth;
 		VERTEX = mix(CUSTOM0.xyz,VERTEX,smoothstep(.55,1.05,pixels));
 	}
-	pos = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz;
+	vec3 pos = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz;
+	rest_position = VERTEX;
 	norm = normalize(transpose(inverse(mat3(MODEL_MATRIX))) * NORMAL);
 	face = vec4(mod(INSTANCE_CUSTOM.xy,32.0), INSTANCE_CUSTOM.zw);
 	specials = vec4(0.);
@@ -132,14 +141,17 @@ void vertex() {
 		for (int i = 0; i < 3; i++) {
 			int key = int(CUSTOM0[i]);
 			int tint = (key >> 10) & 15;
+			// Ground cover belongs to the walking surface. A ceiling uses
+			// the substrate layer with a horizontal texture projection.
+			bool cover = has_cover(key & 31,(key >> 5) & 31);
+			float cap_weight = cover && norm.y < 0.0 ? 0.0 : horizontal;
 			if ((key & 1023) == (15 | (15 << 5)) && (key & (1 << 23)) == 0) {
 				wood_paint += tree_paint[(key >> 10) & 127] * weights[i];
 			} else if ((key & (1 << 23)) != 0 && weights[i] > 0.0) {
 				int id = ((key >> 10) & 255) | (((key >> 19) & 15) << 8);
 				vec4 raw = df_lookup(id);
 				int family = int(raw.a);
-				int cap = key & 31;
-				float w = weights[i] * (has_cover(cap,(key >> 5) & 31) ? 1.0-horizontal : 1.0);
+				float w = weights[i] * (cover ? 1.0-cap_weight : 1.0);
 				df_finish += vec4(raw.rgb, df_roughness(family)) * w;
 				face += df_pattern_weights(family) * w;
 				style_factors.w += w;
@@ -149,7 +161,7 @@ void vertex() {
 			}
 			for (int axis = 0; axis < 2; axis++) {
 				int id = (key >> (axis*5)) & 31;
-				float w = weights[i] * (axis == 0 ? horizontal : 1.0-horizontal);
+				float w = weights[i] * (axis == 0 ? cap_weight : 1.0-cap_weight);
 				if ((key & (1 << 18)) != 0 && (id == 0 || id == 9)) {
 					specials[id==0 ? 1 : 2] += w;
 					continue;
@@ -159,16 +171,24 @@ void vertex() {
 					int slot = axis*9+palette_index(int(active_layers[axis]),id);
 					layer_weights[slot/4][slot%4] += w;
 					if (visual_displacement && (key & (1<<18)) == 0 && treatment == 0) {
-						vec2 coord = projected(pos,norm,axis==1)*(id>=11 ? 1.6 : .92);
-						float height = textureLod(pigment_tail,vec3(coord,float(id)),0.).a;
-						shift += (height-.5)*relief[id]*w;
+						vec4 field = relief[id*2+axis];
+						if (field.y > 0.) {
+							vec2 uv = projected(pos,norm,axis==1)*surfaces[id].y;
+							vec2 coord = (fract(uv)*field.y+1.)/66.;
+							float height = textureLod(height_fields,vec3(coord,field.x),0.).r;
+							shift += (height-field.w)*field.z*w;
+						}
 					}
 				}
 			}
 		}
-		VERTEX += NORMAL * shift;
+		// Keep the visible surface within the floor contact tolerance.
+		VERTEX += NORMAL * clamp(shift,-.022,.022);
 	} else {
 		df_finish = df_lookup(df_instance_id(INSTANCE_CUSTOM.xy));
+		if (int(face.y) == DRESSED) {
+			face.z *= CUSTOM0.r / .62;
+		}
 		if (face.x == 15.0 && face.y == 15.0 && df_finish.w < 0.0) {
 			wood_paint = tree_paint[int(face.w) & 127];
 			face.w = 0.0;
@@ -177,7 +197,6 @@ void vertex() {
 	COLOR = style_factors;
 }
 
-uniform sampler2D fort_sun_filter : filter_nearest, repeat_disable;
 
 varying vec3 sun_path;
 
@@ -188,21 +207,35 @@ void fragment() {
 		if ((lod_coverage>=0.) == (rank>=abs(lod_coverage))) { discard; }
 	}
 	sun_path = fort_optics ? textureLod(fort_sun_filter,SCREEN_UV,0.).rgb : vec3(1.);
+	vec3 pos = (MODEL_MATRIX * vec4(rest_position,1.)).xyz;
 	vec4 style_factors = COLOR;
-	vec3 n = normalize(norm);
+	vec3 projection_normal = normalize(norm);
+	vec3 n = projection_normal;
 	// Material 15 is bark on both the horizontal and vertical wood surfaces.
 	float wood = continuous ? specials.x : float(wood_paint.a > .5);
 	vec4 paint = wood_paint / max(wood,.0001);
 	vec2 stone_weights = continuous ? specials.yz : vec2(0.0);
 	float detail = clamp(wood + stone_weights.x + stone_weights.y,0.0,1.0);
+	// Differentiate before adding the world origin, then project the
+	// same pixel footprint onto each texture plane.
+	vec3 dx = mat3(INV_VIEW_MATRIX)*dFdx(VERTEX);
+	vec3 dy = mat3(INV_VIEW_MATRIX)*dFdy(VERTEX);
 	if (continuous && visual_displacement) {
-		vec3 displaced = (INV_VIEW_MATRIX * vec4(VERTEX,1.0)).xyz;
-		vec3 geom = cross(dFdx(displaced),dFdy(displaced));
-		if (dot(geom,geom)>1e-16) { n = normalize(n + normalize(geom)*sign(dot(n,geom))*.45*(1.0-detail)); }
+		vec3 geom = cross(dx,dy);
+		// Differentiate in the original 16-tile block before translating
+		// into the world. A nearby pixel can span only a few world ULPs.
+		dx = mat3(MODEL_MATRIX)*dFdx(rest_position);
+		dy = mat3(MODEL_MATRIX)*dFdy(rest_position);
+		vec3 rest = cross(dx,dy);
+		if (min(dot(geom,geom),dot(rest,rest))>1e-16) {
+			n = normalize(n + (normalize(geom)-normalize(rest))*sign(dot(n,geom))*(1.-detail));
+		}
 	}
 	// Quantized normals on a 45-degree ramp can land just below the tie.
 	// Keep the tread material on every orientation of the same slope.
 	bool top = abs(n.y) + (continuous ? 0.0 : .0001) >= max(abs(n.x),abs(n.z));
+	bool cover_face = !continuous && has_cover(int(round(face.x)),int(round(face.y)));
+	bool use_cap = top && !(cover_face && n.y < 0.0);
 	vec3 c = vec3(0.0);
 	vec3 mapped = vec3(0.0);
 	
@@ -210,11 +243,8 @@ void fragment() {
 	float occ = 0.0;
 	float metal = 0.0;
 	float spec = 0.0;
+	vec3 glow = vec3(0.);
 	vec2 uv = pos.xz;
-	// At a fork the dominant plane changes continuously. Use the world-space
-	// derivatives for each projection so a turn never crosses a UV seam.
-	vec3 dx = dFdx(pos);
-	vec3 dy = dFdy(pos);
 	float footprint = max(length(dx),length(dy));
 	float far_mix = multiscale && continuous ? smoothstep(.024,.11,footprint) : 0.0;
 	if (detail > .0001) {
@@ -273,10 +303,10 @@ void fragment() {
 		}
 	}
 	for (int axis = 0; axis < 2; axis++) {
-		bool side = axis == 1;
+		bool side = axis == 1 && !underside(projection_normal);
 		vec3 u = side && abs(n.x)>abs(n.z) ? vec3(0,0,1) : vec3(1,0,0);
 		vec3 v = side ? vec3(0,-1,0) : vec3(0,0,1);
-		int remaining = continuous ? int(active_layers[axis]) : (top != side ? (1 << int(round(face[axis]))) : 0);
+		int remaining = continuous ? int(active_layers[axis]) : (use_cap == (axis == 0) ? (1 << int(round(face[axis]))) : 0);
 		int slot = axis*9;
 		while (remaining != 0) {
 			int bit = remaining & -remaining;
@@ -286,15 +316,18 @@ void fragment() {
 			slot++;
 			if (w <= .0001) { continue; }
 			if (layer == 15 && (continuous || wood > .5)) { continue; }
+			if (continuous && n.y < -.5 && (layer == 20 || layer == 21)) {
+				layer = 0;
+			}
 			vec3 tangent = u;
 			bool building = layer >= 11;
-			float scale = building ? 1.6 : .92;
+			float scale = surfaces[layer].y;
 			vec2 coord = vec2(dot(pos,tangent), dot(pos,v)) * scale;
 			vec2 duv = vec2(dot(dx,tangent),dot(dx,v))*scale;
 			vec2 dvv = vec2(dot(dy,tangent),dot(dy,v))*scale;
 			float fade = building ? 0.0 : far_mix;
-			if (side && multiscale && continuous && !building) {
-				tangent = abs(n.x)>abs(n.z) ? vec3(0,0,sign(n.x)) : vec3(-sign(n.z),0,0);
+			if (side && continuous) {
+				tangent = abs(projection_normal.x)>abs(projection_normal.z) ? vec3(0,0,sign(projection_normal.x)) : vec3(-sign(projection_normal.z),0,0);
 				coord.x = dot(pos,tangent)*scale;
 				duv.x = dot(dx,tangent)*scale;
 				dvv.x = dot(dy,tangent)*scale;
@@ -307,7 +340,7 @@ void fragment() {
 				float ratio = min(abs(n.x),abs(n.z))/max(.0001,max(abs(n.x),abs(n.z)));
 				float blend = .5*smoothstep(.32,1.0,ratio);
 				if (blend > .001) {
-					vec3 alt = abs(n.x)>abs(n.z) ? vec3(-sign(n.z),0,0) : vec3(0,0,sign(n.x));
+					vec3 alt = abs(projection_normal.x)>abs(projection_normal.z) ? vec3(-sign(projection_normal.z),0,0) : vec3(0,0,sign(projection_normal.x));
 					SampleSet t = terrain_set(layer,vec2(dot(pos,alt)*scale,coord.y),
 						vec2(dot(dx,alt)*scale,duv.y),vec2(dot(dy,alt)*scale,dvv.y),fade);
 					base = mix(base,t.base,blend);
@@ -323,21 +356,32 @@ void fragment() {
 				vec2 du = dx.xz * .76;
 				vec2 dv = dy.xz * .76;
 				SampleSet litter = sample_set(4,fine,du,dv);
-				base = mix(base, litter.base, .37*(1.0-far_mix));
-				rg = mix(rg, litter.rg, .48*(1.0-far_mix));
+				float grass = textureGrad(grass_height,vec3(coord,float(layer==4)),duv,dvv).r;
+				float leaves = textureGrad(grass_height,vec3(fine,1.),du,dv).r;
+				float fill = clamp(.37+.55*(leaves-grass),.08,.72)*(1.-far_mix);
+				base = mix(base,litter.base,fill);
+				rg = mix(rg,litter.rg,fill);
+				s.rough = mix(s.rough,litter.rough,fill);
+				s.occ = mix(s.occ,litter.occ,fill);
 			}
 			c += w * base;
 			mapped += w * normal_layer(n,tangent,v,rg);
 			rough += w * s.rough;
 			occ += w * s.occ;
-			metal += w * float(layer == 17 || layer == 18)*.96;
-			spec += w * .5;
+			if (layer==17 || layer==18) {
+				metal += w*textureGrad(metal_mask,vec3(coord,float(layer-17)),duv,dvv).r;
+			} else {
+				metal += w*surfaces[layer].z;
+			}
+			if (layer==6) { glow += w*textureGrad(ice_glow,coord,duv,dvv).rgb; }
+			if (layer==19) { glow += w*textureGrad(mineral_glow,coord,duv,dvv).rgb; }
+			spec += w * surfaces[layer].w;
 		}
 	}
 	NORMAL = normalize(mat3(VIEW_MATRIX)*mapped);
 	METALLIC = metal;
 	SPECULAR = spec;
-	EMISSION = vec3(0.);
+	EMISSION = glow;
 	ROUGHNESS = rough;
 	int edges = continuous ? 0 : (int(round(face.w)) >> 4) & 15;
 	float material_occ = occ;
@@ -354,7 +398,7 @@ void fragment() {
 		occ *= 0.52+0.48*smoothstep(0.0,0.67,dist);
 	}
 	float coverage = continuous ? style_factors.w : float(df_finish.w >= 0.0);
-	if (!continuous && top && has_cover(int(round(face.x)),int(round(face.y)))) { coverage = 0.0; }
+	if (cover_face && use_cap) { coverage = 0.0; }
 	float host = continuous ? specials.w : float(df_rock(int(round(df_finish.w)))) * coverage;
 	float body = df_body(df_srgb(c), material_occ, length(mapped-n));
 	float rock_mask = clamp(host,0.0,1.0)*body;
@@ -455,24 +499,35 @@ void fragment() {
 		float polished = smoothstep(1.35,1.95,UV.x);
 		float hewn = smoothstep(.2,.9,UV.x)*(1.0-polished);
 		float wall = 1.0-smoothstep(.26,.85,abs(n.y));
-		vec3 tangent = abs(n.z) > abs(n.x) ? vec3(1,0,0) : vec3(0,0,1);
+		// Keep tool strokes in world space across block and storey boundaries.
+		vec3 tangent = top ? vec3(.8,0,.6) : (abs(projection_normal.z) > abs(projection_normal.x) ? vec3(1,0,0) : vec3(0,0,1));
+		vec3 across = top ? vec3(-.6,0,.8) : vec3(0,1,0);
 		float run = dot(pos,tangent);
 		float ledge = pos.y + .029*sin(2.4*run+.35*sin(pos.y*4.1));
 		float rock = rock_mask*wall*(1.0-hewn)*(1.0-polished);
 		float bedding = sin(ledge*38.0+.9*sin(ledge*7.0));
 		c *= 1.0+rock*(.062*bedding+.048*cos(ledge*9.4))*(1.0-far_mix);
-		float phase = run*142.0+pos.y*39.0+.81*sin(run*7.3+floor(pos.y*8.0));
-		float stroke = hewn * (1.0-smoothstep(.005,.025,footprint));
-		float score = pow(.5+.5*cos(phase),5.0);
-		c *= 1.0-stroke*.16*score;
-		NORMAL = normalize(NORMAL+mat3(VIEW_MATRIX)*tangent*(stroke*.19*score*sin(phase)));
+		float dressed = hewn+polished;
+		float near_cut = 1.-smoothstep(.007,.036,footprint);
+		if (dressed*near_cut > .001) {
+			float ceiling = smoothstep(.42,.91,-n.y);
+			float strength = near_cut*(hewn*(.64+.34*wall+.51*ceiling)+.19*polished);
+			vec3 cut_normal = mat3(INV_VIEW_MATRIX)*NORMAL;
+			tool_cut(pos,tangent,across,ceiling,strength,c,cut_normal,ROUGHNESS,occ);
+			NORMAL = normalize(mat3(VIEW_MATRIX)*cut_normal);
+		}
+		// The smooth transition from a floor to a wall darkens the root
+		// of the cut without drawing a separate strip of geometry.
+		float cove = 4.*wall*(1.-wall)*dressed;
+		occ *= 1.-.27*cove;
+		c *= 1.-.10*cove;
 		float damp = UV.y * (1.0-smoothstep(.03,.38,abs(pos.y-round(pos.y))));
 		c *= 1.0-.28*damp;
 		ROUGHNESS = mix(ROUGHNESS,.32,polished*.74);
-		ROUGHNESS = mix(ROUGHNESS,.12,damp*.84);
+		// The water interface supplies the specular reflection. The wet
+		// bed beneath it retains the texture's own microfacet variation.
+		ROUGHNESS *= 1.-.24*damp;
 	}
-	vec3 dn = fwidth(NORMAL);
-	ROUGHNESS = min(.99,sqrt(ROUGHNESS*ROUGHNESS + min(.13,.12*dot(dn,dn))));
 	float weather_sky;
 	vec4 light_field = sample_probes(pos,n,clamp(wood,0.0,1.0),weather_sky);
 	float dry = ROUGHNESS;
@@ -500,11 +555,12 @@ void fragment() {
 		c = mix(c,vec3(dot(c,vec3(.21,.72,.07))),.48)*(.79+.13*score+.15*smoothstep(.0,.022,inset));
 		ROUGHNESS = .88;
 	}
+	ROUGHNESS = df_filtered_roughness(ROUGHNESS,NORMAL);
 	AO = occ;
 	IRRADIANCE = surface_diffuse(SCREEN_UV,fortress_ambient(light_field,n,ambient_scale));
 	RADIANCE = surface_gloss(SCREEN_UV,room_reflection(pos,normalize(mat3(INV_VIEW_MATRIX)*NORMAL),CAMERA_POSITION_WORLD,ROUGHNESS,light_field));
 	ALBEDO = c;
-	EMISSION += local_direct(SCREEN_UV,ALBEDO,METALLIC,SPECULAR,dot(NORMAL,VIEW));
+	EMISSION += local_direct(SCREEN_UV,ALBEDO,METALLIC,SPECULAR);
 }
 
 #include "res://shaders/fortress_light.gdshaderinc"

@@ -51,7 +51,7 @@ var entries := {}
 var calibrated := true
 var revision := 0
 var bound := []
-var image := Image.create_empty(64, 64, false, Image.FORMAT_RGBA8)
+var image := Image.create_empty(64, 128, false, Image.FORMAT_RGBA8)
 var texture: ImageTexture
 
 
@@ -81,8 +81,24 @@ func set_calibrated(enabled: bool) -> void:
 	revision += 1
 
 
+# Lower half of the palette holds linear roughness, metallic fraction
+# and the joinery texture layer for both raster and ray hits.
+const ROUGH := [.76,.61,.32,.18,.88,.52,.91,.91,.46,.76,.24,.36,.91,.76,.76]
+const LAYER := [25,23,28,25,26,27,25,25,25,25,25,25,25,25,25]
+
+
+static func metal(family: int) -> float:
+	return .81 if family==Family.METAL else (.24 if family==Family.ORE else 0.)
+
+
+static func diffuse(row: Dictionary, craft := 0) -> Vector3:
+	var rgb: Color = row.color
+	return Vector3(pow(rgb.r,2.2),pow(rgb.g,2.2),pow(rgb.b,2.2))*(1.-metal(row.family))*(1.-.16*((craft>>3)/3.))
+
+
 func paint(row: Dictionary) -> void:
 	image.set_pixel(row.id & 63, row.id >> 6, Color(row.color, row.family / 255.0))
+	image.set_pixel(row.id & 63, 64+(row.id >> 6),Color(ROUGH[row.family],metal(row.family),LAYER[row.family]/255.))
 
 
 func clear() -> void:

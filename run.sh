@@ -15,7 +15,14 @@ build_helper() {
   done
 }
 build_helper .local/reader native/reader.cpp -lcrypto
-build_helper .local/bin/voxel native/voxel.cpp
+world_mode=false
+for arg in "$@"; do
+  if [[ "${arg##*/}" == world.gd || ( "${1:-}" == -BuildOnly && "${2:-}" == world ) ]]; then
+    world_mode=true
+    build_helper .local/bin/voxel native/voxel.cpp
+    break
+  fi
+done
 if [[ ! -s .local/bin/gdextension_interface.h || "$(command -v "${GODOT:-godot}")" -nt .local/bin/gdextension_interface.h ]]; then
   (cd .local/bin && "${GODOT:-godot}" --headless --dump-gdextension-interface --quiet)
 fi
@@ -34,6 +41,8 @@ for name in fortress_rays fortress_optics fortress_depth scatter history; do
     break
   fi
 done
-"${PYTHON:-python3}" tools/fortress_assets.py
+if [[ "$world_mode" == false ]]; then
+  "${PYTHON:-python3}" tools/fortress_assets.py
+fi
 if [[ "${1:-}" == "-BuildOnly" ]]; then exit 0; fi
 exec "${GODOT:-godot}" --path "$PWD" "$@"

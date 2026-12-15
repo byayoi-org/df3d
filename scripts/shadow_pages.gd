@@ -48,8 +48,6 @@ func track(bounds: AABB, delta: int) -> void:
 
 
 func intersects_missing(p: Vector3, radius: float) -> bool:
-	if excluded:
-		return true
 	for cell: Vector3i in missing:
 		var center := Vector3(cell.x*4+2,cell.y+.5,cell.z*4+2)
 		var delta := ((p-center).abs()-Vector3(2,.5,2)).max(Vector3.ZERO)
@@ -58,9 +56,11 @@ func intersects_missing(p: Vector3, radius: float) -> bool:
 	return false
 
 
-func commit(rows: Array, pool: Dictionary, clipped: bool) -> void:
-	excluded = clipped
+func commit(rows: Array, pool: Dictionary, clipped: Array) -> void:
+	excluded = not clipped.is_empty()
 	missing.clear()
+	for bounds: AABB in clipped:
+		track(bounds,1)
 	var current := {}
 	for row in rows:
 		if not pool.has(row[0].key):
@@ -156,4 +156,3 @@ func prepare(data: PackedFloat32Array, reset: bool) -> void:
 			ready = true
 	prior_sun = sun
 	changed_cells.clear()
-	data[89*4+3] = float(not excluded)

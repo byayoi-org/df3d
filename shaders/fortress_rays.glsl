@@ -5,10 +5,23 @@
 #extension GL_EXT_buffer_reference_uvec2 : require
 
 layout(local_size_x=8,local_size_y=8,local_size_z=1) in;
-layout(buffer_reference,std430,buffer_reference_align=4) readonly buffer Vertices { float xyz[]; };
+// Packed XYZ positions, then material words at ObjectData.material.w (zero if absent).
+layout(buffer_reference,std430,buffer_reference_align=4) readonly buffer Vertices { uint words[]; };
 layout(buffer_reference,std430,buffer_reference_align=4) readonly buffer Indices { uint index[]; };
-struct ObjectData { uvec4 pointers; uvec4 material; };
-struct Sample { vec4 position; vec4 normal; vec4 color; uvec4 identity; };
+struct ObjectData { uvec4 pointers; uvec4 material; vec4 custom; };
+struct Contact {
+	vec4 point; // world receiver and linear eye depth
+	vec4 plane; // geometric normal, visibility
+	uvec4 state; // stable emitter, last sample, confidence (0 = unobserved), current lamp index
+};
+struct Sample {
+	vec4 position; // receiver, scene coverage
+	vec4 normal; // plane and roughness. Negative for water/glass, 1 for matte surfaces
+	vec4 color; // premultiplied ray history, including observed misses
+	vec4 display; // spatial reconstruction and room fill, never fed back
+	uvec4 identity; // hit, distance, scene stamp (0 if unobserved), frame and flags
+	Contact contact;
+};
 struct Probe { vec4 point; vec4 energy[6]; vec4 moments[6]; };
 layout(set=0,binding=0) uniform accelerationStructureEXT scene;
 layout(set=0,binding=1,std430) readonly buffer Instances { ObjectData objects[]; };
@@ -28,16 +41,17 @@ layout(set=0,binding=8,std430) readonly buffer Lighting {
 	vec4 old_eye;
 	vec4 old_axes[3];
 	vec4 limits;
-	vec4 changed_min;
+	vec4 updates; // near probe block in world space, any surface edits
 	vec4 climate; // cloud height, coverage, exchange phase, active fine bricks
 	vec4 air_origin;
 	vec4 shadow_keys[16]; // 12 lamp remaps and 4 world-aligned solar cascades
-	vec4 swatches[32];
+	vec4 material_maps[32]; // array slot, repeats, metallic, dielectric reflectance
 	vec4 missing[12];
 	mat4 inverse_clip;
 	mat4 clip;
 	mat4 previous_clip;
-	vec4 edits[64];
+	vec4 edits[576]; // world edits, moving blockers, geometry refreshes
+	vec4 tree_paint[128];
 } world;
 layout(set=0,binding=9,std430) buffer Stats { uint counts[8]; uint requests[8]; };
 layout(set=0,binding=10,std430) buffer Samples { Sample samples[]; };
@@ -58,18 +72,22 @@ layout(set=0,binding=19) uniform sampler2D hierarchy;
 layout(set=0,binding=20,rgba16f) writeonly uniform image2D beam;
 layout(set=0,binding=21,rgba16f) writeonly uniform image2D contacts;
 
-layout(set=0,binding=22) uniform sampler2DArray pigment_tail;
-layout(set=0,binding=23) uniform sampler2DArray finish_tail;
+layout(set=0,binding=22) uniform sampler2DArray pigment_map;
+layout(set=0,binding=23) uniform sampler2DArray finish_map;
 
+const int PAGE=256*176;
 struct SecondaryRay { vec4 start; vec4 axis; vec4 energy; };
 layout(set=0,binding=24,std430) buffer Work {
     uint visibility_count;
     uint bucket_count[4];
     uint prefix[5];
     uint reserved[6];
+    uint pending_count[256];
+    uvec2 pending_jobs[256];
     vec4 primary[12288];
-    SecondaryRay pending[8192];
-    uint tiles_by_gloss[4*256*176];
+    SecondaryRay pending[12288];
+    uint tiles_by_gloss[4*PAGE];
+    uvec2 gloss_start[PAGE/64+1];
 } work;
 layout(set=0,binding=25,std430) buffer Dispatch { uvec4 dimensions[2]; };
 layout(set=0,binding=26) uniform sampler2D cloud_map;
@@ -77,11 +95,18 @@ layout(set=0,binding=27) uniform sampler2D interfaces;
 layout(set=0,binding=28,rgba16f) uniform image2D interface_gloss;
 layout(set=0,binding=29) uniform sampler2D events;
 layout(set=0,binding=30) uniform sampler2D bricks;
+layout(set=0,binding=31) uniform sampler2DArray large_pigment_map;
+layout(set=0,binding=32) uniform sampler2DArray large_finish_map;
+layout(set=0,binding=33) uniform sampler2DArray metal_mask;
+layout(set=0,binding=34) uniform sampler2D ice_glow;
+layout(set=0,binding=35) uniform sampler2D mineral_glow;
 
 layout(push_constant,std430) uniform Params {
 	vec4 eye; // camera origin and frame
-	vec4 right_axis; vec4 up_axis; vec4 back_axis;
-	vec4 projection; // tan half FOV, near & far
+	vec3 right_axis; float near_clip;
+	vec3 up_axis; float far_clip;
+	vec4 back_axis;
+	int near_cursor; int coarse_cursor; int probe_rays; int contact_cursor;
 	ivec4 grid; // sample width, height, stage, world invalidation stamp
 	ivec4 cache; // staging slot, face, published slot, history allowed
 	ivec4 quota; // GI, secondary, gloss, contacts
@@ -89,7 +114,6 @@ layout(push_constant,std430) uniform Params {
 
 const uint GI=0u, SECONDARY=1u, REFLECTION=2u, CONTACT=3u, ROOM=4u, MEDIUM=5u, SHADOW=7u;
 const float PI=3.14159265;
-const int PAGE=256*176;
 
 const ivec3 EXTENT=ivec3(64,3,64);
 
@@ -100,15 +124,35 @@ uint scramble(uint x) {
 }
 
 bool valid(ivec3 c) { return all(greaterThanEqual(c,ivec3(0))) && all(lessThan(c,EXTENT)); }
-bool dirty(vec3 p) {
-	for (int i=0;i<int(world.changed_min.w);++i)
-		if (all(greaterThanEqual(p,world.edits[2*i].xyz)) && all(lessThanEqual(p,world.edits[2*i+1].xyz))) return true;
-	return false;
+bool edited(vec3 p,int layer) {
+	if (world.updates.w==0.) return false;
+	ivec3 c=ivec3(floor(p-world.origin.xyz));
+	if (!valid(c)) return false;
+	int bits=int(world.edits[layer*192+c.y*64+c.z][c.x>>4]);
+	return (bits&(1<<(c.x&15)))!=0;
 }
+bool dirty(vec3 p) { return edited(p,0); }
 ivec2 at(ivec3 c) { return ivec2(c.x,c.z+64*c.y); }
 bool missing_geometry(ivec3 c) {
 	int line=c.y*16+c.z/4;
 	return (int(world.missing[line/4][line%4])&(1<<(c.x/4)))!=0;
+}
+// Smoothly reduce the weight of ray hits approaching an incomplete
+// 4x4 block. The material can still use its local room reflection.
+float scene_confidence(vec3 p) {
+	vec3 q=p-world.origin.xyz;
+	ivec3 c=ivec3(floor(q));
+	if (!valid(c) || missing_geometry(c)) return 0.;
+	float confidence=1.;
+	ivec2 base=(c.xz/4)*4;
+	for (int i=0;i<4;++i) {
+		ivec2 d=ivec2(i==0?4:i==1?-4:0,i==2?4:i==3?-4:0);
+		ivec3 other=c+ivec3(d.x,0,d.y);
+		if (!valid(other) || !missing_geometry(other)) continue;
+		vec2 delta=abs(q.xz-vec2(base+d)-2.)-2.;
+		confidence=min(confidence,smoothstep(0.,1.25,max(delta.x,delta.y)));
+	}
+	return confidence;
 }
 int opening(ivec3 c) { return int(round(texelFetch(links,at(c),0).r*255.)); }
 bool open_cell(vec3 p) {
@@ -141,7 +185,7 @@ float extinction(ivec3 cell,vec3 p) {
 
 // Clip to observed voxels, including holes in partially resident pages.
 // -1 indicates an unresolved boundary, 0 a blocker, 1 an open ray.
-int clip_ray(vec3 p,vec3 dir,float distance,bool solar,out vec3 filter_color) {
+int clip_ray(vec3 p,vec3 dir,float distance,bool solar,bool require_geometry,out vec3 filter_color) {
 	filter_color=vec3(1.);
 	vec3 rel=p-world.origin.xyz;
 	ivec3 cell=ivec3(floor(rel));
@@ -155,8 +199,8 @@ int clip_ray(vec3 p,vec3 dir,float distance,bool solar,out vec3 filter_color) {
 	float optical=0.;
 	float previous=0.;
 	for (int i=0;i<20;i++) {
-		if (missing_geometry(cell)) return -1;
-		if ((mask&128)!=0 && world.limits.w>.5) {
+		if (require_geometry && missing_geometry(cell)) return -1;
+		if ((mask&128)!=0) {
 			ivec2 base=cell.xz&ivec2(~3);
 			ivec2 air_min=base+ivec2(world.origin.xz-world.air_origin.xz);
 			// Do not skip optical integration in an active air brick.
@@ -223,71 +267,149 @@ int clip_ray(vec3 p,vec3 dir,float distance,bool solar,out vec3 filter_color) {
 }
 
 int clip_path(vec3 p,vec3 dir,float distance,out vec3 filter_color) {
-	return clip_ray(p,dir,distance,false,filter_color);
+	return clip_ray(p,dir,distance,false,true,filter_color);
 }
 
 struct Hit {
 	float t; vec3 n; vec3 base; uint id; uint flags;
 	float metal; float rough; float emission;
+	vec3 glow;
 };
 vec3 vertex(Vertices data,uint i) {
 	uint j=i*3u;
-	return vec3(data.xyz[j],data.xyz[j+1u],data.xyz[j+2u]);
+	return uintBitsToFloat(uvec3(data.words[j],data.words[j+1u],data.words[j+2u]));
 }
 
-const uint PAINTED=32u,FINISH=256u,UNIFORM_FINISH=2048u,STONE=4096u;
+const uint PAINTED=32u, BRUSH=64u, FOLIAGE=256u;
 
-// The same periodic low-frequency pages as rasterization, shared by
+struct Finish {
+	vec3 base;
+	float metal;
+	float rough;
+	float occlusion;
+	vec3 glow;
+};
+
+// The same complete mip chains as rasterization, shared by
 // every BLAS. A widening reflection cone increases the sampling footprint.
-vec4 recipe(uint id,vec2 uv,float cone) {
-	float frequency=id>=11u?1.6:.92;
-	vec3 coord=vec3(fract(uv*frequency),float(id));
-	float lod=clamp(log2(max(1.,cone*frequency*128.)),0.,7.);
-	vec3 base=textureLod(pigment_tail,coord,lod).rgb;
-	vec2 finish=textureLod(finish_tail,coord,lod).rg;
-	return vec4(base*finish.g,finish.r);
+Finish recipe(uint id,vec2 uv,float cone) {
+	vec4 layer=world.material_maps[id];
+	bool large=layer.x<0.;
+	vec3 coord=vec3(uv*layer.y,large?-1.-layer.x:layer.x);
+	float lod=log2(max(1.,cone*layer.y*(large?2048.:1024.)));
+	vec3 base=large?textureLod(large_pigment_map,coord,lod).rgb:textureLod(pigment_map,coord,lod).rgb;
+	if (id==25u) base*=vec3(.44,.40,.35);
+	vec2 finish=large?textureLod(large_finish_map,coord,lod).rg:textureLod(finish_map,coord,lod).rg;
+	float metal=layer.z;
+	if (id==17u || id==18u) metal=textureLod(metal_mask,vec3(coord.xy,float(id-17u)),lod).r;
+	vec3 glow=vec3(0.);
+	if (id==6u) glow=textureLod(ice_glow,coord.xy,lod).rgb;
+	if (id==19u) glow=textureLod(mineral_glow,coord.xy,lod).rgb;
+	return Finish(base,metal,finish.r,finish.g,glow);
+}
+
+// Match the pigment and finish response in voxel.gdshader. Preserve the
+// texel variation when applying a DF swatch, including in polished stone.
+Finish terrain_finish(uint cap,uint side,uint id,float top,vec2 wall,vec2 plan,vec3 n,float cone) {
+	bool cover=(cap>=2u && cap<=5u) || (cap==1u && (side==0u || side==9u));
+	if (cover && n.y<0.) top=0.;
+	if (-n.y>=max(abs(n.x),abs(n.z))) wall=plan;
+	Finish s;
+	if (top<=0.) s=recipe(side,wall,cone);
+	else if (top>=1.) s=recipe(cap,plan,cone);
+	else {
+		Finish a=recipe(side,wall,cone), b=recipe(cap,plan,cone);
+		s=Finish(mix(a.base,b.base,top),mix(a.metal,b.metal,top),
+			mix(a.rough,b.rough,top),mix(a.occlusion,b.occlusion,top),mix(a.glow,b.glow,top));
+	}
+	float coverage=cover?1.-top:1.;
+	if (id!=0u && coverage>0.) {
+		ivec2 index=ivec2(id&63u,id>>6u);
+		vec4 paint=texelFetch(palette,index,0);
+		vec2 params_mat=texelFetch(palette,index+ivec2(0,64),0).rg;
+		int family=int(round(paint.a*255.));
+		bool stone=(family>=9 && family<=11) || family==13 || family==14;
+		vec3 raw=pow(s.base,vec3(1./2.2));
+		float value=dot(raw,vec3(.3,.59,.11));
+		float scale=clamp(.08+1.90*value,.12,1.38);
+		float peak=max(paint.r,max(paint.g,paint.b))*scale;
+		vec3 tint=paint.rgb*scale/(1.+max(peak-.67,0.)*.82);
+		float painted=coverage;
+		if (stone) {
+			painted*=smoothstep(.42,.92,s.occlusion)*smoothstep(.11,.31,value);
+			tint+=(raw-value)*.34;
+		}
+		s.base=mix(s.base,pow(max(tint,vec3(0.)),vec3(2.2)),painted);
+		s.rough=mix(s.rough,clamp(params_mat.x+(stone?.81:.31)*(s.rough-.75)+.031,.13,.98),painted);
+		s.metal=mix(s.metal,params_mat.y,coverage);
+	}
+	s.base*=s.occlusion;
+	return s;
+}
+
+// Both instanced branches and continuous trunks store a species slot
+// in place of the DF mineral index. Match the raster bark and cap tint.
+void wood_finish(uint slot,vec3 n,inout Finish s) {
+	vec4 paint=world.tree_paint[slot&127u];
+	vec3 bark=pow(s.base/max(.01,s.occlusion),vec3(1./2.2));
+	float value=dot(bark,vec3(.3,.59,.11));
+	vec3 tone=mix(paint.rgb*clamp(.16+value*2.2,.23,1.57),bark,.15);
+	if (paint.a>1.5) {
+		float cap=smoothstep(2.,3.,paint.a);
+		tone=mix(paint.rgb,vec3(.97,.79,.6),cap*smoothstep(0.,.78,-n.y)*.72);
+		s.rough=.69-cap*.16;
+	}
+	s.base=pow(tone,vec3(2.2))*s.occlusion;
+}
+
+// Instanced walls, floors, trim and stairs carry their layer pair and
+// palette index in INSTANCE_CUSTOM. They have no per-vertex lookup table.
+void brush_material(vec4 custom,vec3 p,float cone,inout Hit hit) {
+	uvec2 layers=uvec2(custom.xy);
+	uint cap=layers.x&31u,side=layers.y&31u;
+	uint id=(layers.x>>5u)|((layers.y>>5u)<<6u);
+	vec3 axis=abs(hit.n);
+	float top=float(axis.y+.0001>=max(axis.x,axis.z));
+	vec2 wall=vec2(axis.x>axis.z?p.z:p.x,-p.y);
+	Finish s=terrain_finish(cap,side,id,top,wall,p.xz,hit.n,cone);
+	if (cap==15u && side==15u && id==0u) wood_finish(uint(custom.w),hit.n,s);
+	hit.base=s.base*custom.z;
+	hit.glow=s.glow;
+	hit.metal=s.metal;
+	hit.rough=s.rough;
 }
 
 // Decode exactly the three continuous brush IDs and interpolation
 // weights written by the voxel generator for each corner. The top and
 // side may carry different rock, soil, grass and DF material channels.
 void voxel_material(ObjectData row,uint primitive,vec2 bary,vec3 p,float cone,inout Hit hit) {
-	Indices data=Indices(row.pointers.zw);
+	Vertices data=Vertices(row.pointers.xy);
+	Indices indices=Indices(row.pointers.zw);
 	vec3 mix_corner=vec3(1.-bary.x-bary.y,bary);
 	float top=smoothstep(.36,.94,abs(hit.n.y));
 	vec3 base=vec3(0.);
 	vec2 finish=vec2(0.);
 	for (uint v=0u;v<3u;v++) {
-		uint offset=row.material.w+4u*data.index[primitive*3u+v];
-		uint factors=uint(uintBitsToFloat(data.index[offset+3u]));
+		uint offset=row.material.w+4u*indices.index[primitive*3u+v];
+		uint factors=uint(uintBitsToFloat(data.words[offset+3u]));
 		vec2 other=vec2(factors&255u,(factors>>8u)&255u)/256.;
 		vec3 weights=mix_corner[v]*vec3(1.-other.x-other.y,other);
 		for (uint k=0u;k<3u;k++) {
 			if (weights[k]<=0.) continue;
-			uint key=uint(uintBitsToFloat(data.index[offset+k]));
+			uint key=uint(uintBitsToFloat(data.words[offset+k]));
 			uint cap=key&31u, side=(key>>5u)&31u;
-			vec4 a=world.swatches[cap],b=world.swatches[side];
-			vec2 wall=vec2(abs(hit.n.x)>abs(hit.n.z)?p.z:p.x,-p.y);
-			if (side<11u) wall.x*=abs(hit.n.x)>abs(hit.n.z)?sign(hit.n.x):-sign(hit.n.z);
-			vec4 surface=mix(recipe(side,wall,cone),recipe(cap,p.xz,cone),top);
-			vec3 rgb=surface.rgb;
-			vec2 ar=vec2(uint(a.w)>>8u,uint(a.w)&255u)/255.;
-			vec2 br=vec2(uint(b.w)>>8u,uint(b.w)&255u)/255.;
-			vec2 mr=mix(br,ar,top);
-			mr.y=surface.a;
-			if ((key&(1u<<23u))!=0u) {
-				uint id=((key>>10u)&255u)|(((key>>19u)&15u)<<8u);
-				vec4 pigment=texelFetch(palette,ivec2(id&63u,id>>6u),0);
-				int family=int(round(pigment.a*255.));
-				bool cover=(cap>=2u && cap<=5u) || (cap==1u && (side==0u || side==9u));
-				float weight=cover?1.-top:1.;
-				float rough=family==1?.61:(family==2?.32:(family==10?.24:(family==11?.36:.76)));
-				float metal=family==2?.81:(family==8?.24:0.);
-				rgb=mix(rgb,pow(pigment.rgb,vec3(2.2))*clamp(dot(rgb,vec3(.21,.72,.07))*3.+.51,.57,1.52),weight);
-				mr=mix(mr,vec2(metal,rough),weight);
+			if (hit.n.y<-.5) {
+				if (cap==20u || cap==21u) cap=0u;
+				if (side==20u || side==21u) side=0u;
 			}
-			base+=rgb*weights[k];
-			finish+=mr*weights[k];
+			vec2 wall=vec2(abs(hit.n.x)>abs(hit.n.z)?p.z:p.x,-p.y);
+			if (side!=15u) wall.x*=abs(hit.n.x)>abs(hit.n.z)?sign(hit.n.x):-sign(hit.n.z);
+			uint id=(key&(1u<<23u))!=0u?((key>>10u)&255u)|(((key>>19u)&15u)<<8u):0u;
+			Finish s=terrain_finish(cap,side,id,top,wall,p.xz,hit.n,cone);
+			if (cap==15u && side==15u && (key&(1u<<23u))==0u) wood_finish(key>>10u,hit.n,s);
+			base+=s.base*weights[k];
+			hit.glow+=s.glow*weights[k];
+			finish+=vec2(s.metal,s.rough)*weights[k];
 		}
 	}
 	hit.base=base;
@@ -302,36 +424,96 @@ void resolve_material(ObjectData row,uint primitive,vec2 bary,vec3 p,float cone,
 	hit.flags=row.material.y;
 	hit.metal=(hit.flags&4u)!=0u?.81:0.;
 	hit.rough=hit.metal>0.?.32:.72;
+	if ((hit.flags&BRUSH)!=0u) {
+		brush_material(row.custom,p,cone,hit);
+		return;
+	}
 	if (row.material.w==0u) return;
-	Indices data=Indices(row.pointers.zw);
+	Vertices data=Vertices(row.pointers.xy);
 	if ((hit.flags&1u)!=0u) {
 		voxel_material(row,primitive,bary,p,cone,hit);
+	} else if ((hit.flags&FOLIAGE)!=0u) {
+		Indices indices=Indices(row.pointers.zw);
+		vec3 weights=vec3(1.-bary.x-bary.y,bary);
+		vec4 paint=vec4(0.);
+		for (uint j=0u;j<3u;j++) {
+			uint offset=row.material.w+indices.index[primitive*3u+j];
+			paint+=weights[j]*unpackUnorm4x8(data.words[offset]);
+		}
+		float green=step(.2,paint.a)*(1.-step(.84,paint.a));
+		float warm=row.custom.y*.01;
+		paint.rgb*=mix(vec3(1.),vec3(.86+.28*warm,1.,1.12-.29*warm),green);
+		hit.base=pow(max(paint.rgb*row.custom.z,vec3(0.)),vec3(2.2));
+		hit.metal=0.;
+		hit.rough=.86-.22*green;
 	} else if ((hit.flags&PAINTED)!=0u) {
-		vec4 paint=unpackUnorm4x8(data.index[row.material.w+data.index[primitive*3u]]);
-		bool primary=paint.a<.1 || (hit.flags&UNIFORM_FINISH)!=0u;
-		if (primary && (hit.flags&FINISH)!=0u) {
-			hit.base=tint.rgb*pow(.35+paint.r,2.2);
-		} else {
-			vec3 rgb=primary && (hit.flags&STONE)!=0u?vec3(.18+.66*paint.r):paint.rgb;
-			hit.base=pow(rgb,vec3(2.2));
-			hit.metal=paint.a>.5 && paint.a<.7?.68:0.;
-			hit.rough=hit.metal>0.?.38:(paint.a<.3?.62:.79);
-			if (abs(paint.a-.9)<.01) hit.emission=paint.g>paint.r?1.25:2.6;
+		Indices indices=Indices(row.pointers.zw);
+		uvec3 offsets;
+		for (uint j=0u;j<3u;j++) offsets[j]=row.material.w+2u*indices.index[primitive*3u+j];
+		uint word=data.words[offsets.x];
+		vec4 paint=unpackUnorm4x8(word);
+		int x=int(row.custom.x), y=int(row.custom.y);
+		int host=((x>>5)&63)|(((y>>5)&63)<<6);
+		bool cloth=abs(paint.a-.8)<.02, hardware=abs(paint.a-.6)<.02;
+		bool body=paint.a<.1 || (hardware && (y&31)!=0);
+		bool stone=body && (x&31)!=0;
+		int id=cloth?x>>11:(body?host:0);
+		if (cloth && id==0) {
+			int family=int(round(texelFetch(palette,ivec2(host&63,host>>6),0).a*255.));
+			if (family==4 || family==5) id=host;
 		}
-		if (primary) {
-			float wear=float((hit.flags>>19u)&3u)/3.;
-			float polish=float((hit.flags>>16u)&7u)/7.;
-			hit.rough=clamp(hit.rough+.08*wear-.12*polish,.1,.98);
-			hit.base*=1.-.16*wear;
+		vec4 raw=texelFetch(palette,ivec2(id&63,id>>6),0);
+		vec3 params_mat=cloth?vec3(.88,0.,26.):(hardware?vec3(.32,.81,28.):
+			(stone || paint.a>.3?vec3(.76,0.,25.):vec3(.61,0.,23.)));
+		vec3 base=paint.rgb;
+		if (id!=0) {
+			params_mat=texelFetch(palette,ivec2(id&63,64+(id>>6)),0).rgb;
+			params_mat.z=round(params_mat.z*255.);
+			base=raw.rgb*(body && !hardware?.38+paint.r:1.);
+			if (body && !hardware && (params_mat.z==23. || params_mat.z==25.)) {
+				float edge=smoothstep(.63,.77,paint.r);
+				base=mix(base,vec3(1.),edge*.095*(1.-max(raw.r,max(raw.g,raw.b))));
+				params_mat.x=max(.19,params_mat.x-.13*edge);
+			}
+		} else if (stone && !hardware) base=vec3(.18+.66*paint.r);
+		int family=int(round(raw.a*255.));
+		if (row.custom.w<0. && (cloth || family==4 || family==5 || (y&65536)!=0)) {
+			int rgb=(-int(row.custom.w)-1)>>1;
+			base=mix(vec3((rgb>>14)&127,(rgb>>7)&127,rgb&127)/127.,base,.13);
 		}
-		hit.base*=tint.a*2.;
+		int craft=cloth && (x>>11)!=0?(y>>11)&31:int(row.custom.z*.25);
+		float wear=float(craft>>3)/3.;
+		hit.base=pow(base,vec3(2.2))*mod(row.custom.z,4.);
+		if (abs(paint.a-.9)<.02) {
+			hit.emission=(y&131072)!=0?2.6:1.25;
+			hit.metal=0.; hit.rough=.75;
+			return;
+		}
+		hit.base*=1.-.16*wear;
+		hit.metal=params_mat.y;
+		hit.rough=params_mat.x+.08*wear-.12*float(craft&7)/7.;
+		if (params_mat.z==23. && (word&0x01000000u)!=0u) params_mat.z=24.;
+		if (cone<.12) {
+			vec2 uv=vec2(0.);
+			vec3 weights=vec3(1.-bary.x-bary.y,bary);
+			for (int j=0;j<3;j++) uv+=weights[j]*unpackHalf2x16(data.words[offsets[j]+1u]);
+			vec3 addr=vec3(2.*uv,world.material_maps[int(params_mat.z)].x);
+			float lod=log2(max(1.,2.*cone*float(textureSize(pigment_map,0).x)));
+			float amount=1.-smoothstep(.04,.12,cone);
+			hit.base*=mix(vec3(1.),2.*textureLod(pigment_map,addr,lod).rgb,amount);
+			float rough=textureLod(finish_map,addr,lod).r;
+			float ref=params_mat.z==28.?.32:(params_mat.z==27.?.52:(params_mat.z==26.?.88:(params_mat.z==25.?.76:.61)));
+			hit.rough+=amount*(rough-ref);
+			if (params_mat.z==28.) hit.metal*=1.-amount*.6*smoothstep(.46,.72,rough);
+		}
+		hit.rough=clamp(hit.rough,.1,.99);
 	} else {
-		hit.base=unpackUnorm4x8(data.index[row.material.w+primitive]).rgb;
+		hit.base=unpackUnorm4x8(data.words[row.material.w+primitive]).rgb;
 	}
 }
 
 bool query_scene(vec3 p,vec3 dir,float limit,uint category,uint mask,out Hit hit) {
-	hit=Hit(limit,vec3(0.),vec3(0.),0u,0u,0.,.7,0.);
+	hit=Hit(limit,vec3(0.),vec3(0.),0u,0u,0.,.7,0.,vec3(0.));
 	// All primary, visibility, shadow, capture and contact launches acquire
 	// their own ticket. Exhaustion is unresolved, never a bright miss.
 	uint budget=category<=CONTACT?uint(params.quota[category]):(category==ROOM?4096u:category==MEDIUM?6144u:2048u);
@@ -445,7 +627,8 @@ void fill_shadow() {
 	}
 	Hit blocker;
 	query_scene(start,dir,limit,SHADOW,1u,blocker);
-	depths[page*64+lane]=blocker.t;
+	// Receivers measure distance from the light centre, before the launch offset.
+	depths[page*64+lane]=face<72 && blocker.t>=0. ? min(limit,blocker.t+.026) : blocker.t;
 	if (lane==0) tiles[page]=uvec4(uint(key.w),0u,0u,0u);
 }
 
@@ -466,7 +649,6 @@ float shadow_depth(int face,ivec2 xy,uint importance) {
 
 float static_visibility(vec3 p,vec3 L,float reach,int source,out float gap) {
 	gap=reach;
-	if (world.limits.w<.5) return -1.;
 	int face;
 	vec2 uv;
 	float z=reach,texel;
@@ -518,10 +700,11 @@ float visibility(vec3 p,vec3 L,float reach,int source,uint category,out float ga
 		gap=blocker.t;
 		return 0.;
 	}
-	return blocker.t<0.?max(0.,cached):(cached<0.?1.:cached);
+	return blocker.t<0.?cached:(cached<0.?1.:cached);
 }
 
-vec3 strongest(vec3 p,vec3 n,float sky,uint rotation,out vec3 direction,out float distance,out int source) {
+uint light_key(int source);
+vec3 strongest(vec3 p,vec3 n,float sky,out vec3 direction,out float distance,out int source) {
 	source=-1;
 	direction=world.sun.xyz;
 	distance=8.;
@@ -533,12 +716,10 @@ vec3 strongest(vec3 p,vec3 n,float sky,uint rotation,out vec3 direction,out floa
 		float len=length(d);
 		if (len>=lamp.w || len<.035) continue;
 		vec4 color=world.lights[2*i+1];
-		float scale=color.w*max(0.,dot(d/len,n))*pow(1.-len/lamp.w,2.)/(1.+8.*len*len);
-		// Rotate comparable lights over the receiver while preserving
-		// their actual radiometry. GI uses the unperturbed ranking.
-		float rank=scale;
-		if (rotation!=0u) rank*=.7+.6*float(scramble(rotation+uint(i))&255u)/255.;
-		if (rank>best) {
+		float core=lamp.w/12.;
+		float scale=color.w*max(0.,dot(d/len,n))*pow(1.-len/lamp.w,2.)/(core*core+len*len);
+		float rank=scale*dot(color.rgb,vec3(.21,.72,.07));
+		if (rank>best || (rank==best && source>=0 && light_key(i)<light_key(source))) {
 			best=rank;
 			source=i;
 			direction=d/len;
@@ -556,14 +737,16 @@ int probe_slot(ivec3 c,int layer);
 vec4 probe_sample(int slot,vec3 point,vec3 n,float radius);
 
 vec4 trace_light(vec3 p,vec3 dir,uint category,int sample_index,out Hit hit) {
-	bool found=query_scene(p,dir,8.,category,7u,hit);
+	// A lamp anchor sits inside its flame. Explicit lights supply the
+	// first leg of GI, while a mirror should still see the flame.
+	bool found=query_scene(p,dir,8.,category,category==GI?3u:7u,hit);
 	if (hit.t<0.) return vec4(0.);
 	vec3 tint;
-	int path=clip_path(p,dir,max(.0,hit.t-.13),tint);
-	if (path<0 && found) return vec4(0.);
 	if (!found) {
+		// A sky ray can leave the top of the grid through a known open
+		// column. The finite surface path below cannot do that.
 		vec4 sky=radiance(p);
-		if (dir.y>.0 && sky.a>.96 && clip_ray(p,dir,8.,true,tint)==1) {
+		if (dir.y>.0 && sky.a>.96 && clip_ray(p,dir,8.,true,true,tint)==1) {
 			vec2 q=fract((p.xz+dir.xz*((world.climate.x-p.y)/max(.08,dir.y)))/1024.);
 			float tau=world.climate.y>.001?textureLod(cloud_map,q,0.).r:0.;
 			vec3 clear=mix(vec3(.5,.63,.83),vec3(.09,.24,.57),dir.y);
@@ -571,7 +754,8 @@ vec4 trace_light(vec3 p,vec3 dir,uint category,int sample_index,out Hit hit) {
 		}
 		return vec4(0.);
 	}
-	if (path==0) return vec4(0.,0.,0.,1.);
+	// Only accept geometry along a fully known, open segment.
+	if (clip_path(p,dir,max(.0,hit.t-.13),tint)!=1) return vec4(0.);
 	vec3 point=p+dir*hit.t;
 	vec3 sample_at=point+hit.n*.095;
 	vec4 indirect=radiance(sample_at);
@@ -581,26 +765,31 @@ vec4 trace_light(vec3 p,vec3 dir,uint category,int sample_index,out Hit hit) {
 		float reach;
 		int source;
 		vec3 start=point+hit.n*.018;
-		direct=strongest(start,hit.n,indirect.a,0u,L,reach,source);
+		direct=strongest(start,hit.n,indirect.a,L,reach,source);
 		if (max(direct.x,max(direct.y,direct.z))>.001 && reach>.01) {
 			vec3 trans;
 			float gap;
-			if (clip_ray(start,L,reach,source<0,trans)!=1) direct=vec3(0.);
-			else if (sample_index>=0 && params.quota.y>0) {
-                uint slot=atomicAdd(work.visibility_count,1u);
-                if (slot<uint(params.quota.y)) {
-                    vec3 factor=hit.base*(1.-hit.metal)/PI;
-                    work.pending[slot]=SecondaryRay(vec4(start,float(sample_index)),vec4(L,reach),
-                        vec4(factor*direct*tint*trans,float(source)));
-                    direct=vec3(0.);
-                } else direct*=trans*max(0.,static_visibility(start,L,reach,source,gap));
-            }
-			else if (params.quota.w>0) {
-				float covered=static_visibility(start,L,reach,source,gap);
-				// Gloss and room rays may reuse visibility, but never
-				// spend a second query outside the secondary budget.
-				direct*=trans*max(0.,covered);
-			} else direct*=trans;
+			int path=clip_ray(start,L,reach,source<0,true,trans);
+			if (path<0 && category==GI) return vec4(0.);
+			if (path!=1) direct=vec3(0.);
+			else {
+				direct*=trans;
+				if (sample_index>=0 && params.quota.y>0) {
+					// A single invocation owns all the rays of this probe.
+					int rays=params.probe_rays;
+					int job=sample_index/rays;
+					uint slot=uint(job*rays)+work.pending_count[job]++;
+					vec3 factor=hit.base*(1.-hit.metal)/PI;
+					work.pending[slot]=SecondaryRay(vec4(start,float(sample_index)),vec4(L,reach),
+						vec4(factor*direct*tint,float(source)));
+					direct=vec3(0.);
+				} else if (params.quota.w>0 || params.quota.y>0) {
+					float covered=static_visibility(start,L,reach,source,gap);
+					// A pending shadow page affects only the direct lobe.
+					// Keep the hit, its emission and indirect illumination.
+					direct*=max(0.,covered);
+				}
+			}
 		}
 	}
 	vec3 incoming=indirect.rgb+indirect.a*world.daylight.rgb*.3+direct;
@@ -611,7 +800,7 @@ vec4 trace_light(vec3 p,vec3 dir,uint category,int sample_index,out Hit hit) {
 		// dispatch. Limit feedback independently from the current hit.
 		incoming+=min(vec3(.8),old.rgb/max(.18,old.a))*.38;
 	}
-	vec3 color=hit.base*(incoming*((1.-hit.metal)/PI)+hit.emission);
+	vec3 color=hit.base*(incoming*((1.-hit.metal)/PI)+hit.emission)+hit.glow;
 	if (category!=GI) {
 		vec3 f0=mix(vec3(.04),hit.base,hit.metal);
 		float grazing=pow(1.-max(0.,dot(hit.n,-dir)),5.);
@@ -629,17 +818,29 @@ int direction_bin(vec3 d) {
 	return axis*2+int(d[axis]<0.);
 }
 
+// The same world probe always integrates the same spherical Fibonacci
+// pattern. Both tracing and publication use exactly the same lobe bins.
+vec3 probe_direction(int slot,int i,int rays) {
+	float spin=float(scramble(uint(slot))&65535u)*.0000958738;
+	float h=2.*(float(i)+.5)/float(rays)-1.;
+	float phi=spin+float(i)*2.399963;
+	return vec3(sqrt(1.-h*h)*vec2(cos(phi),sin(phi)),h).xzy;
+}
+
 void update_probe(int job) {
 	proposals[job].point=vec4(0.);
-	int rays=params.quota.x/256;
-	if (rays==0) return;
+	work.pending_count[job]=0u;
+	int rays=params.probe_rays;
+	if (job*rays>=params.quota.x) return;
 	int frame=int(params.eye.w);
-	int layer=job<128?0:(job<192?1:(job<224?2:3));
+	int pair_index=job/2;
+	int coarse=params.coarse_cursor+pair_index;
+	int layer=(job&1)==0?0:((coarse&1)==0?1:((coarse&3)==1?2:3));
 	float pitch=layer==0?.5:(layer==1?2.:(layer==2?8.:.25));
 	int slot;
 	vec3 p;
 	if (layer==3) {
-		int request=job-224;
+		int request=(coarse/4)%32;
 		vec4 anchor=world.special[request];
 		if (anchor.w<=0.) return;
 		p=anchor.xyz;
@@ -648,13 +849,20 @@ void update_probe(int job) {
 		int radius=layer==0?16:(layer==1?6:2);
 		int height=layer==0?4:1;
 		int side=radius*2;
-		int ordinal=job-(layer==0?0:(layer==1?128:192));
-		int stride=layer==0?128:(layer==1?64:32);
+		int ordinal=layer==0?params.near_cursor+pair_index:(layer==1?coarse/2:(coarse/4)%32);
 		int volume=side*side*height;
-		if (ordinal>=volume) return;
-		int number=((frame*stride+ordinal)*157)%volume;
-		ivec3 c=ivec3(floor(world.focus.xyz/pitch));
-		c+=ivec3(number%side-radius,number/(side*side)-height/2,(number/side)%side-radius);
+		if (layer==2 && ordinal>=volume) return;
+		ivec3 c;
+		if (layer==0 && world.limits.w>.5) {
+			// A short frame resumes the edited block at its next half-cell.
+			ordinal=int(world.limits.w)-1+pair_index;
+			if (ordinal>=128) return;
+			c=ivec3(world.updates.xyz)*2+ivec3(ordinal%8,ordinal/64,(ordinal/8)%8);
+		} else {
+			int number=(ordinal*157)%volume;
+			c=ivec3(floor(world.focus.xyz/pitch));
+			c+=ivec3(number%side-radius,number/(side*side)-height/2,(number/side)%side-radius);
+		}
 		slot=probe_slot(c,layer);
 		p=(vec3(c)+.5)*pitch;
 		if (layer!=0) p.y=floor(world.focus.y)+.44;
@@ -667,6 +875,7 @@ void update_probe(int job) {
 		}
 		if (!open_cell(p)) return;
 	}
+	if (missing_geometry(ivec3(floor(p-world.origin.xyz)))) return;
 	vec4 prior=probes[slot].point;
 	bool keep=prior.w==float(params.grid.w) && distance(prior.xyz,p)<.01;
 	if (keep) {
@@ -676,11 +885,8 @@ void update_probe(int job) {
 		int interval=layer==3?6:(layer==0?64:96);
 		if (error<.016 && age<interval) return;
 	}
-	float spin=float(scramble(uint(slot)+uint(frame)*48271u)&65535u)*(.0000958738);
 	for (int i=0;i<rays;i++) {
-		float h=2.*(float(i)+.5)/float(rays)-1.;
-		float phi=spin+float(i)*2.399963;
-		vec3 dir=vec3(sqrt(1.-h*h)*vec2(cos(phi),sin(phi)),h).xzy;
+		vec3 dir=probe_direction(slot,i,rays);
 		Hit hit;
 		int sample_index=job*rays+i;
 		vec4 value=trace_light(p,dir,GI,sample_index,hit);
@@ -689,12 +895,37 @@ void update_probe(int job) {
 	proposals[job].point=vec4(p,float(slot+1));
 }
 
-void secondary_ray(uint index) {
-	if (index>=min(work.visibility_count,uint(params.quota.y))) return;
-	SecondaryRay item=work.pending[index];
+// Compact in probe order. If the visibility budget runs out, the choice
+// of exact queries must not depend on which GPU wave finished first.
+void plan_secondary() {
+	uint groups=0u,total=0u;
+	for (uint job=0u;job<256u;++job) {
+		uint count=work.pending_count[job];
+		if (count==0u) continue;
+		work.pending_jobs[groups++]=uvec2(job,total);
+		total+=count;
+	}
+	work.visibility_count=total;
+	dimensions[0]=uvec4(groups,1u,1u,0u);
+}
+
+void secondary_ray() {
+	uvec2 job=work.pending_jobs[gl_WorkGroupID.x];
+	uint lane=gl_LocalInvocationIndex;
+	if (lane>=work.pending_count[job.x]) return;
+	SecondaryRay item=work.pending[job.x*uint(params.probe_rays)+lane];
+	uint rank=job.y+lane,limit=uint(params.quota.y);
+	bool exact=work.visibility_count<=limit || (rank*limit)%work.visibility_count<limit;
 	float gap;
-	float visible=visibility(item.start.xyz,item.axis.xyz,item.axis.w,int(item.energy.w),SECONDARY,gap);
+	float visible=exact?visibility(item.start.xyz,item.axis.xyz,item.axis.w,int(item.energy.w),SECONDARY,gap):
+		static_visibility(item.start.xyz,item.axis.xyz,item.axis.w,int(item.energy.w),gap);
 	int target=int(item.start.w);
+	if (visible<0.) {
+		// An outstanding page has no visibility measurement. Exclude this
+		// direction from both irradiance and distance moments until it does.
+		work.primary[target].w=-1.;
+		return;
+	}
 	work.primary[target].rgb=min(vec3(3.),work.primary[target].rgb+visible*item.energy.rgb);
 }
 
@@ -702,18 +933,15 @@ void publish_probe(int job) {
 	int slot=int(proposals[job].point.w)-1;
 	if (slot<0) return;
 	vec3 p=proposals[job].point.xyz;
-	int rays=params.quota.x/256;
+	int rays=params.probe_rays;
 	int frame=int(params.eye.w);
 	vec4 prior=probes[slot].point;
 	bool keep=prior.w==float(params.grid.w)&&distance(prior.xyz,p)<.01;
 	vec4 weights[6];
 	vec2 moments[6];
 	for (int i=0;i<6;i++) { weights[i]=vec4(0.); moments[i]=vec2(0.); }
-	float spin=float(scramble(uint(slot)+uint(frame)*48271u)&65535u)*(.0000958738);
 	for (int i=0;i<rays;i++) {
-		float h=2.*(float(i)+.5)/float(rays)-1.;
-		float phi=spin+float(i)*2.399963;
-		vec3 dir=vec3(sqrt(1.-h*h)*vec2(cos(phi),sin(phi)),h).xzy;
+		vec3 dir=probe_direction(slot,i,rays);
 		vec4 value=work.primary[job*rays+i];
 		if (value.w<0.) continue;
 		int bin=direction_bin(dir);
@@ -722,7 +950,9 @@ void publish_probe(int job) {
 	}
 	for (int i=0;i<6;i++) {
 		float count=weights[i].w;
-		vec4 energy=vec4(PI*weights[i].rgb/max(1.,count),float(count>0.));
+		// A single resolved ray in a lobe must not replace a complete
+		// hemisphere at full confidence while neighbouring pages arrive.
+		vec4 energy=vec4(PI*weights[i].rgb/max(1.,count),1.)*smoothstep(0.,4.,count);
 		vec4 moment=vec4(moments[i]/max(1.,count),0.,0.);
 		moment.z=1.;
 		if (keep && count==0.) {
@@ -756,27 +986,53 @@ vec4 probe_sample(int slot,vec3 point,vec3 n,float radius) {
 	float variance=max(.0001,moments.y-moments.x*moments.x);
 	float error=max(0.,distance-moments.x-.055);
 	float confidence=variance/(variance+error*error);
-	vec4 light=probes[slot].energy[side];
-	float weight=pow(confidence,3.)*(1.-distance/radius)*smoothstep(-.2,.6,facing)*light.w;
+	// The distance moments look towards the receiver. Incident light
+	// arrives from its outward hemisphere, not from the receiver itself.
+	if (probes[slot].energy[side].w<=0.) return vec4(0.);
+	float weight=pow(confidence,3.)*(1.-distance/radius)*smoothstep(-.2,.6,facing);
 	if (weight<.015) return vec4(0.);
+	vec4 light=vec4(0.);
+	// Each cosine hemisphere spans the forward cube face and half of
+	// each lateral face. Accumulate the same support in the confidence.
+	for (int axis=0;axis<3;++axis) {
+		float lobe=n[axis]*n[axis];
+		vec4 positive=probes[slot].energy[2*axis];
+		vec4 negative=probes[slot].energy[2*axis+1];
+		light+=(n[axis]<0.?negative:positive)*(.55*lobe);
+		light+=(positive+negative)*(.1125*(1.-lobe));
+	}
+	if (light.w<=0.) return vec4(0.);
 	vec3 filter_color;
-	if (clip_path(position.xyz,dir,max(.0,distance-.09),filter_color)!=1) return vec4(0.);
-	return vec4(light.rgb*filter_color,1.)*weight;
+	// Interpolation reads already published light. The current passage
+	// masks still reject walls, unknown cells and closed doors while a
+	// replacement BLAS is pending. New ray measurements require residency.
+	if (clip_ray(position.xyz,dir,max(.0,distance-.09),false,false,filter_color)!=1) return vec4(0.);
+	return vec4(light.rgb*filter_color,light.w)*weight;
 }
 
 vec4 bounce(vec3 point,vec3 n) {
 	vec4 total=vec4(0.);
 	for (int layer=0;layer<3;layer++) {
 		float pitch=layer==0?.5:(layer==1?2.:8.);
-		ivec3 c=ivec3(floor((point+n*.12)/pitch));
-		total+=probe_sample(probe_slot(c,layer),point,n,1.48*pitch);
-		if (total.w>.22) break;
+		vec3 grid=(point+n*.12)/pitch;
+		// Only near probes have several vertical samples per storey.
+		vec3 centered=grid-vec3(.5,layer==0?.5:0.,.5);
+		ivec3 c=ivec3(floor(centered));
+		float need=1.-smoothstep(.015,.36,total.w);
+		for (int i=0;i<(layer==0?8:4);i++) {
+			ivec3 offset=ivec3(i&1,i>>2,(i>>1)&1);
+			vec3 w=1.-abs(fract(centered)-vec3(offset));
+			float weight=need*w.x*w.z*(layer==0?w.y:1.);
+			if (weight>.001) total+=probe_sample(probe_slot(c+offset,layer),point,n,1.48*pitch)*weight;
+		}
+		if (total.w>=.36) break;
 	}
 	for (int i=0;i<int(world.focus.w);i++) {
 		vec4 anchor=world.special[i];
 		if (distance(point,anchor.xyz)<.84) total+=probe_sample(49152+int(anchor.w)-1,point,n,.84);
 	}
-	return vec4(total.rgb/max(.001,total.a),smoothstep(.015,.36,total.a));
+	// Retain the connected room field when few directions have resolved.
+	return vec4(total.rgb/max(.001,total.a),total.a/(total.a+.22));
 }
 
 vec3 face_vector(int face,vec2 uv) {
@@ -809,14 +1065,35 @@ ivec2 room_texel(vec3 dir,int slot,bool wide) {
 // Sample through the neighbouring face when the filter straddles a seam.
 void filter_room(ivec2 xy,int face) {
 	vec4 total=vec4(0.);
+	float weight=0.;
 	for (int y=-2;y<=2;y++) for (int x=-2;x<=2;x++) {
 		vec2 uv=(vec2(xy)+.5+vec2(x,y)*1.35)/16.-1.;
 		vec3 dir=face_vector(face,uv);
 		vec4 color=imageLoad(room,room_texel(dir,params.cache.x,false));
-		total+=vec4(color.rgb*color.a,color.a)/(1.+float(x*x+y*y));
+		float w=1./(1.+float(x*x+y*y));
+		total+=vec4(color.rgb*color.a,color.a)*w;
+		weight+=w;
 	}
-	vec4 filtered=vec4(total.rgb/max(.001,total.a),min(1.,total.a));
+	vec4 filtered=vec4(total.rgb/max(.001,total.a),total.a/weight);
 	imageStore(room,ivec2(face*64,params.cache.x*96+64)+xy,filtered);
+}
+
+// Bilinear taps may belong to different cube faces. Keep missing directions
+// transparent while interpolating within a face and between the two lobes.
+vec4 room_lobe(vec3 dir,bool wide) {
+	int face=direction_bin(dir);
+	vec2 uv=face<2?dir.yz:(face<4?dir.xz:dir.xy);
+	float side=wide?32.:64.;
+	vec2 pixel=(uv/abs(dir[face/2])*.5+.5)*side-.5;
+	vec4 sum=vec4(0.);
+	for (int i=0;i<4;i++) {
+		vec2 q=floor(pixel)+vec2(i&1,i>>1);
+		vec2 w=1.-abs(pixel-q);
+		vec3 ray=face_vector(face,(q+.5)*(2./side)-1.);
+		vec4 tap=imageLoad(room,room_texel(ray,params.cache.z,wide));
+		sum+=vec4(tap.rgb,1.)*(w.x*w.y*tap.a);
+	}
+	return sum;
 }
 
 vec4 room_sample(vec3 p,vec3 dir,float roughness) {
@@ -829,9 +1106,8 @@ vec4 room_sample(vec3 p,vec3 dir,float roughness) {
 	vec3 tint;
 	float length_to_cell=length(offset);
 	if (length_to_cell>.01 && clip_path(world.capture.xyz,offset/length_to_cell,length_to_cell,tint)!=1) return vec4(0.);
-	vec4 sharp=imageLoad(room,room_texel(projected,params.cache.z,false));
-	vec4 wide=imageLoad(room,room_texel(projected,params.cache.z,true));
-	return mix(sharp,wide,smoothstep(.1,.45,roughness));
+	vec4 value=mix(room_lobe(projected,false),room_lobe(projected,true),smoothstep(.1,.45,roughness));
+	return vec4(value.rgb/max(.0001,value.a),value.a);
 }
 
 vec3 reconstruct(vec2 uv,float d) {
@@ -840,14 +1116,13 @@ vec3 reconstruct(vec2 uv,float d) {
 }
 
 float view_z(float d) {
-	return world.old_axes[2].w>.5 ? mix(params.projection.w,params.projection.z,d) :
-		params.projection.z*params.projection.w/mix(params.projection.z,params.projection.w,d);
+	return world.old_axes[2].w>.5 ? mix(params.far_clip,params.near_clip,d) :
+		params.near_clip*params.far_clip/mix(params.near_clip,params.far_clip,d);
 }
 
 // Trace this frame's depth ranges, then require a matching reprojected
 // unfogged colour. A depth crossing alone is not a screen hit.
-vec4 screen_hit(vec3 p,vec3 dir,out float travel) {
-	travel=0.;
+vec4 screen_hit(vec3 p,vec3 dir) {
 	if (world.limits.y<.5 || params.cache.w==0) return vec4(0.);
 	ivec2 size=imageSize(image);
 	float t=.035,prev=0.;
@@ -888,22 +1163,33 @@ vec4 screen_hit(vec3 p,vec3 dir,out float travel) {
 		vec4 old=world.previous_clip*vec4(world_hit,1.);
 		vec2 prior=old.xy/old.w*.5+.5;
 		if (old.w<=0.||any(lessThan(prior,vec2(0.)))||any(greaterThanEqual(prior,vec2(1.)))) break;
-		ivec2 at=ivec2(prior*vec2(size));
-		vec4 hdr=texelFetch(clear_hdr,at,0);
 		float expected=dot(world.old_eye.xyz-world_hit,world.old_axes[2].xyz);
-		if (hdr.a<=0.||abs(hdr.a-expected)>.025+.003*expected||length(texelFetch(motion,at,0).xy)>.065) break;
+		float tolerance=.025+.003*expected;
+		vec2 texel=prior*vec2(size)-.5;
+		ivec2 first=ivec2(floor(texel));
+		vec4 hdr=vec4(0.);
+		for (int j=0;j<4;j++) {
+			ivec2 at=first+ivec2(j&1,j>>1);
+			if (any(lessThan(at,ivec2(0))) || any(greaterThanEqual(at,size))) continue;
+			vec4 tap=texelFetch(clear_hdr,at,0);
+			if (tap.a<=0.) continue;
+			vec2 w=1.-abs(texel-vec2(at));
+			float quality=1.-smoothstep(.5*tolerance,tolerance,abs(tap.a-expected));
+			quality*=1.-smoothstep(.035,.065,length(texelFetch(motion,at,0).xy));
+			hdr+=vec4(tap.rgb,1.)*(w.x*w.y*quality);
+		}
+		if (hdr.a<.001) break;
 		vec3 trans;
 		if (clip_path(p,dir,max(.0,t-.05),trans)!=1) break;
-		travel=t;
 		vec2 border=min(uv,1.-uv);
-		return vec4(hdr.rgb*trans,smoothstep(.003,.06,min(border.x,border.y)));
+		return vec4(hdr.rgb*trans/hdr.a,hdr.a*smoothstep(.003,.06,min(border.x,border.y)));
 	}
 	return vec4(0.);
 }
 
 vec3 surface_position(ivec2 xy,out vec3 n,out float rough,out float depth) {
 	vec4 encoded=texelFetch(normal_roughness,xy,0);
-	rough=clamp(min(encoded.w,1.-encoded.w)*(127./63.),0.,1.);
+	rough=min(encoded.w,1.-encoded.w)*(255./127.);
 	mat3 basis=mat3(params.right_axis.xyz,params.up_axis.xyz,params.back_axis.xyz);
 	n=normalize(basis*(encoded.xyz*2.-1.));
 	float d=texelFetch(depth_buffer,xy,0).r;
@@ -911,24 +1197,167 @@ vec3 surface_position(ivec2 xy,out vec3 n,out float rough,out float depth) {
 	return reconstruct((vec2(xy)+.5)/vec2(imageSize(image)),d);
 }
 
+vec3 receiver_normal(ivec2 pixel,vec3 p,float depth,vec3 fallback) {
+	ivec2 extent=imageSize(image);
+	// Differentiate the homogeneous projection before dividing. Subtracting
+	// two absolute positions loses the small edges of nearby flat surfaces.
+	vec4 z_axis=world.inverse_clip[2];
+	vec3 slope=z_axis.xyz-p*z_axis.w;
+	float w0=world.inverse_clip[3].w;
+	vec3 edges[2];
+	for (int i=0;i<2;i++) {
+		ivec2 step_xy=ivec2(1-i,i);
+		ivec2 a=clamp(pixel-step_xy,ivec2(0),extent-1);
+		ivec2 b=clamp(pixel+step_xy,ivec2(0),extent-1);
+		float za=texelFetch(depth_buffer,a,0).r,zb=texelFetch(depth_buffer,b,0).r;
+		vec3 stride=world.inverse_clip[i].xyz*(2./float(extent[i]));
+		vec3 left=(stride+slope*(depth-za))/(w0+za*z_axis.w);
+		vec3 right=(stride+slope*(zb-depth))/(w0+zb*z_axis.w);
+		bool use_a=za>0. && a!=pixel;
+		bool use_b=zb>0. && b!=pixel;
+		if (!use_a && !use_b) return fallback;
+		edges[i]=use_a && (!use_b || dot(left,left)<dot(right,right)) ? left : right;
+	}
+	vec3 face=cross(edges[0],edges[1]);
+	if (dot(face,face)<1e-18) return fallback;
+	return normalize(face)*(dot(face,fallback)<0.?-1.:1.);
+}
+
+uint light_key(int source) {
+	if (source<0) return 1u;
+	uvec3 xyz=floatBitsToUint(world.lights[source*2].xyz);
+	return 2u+min(0xfffffffdu,scramble(xyz.x^scramble(xyz.y)^scramble(xyz.z)));
+}
+
+uint tile_group(ivec2 tile) {
+	return uint((tile.y/8)*(params.grid.x/8)+tile.x/8);
+}
+
+// Interleave 2x2 neighbourhoods first, then the 4x4 and 8x8 blocks.
+// Advance by the actual quota so a budget change cannot skip a strip.
+bool refresh_contact(ivec2 tile) {
+	int group=int(tile_group(tile));
+	int lane=0;
+	for (int bit=0;bit<3;++bit) {
+		ivec2 q=(tile>>bit)&ivec2(1);
+		lane=lane*4+2*(q.x^q.y)+q.y;
+	}
+	lane^=int(scramble(uint(group))&63u);
+	int rank=lane*(PAGE/64)+(group*157)%(PAGE/64);
+	return (rank+PAGE-params.contact_cursor)%PAGE<params.quota.w;
+}
+
+// Give every tile a whole rotation before fading a measurement. A short
+// frame on reflective floors can stretch a rotation beyond 48 frames.
+float contact_lifetime() {
+	return max(18.,ceil(float(PAGE)/float(max(1,params.quota.w)))+2.);
+}
+
+Contact contact_sample(ivec2 tile,vec3 p,vec3 start,vec3 normal,float sky) {
+	uint frame=uint(params.eye.w);
+	Contact result=Contact(vec4(p,dot(params.eye.xyz-p,params.back_axis.xyz)),vec4(normal,1.),uvec4(0));
+	if (params.quota.w==0) return result;
+	vec3 L;
+	float reach;
+	int source;
+	vec3 power=strongest(start,normal,sky,L,reach,source);
+	if (max(power.r,max(power.g,power.b))<=.003 || reach<=.018) return result;
+	uint key=light_key(source);
+	result.state=uvec4(key,frame,0u,uint(source+2));
+	bool reset=dirty(p) || edited(p,1);
+	if (params.cache.w!=0 && !reset) {
+		vec4 clip=world.previous_clip*vec4(p,1.);
+		vec2 uv=clip.xy/clip.w*.5+.5;
+		if (clip.w>.001 && all(greaterThanEqual(uv,vec2(0.))) && all(lessThan(uv,vec2(1.)))) {
+			ivec2 first=ivec2(floor(uv*vec2(params.grid.xy)-.5));
+			float z=dot(world.old_eye.xyz-p,world.old_axes[2].xyz);
+			float best=.03+.006*z;
+			// Keep the measured world point until its next ray. Replacing
+			// it by each receiver along the way makes a shadow follow the eye.
+			for (int i=0;i<4;i++) {
+				ivec2 q=first+ivec2(i&1,i>>1);
+				if (any(lessThan(q,ivec2(0))) || any(greaterThanEqual(q,params.grid.xy))) continue;
+				int previous=q.x+q.y*params.grid.x+PAGE*(1-int(frame&1u));
+				Contact old=samples[previous].contact;
+				if (old.state.x!=key || old.state.z==0u || float((frame-old.state.y)&65535u)>=contact_lifetime()+30.) continue;
+				vec3 delta=old.point.xyz-p;
+				float gap=length(delta);
+				if (gap>=best || dot(old.plane.xyz,normal)<=.95 || abs(dot(normal,delta))>=.012 ||
+					abs(old.point.w-z)>=.025+.005*z) continue;
+				ivec2 pixel=ivec2((vec2(q)+.5)*vec2(imageSize(image))/vec2(params.grid.xy));
+				if (length(texelFetch(motion,pixel,0).xy)>=.035) continue;
+				best=gap;
+				result.point=vec4(old.point.xyz,dot(params.eye.xyz-old.point.xyz,params.back_axis.xyz));
+				result.plane=old.plane;
+				result.state.yz=old.state.yz;
+			}
+		}
+	}
+	if (!refresh_contact(tile)) return result;
+	vec3 transmission;
+	// A distant roof or the boundary of the probe volume is not a
+	// near-field blocker. The direct pass already clips the full path.
+	float limit=min(.61,reach);
+	if (clip_ray(start,L,limit,source<0,true,transmission)<0) return result;
+	Hit blocker;
+	bool blocked=query_scene(start,L,limit,CONTACT,3u,blocker);
+	if (blocker.t<0.) return result;
+	float visibility=blocked ? .18+.82*smoothstep(.06,.6,blocker.t) : 1.;
+	float prior=min(.72,float(result.state.z)*.16);
+	result.point=vec4(p,dot(params.eye.xyz-p,params.back_axis.xyz));
+	result.plane=vec4(normal,mix(visibility,result.plane.w,prior));
+	result.state.y=frame;
+	result.state.z=min(8u,result.state.z+1u);
+	return result;
+}
+
+// Atomic compaction controls execution order only. Rank opaque reflectors
+// in fixed screen order within each 8x8 group before distributing rays.
+shared uint gloss_bits[4];
+
+ivec2 tile_center(ivec2 tile) {
+	// Match classification and tracing even when a grid centre falls
+	// exactly between pixels at a non-integer render scale.
+	return ((2*tile+1)*imageSize(image))/(2*params.grid.xy);
+}
+
 void classify_tile(ivec2 tile) {
-	if (any(greaterThanEqual(tile,params.grid.xy))) return;
+	uint lane=gl_LocalInvocationIndex;
+	if (lane<4u) gloss_bits[lane]=0u;
+	barrier();
 	int key=tile.y*params.grid.x+tile.x;
 	int slot=key+PAGE*(int(params.eye.w)&1);
 	samples[slot].position=vec4(0.);
-	if (params.quota.z==0&&params.quota.w==0) return;
-	ivec2 xy=ivec2((vec2(tile)+.5)*vec2(imageSize(image))/vec2(params.grid.xy));
+	samples[slot].contact.state=uvec4(0u);
+	ivec2 xy=tile_center(tile);
 	float depth=texelFetch(depth_buffer,xy,0).r;
 	float front=texelFetch(interfaces,xy,0).r;
-	if (depth<=0. && front==0.) return;
 	float encoded=texelFetch(normal_roughness,xy,0).a;
-	float rough=min(encoded,1.-encoded)*127./63.;
-	uint bucket=front!=0.?0u:(rough<.23?1u:(rough<.58?2u:3u));
+	float rough=min(encoded,1.-encoded)*(255./127.);
+	bool pane=front!=0. && abs(front)<view_z(depth) && params.quota.z>0;
+	bool nearby=depth>0. && view_z(depth)<=world.limits.x;
+	bool gloss=!pane && nearby && rough<.63 && params.quota.z>0;
+	uint bit=1u<<(lane&31u),base=pane?2u:0u;
+	if (gloss || pane) atomicOr(gloss_bits[base+(lane>>5u)],bit);
+	barrier();
+	if (lane==0u) work.gloss_start[tile_group(tile)]=uvec2(
+		bitCount(gloss_bits[0])+bitCount(gloss_bits[1]),bitCount(gloss_bits[2])+bitCount(gloss_bits[3]));
+	if (!pane && !gloss && (!nearby || params.quota.w==0)) return;
+	uint rank=uint(bitCount(gloss_bits[base+(lane>>5u)]&(bit-1u)));
+	if (lane>=32u) rank+=uint(bitCount(gloss_bits[base]));
+	uint bucket=pane?0u:(!gloss?3u:(rough<.23?1u:2u));
 	uint at_index=atomicAdd(work.bucket_count[bucket],1u);
-	work.tiles_by_gloss[bucket*uint(PAGE)+at_index]=uint(key);
+	work.tiles_by_gloss[bucket*uint(PAGE)+at_index]=uint(key)|(rank<<16u);
 }
 
 void plan_tiles() {
+	uvec2 eligible=uvec2(0u);
+	for (int i=0;i<PAGE/64;i++) {
+		uvec2 count=work.gloss_start[i];
+		work.gloss_start[i]=eligible;
+		eligible+=count;
+	}
+	work.gloss_start[PAGE/64]=eligible;
 	uint total=0u;
 	work.prefix[0]=0u;
 	for (int i=0;i<4;++i) {
@@ -938,111 +1367,177 @@ void plan_tiles() {
 	dimensions[1]=uvec4((total+63u)/64u,1u,1u,0u);
 }
 
+// A sparse ray represents a whole screen tile. Intersect its unjittered
+// centre line with the receiver plane so TAA cannot sweep it across leaves.
+// The full-resolution screen trace still uses the pixel's detail normal.
+vec3 reflection_point(ivec2 tile,vec3 p,vec3 plane) {
+	vec2 ndc=(vec2(tile)+.5)*2./vec2(params.grid.xy)-1.;
+	vec3 axis=-params.back_axis.xyz+world.inverse_clip[0].xyz*ndc.x+world.inverse_clip[1].xyz*ndc.y;
+	float slope=dot(axis,plane);
+	if (slope>=-.08) return p;
+	vec3 offset=p-params.eye.xyz;
+	vec3 centred=axis*(dot(offset,plane)/slope);
+	return length(centred-offset)<.012 ? params.eye.xyz+centred : p;
+}
+
+// Depth varies rapidly on a plane seen at a grazing angle. Reconstruct
+// the actual surface and compare signed plane distances, never eye Z alone.
+vec3 interface_point(ivec2 xy,vec4 layer,out vec3 plane) {
+	vec2 uv=(vec2(xy)+.5)/vec2(imageSize(image));
+	vec4 far_point=world.inverse_clip*vec4(uv*2.-1.,0.,1.);
+	vec3 axis=far_point.xyz-params.eye.xyz*far_point.w;
+	vec3 p=params.eye.xyz+axis*(abs(layer.r)/max(.000001,-dot(axis,params.back_axis.xyz)));
+	if (layer.r<0.) {
+		ivec3 cell=ivec3(floor(p-world.origin.xyz));
+		plane=valid(cell) && texelFetch(surfaces,at(cell),0).a>.5?vec3(1,0,0):vec3(0,0,1);
+	} else {
+		plane=normalize(layer.yzw);
+	}
+	if (dot(plane,axis)>0.) plane=-plane;
+	return p;
+}
+
+bool same_receiver(float a,float b) {
+	return (a<0. || b<0.) ? a==b : abs(a-b)<.15;
+}
+
+void accumulate_gloss(inout Sample result) {
+	vec3 p=result.position.xyz;
+	vec3 plane=result.normal.xyz;
+	if (params.cache.w==0 || dirty(p) || edited(p,1) || (result.identity.w&16u)!=0u) return;
+	vec4 clip=world.previous_clip*vec4(p,1.);
+	if (clip.w<=.001) return;
+	vec2 uv=clip.xy/clip.w*.5+.5;
+	if (any(lessThan(uv,vec2(0.))) || any(greaterThanEqual(uv,vec2(1.)))) return;
+	if (length(texelFetch(motion,ivec2(uv*vec2(imageSize(image))),0).xy)>=.05) return;
+	uint frame=uint(params.eye.w);
+	ivec2 q=ivec2(uv*vec2(params.grid.xy));
+	Sample prior=samples[q.x+q.y*params.grid.x+PAGE*(1-int(frame&1u))];
+	uint age=(frame-(prior.identity.w>>16u))&65535u;
+	if (prior.position.w<=0. || prior.identity.z!=uint(params.grid.w) || age>=32u ||
+		(prior.identity.w&16u)!=0u || !same_receiver(prior.normal.w,result.normal.w) ||
+		abs(prior.normal.w-result.normal.w)>.08 || dot(plane,prior.normal.xyz)<.98) return;
+	vec3 delta=prior.position.xyz-p;
+	if (abs(dot(plane,delta))>=.012 || length(delta)>=.075) return;
+	vec3 old_view=normalize(prior.position.xyz-world.old_eye.xyz);
+	vec3 view=normalize(p-params.eye.xyz);
+	float drift=length(reflect(old_view,prior.normal.xyz)-reflect(view,plane));
+	float tolerance=.016+.6*result.normal.w*result.normal.w;
+	float trust=1.-smoothstep(.25*tolerance,tolerance,drift);
+	if (trust<=0.) return;
+	// Only an unscheduled or budget-denied ray can inherit the old stamp.
+	// A measured miss contributes zero coverage now, even on a bright edge.
+	if (result.identity.z==0u) {
+		result.color=prior.color*(trust*(age>16u?.85:1.));
+		result.identity=prior.identity;
+	} else {
+		bool same=prior.identity.x==result.identity.x &&
+			abs(uintBitsToFloat(prior.identity.y)-uintBitsToFloat(result.identity.y))<.12;
+		result.color=mix(result.color,prior.color,trust*(same?.78:.55));
+	}
+}
+
 void trace_tile(uint index) {
 	if (index>=work.prefix[4]) return;
 	int bucket=0;
 	while (index>=work.prefix[bucket+1]) bucket++;
-	int packed=int(work.tiles_by_gloss[uint(bucket*PAGE)+index-work.prefix[bucket]]);
-	ivec2 tile=ivec2(packed%params.grid.x,packed/params.grid.x);
+	uint packed=work.tiles_by_gloss[uint(bucket*PAGE)+index-work.prefix[bucket]];
+	int linear=int(packed&65535u);
+	ivec2 tile=ivec2(linear%params.grid.x,linear/params.grid.x);
 	if (any(greaterThanEqual(tile,params.grid.xy))) return;
-	int linear=tile.y*params.grid.x+tile.x;
 	int frame=int(params.eye.w);
+	uvec2 count=work.gloss_start[PAGE/64];
+	uint budget=uint(params.quota.z);
+	uint panes=min(count.y,budget-min(count.x,budget/2u));
+	// Both kinds of receiver keep validated history between ray visits.
+	uint type=bucket==0?1u:0u;
+	uint quota=type==1u?panes:budget-panes;
+	uint rank=work.gloss_start[tile_group(tile)][type]+(packed>>16u);
+	bool refresh=((rank+uint(frame))*quota)%max(1u,count[type])<quota;
 	int slot=linear+PAGE*(frame&1);
-	Sample result=Sample(vec4(0.),vec4(0.),vec4(0.),uvec4(0u));
-	ivec2 size=imageSize(image);
-	vec2 tile_size=vec2(size)/vec2(params.grid.xy);
-	uint seed=scramble(uint(linear)+uint(frame)*65537u);
-	vec2 jitter=vec2(seed&255u,(seed>>8u)&255u)/256.;
-	ivec2 xy=clamp(ivec2((vec2(tile)+.25+jitter*.5)*tile_size),ivec2(0),size-1);
-	// Give thin glossy features priority without assigning an entire queue
-	// to one reflective object. Every tile can issue at most one gloss ray.
-	ivec2 alt=clamp(ivec2((vec2(tile)+1.-jitter)*tile_size),ivec2(0),size-1);
-	float a=texelFetch(normal_roughness,xy,0).a;
-	float b=texelFetch(normal_roughness,alt,0).a;
-	if (min(b,1.-b)+.08<min(a,1.-a) && texelFetch(depth_buffer,alt,0).r>0.) xy=alt;
+	Sample result=Sample(vec4(0.),vec4(0.),vec4(0.),vec4(0.),uvec4(0u),Contact(vec4(0.),vec4(0.),uvec4(0u)));
+	ivec2 xy=tile_center(tile);
 	vec3 n;
 	float rough,depth;
 	vec3 p=surface_position(xy,n,rough,depth);
-	vec3 from=p+n*.025;
-	if (bucket==0 && params.quota.z>0) {
-		ivec2 receiver=ivec2((vec2(tile)+.5)*tile_size);
-		vec4 plane=texelFetch(interfaces,receiver,0);
-		vec3 axis=-params.back_axis.xyz;
-		vec3 ray=normalize(reconstruct((vec2(receiver)+.5)/vec2(size),.5)-params.eye.xyz);
-		vec3 point=params.eye.xyz+ray*abs(plane.x)/max(.001,dot(axis,ray));
-		vec3 normal=plane.yzw;
-		ivec3 cell=ivec3(floor(point-world.origin.xyz));
-		if (plane.x<0.&&valid(cell)) normal=texelFetch(surfaces,at(cell),0).a>.5?vec3(1,0,0):vec3(0,0,1);
-		vec3 dir=reflect(ray,normal);
-		vec3 origin=point+.026*dir;
-		if (open_cell(origin) && (depth<=0.||abs(plane.r)<dot(p-params.eye.xyz,axis))) {
-			Hit hit;
-			vec4 spec=trace_light(origin,dir,REFLECTION,-1,hit);
-			if (spec.a<=0.) spec=room_sample(origin,dir,.15);
-			ivec2 lo=ivec2(ceil(vec2(tile)*tile_size-.5)),hi=ivec2(ceil(vec2(tile+1)*tile_size-.5));
-			for (int y=lo.y;y<hi.y;++y) for (int x=lo.x;x<hi.x;++x) {
-				ivec2 pixel=ivec2(x,y);
-				float z=texelFetch(interfaces,pixel,0).r;
-				if (abs(z-plane.r)<.04 && z*plane.r>0.) imageStore(interface_gloss,pixel,spec);
-			}
-		}
-	}
-	if (depth<=0. || distance(p,params.eye.xyz)>world.limits.x || !open_cell(from)) {
+	vec3 geometric=receiver_normal(xy,p,depth,n);
+	vec3 from=p+geometric*.025;
+	bool solid=depth>0. && distance(p,params.eye.xyz)<=world.limits.x && open_cell(from);
+	if (solid) result.contact=contact_sample(tile,p,from,geometric,radiance(from).a);
+	bool pane=bucket==0;
+	bool gloss=bucket!=3;
+	if (pane) {
+		vec4 layer=texelFetch(interfaces,xy,0);
+		p=interface_point(xy,layer,geometric);
+		rough=layer.r<0.?-.16:-.1;
+	} else if (!solid) {
 		samples[slot]=result;
 		return;
 	}
-	result.position=vec4(p,1.);
-	result.normal=vec4(n,rough);
-	vec3 view=world.old_axes[2].w>.5?-params.back_axis.xyz:normalize(p-params.eye.xyz);
-	vec4 ambient=radiance(from);
-	vec3 reflected=reflect(view,n);
-	if (rough<.63 && params.quota.z>0 && bucket!=0) {
-		float travel;
-		vec4 screen=screen_hit(from,reflected,travel);
-		vec4 value=vec4(0.);
-		if (screen.a<.999) {
-			Hit hit;
-			vec4 traced=trace_light(from,reflected,REFLECTION,-1,hit);
-			vec4 fallback=room_sample(from,reflected,rough);
-			float b=traced.a*(1.-smoothstep(.3,.65,rough));
-			value=mix(fallback,vec4(traced.rgb,1.),b);
-			result.identity.xy=uvec2(hit.id,floatBitsToUint(max(0.,hit.t)));
-			result.identity.w=hit.flags;
-		} else result.identity.y=floatBitsToUint(travel);
-		result.color=mix(value,vec4(screen.rgb,1.),screen.a);
+	if (gloss) {
+		p=reflection_point(tile,p,geometric);
+		from=p+geometric*(pane?.008:.025);
 	}
-	int cells=params.grid.x*params.grid.y;
-	if ((linear*157+frame*109)%cells<params.quota.w) {
-		vec3 L;
-		float reach;
-		int source;
-		vec3 power=strongest(from,n,ambient.a,seed,L,reach,source);
-		if (max(power.r,max(power.g,power.b))>.003 && reach>.018) {
-			float gap;
-			vec3 trans;
-			if (clip_ray(from,L,reach,source<0,trans)==1) {
-				float occlusion=1.-visibility(from,L,reach,source,CONTACT,gap);
-				result.position.w=1.-.82*occlusion*(1.-smoothstep(.06,.6,gap));
-				result.identity.w|=uint(source+2)<<24;
-			}
+	if (pane && !open_cell(from)) {
+		samples[slot]=result;
+		return;
+	}
+	result.position=vec4(p,max(.001,scene_confidence(from)));
+	result.normal=vec4(geometric,gloss?rough:1.);
+	if (gloss && refresh) {
+		vec3 reflected=reflect(normalize(p-params.eye.xyz),geometric);
+		Hit hit;
+		vec4 traced=trace_light(from,reflected,REFLECTION,-1,hit);
+		if (hit.t>=0.) {
+			result.color=vec4(traced.rgb,1.)*traced.a;
+			result.identity=uvec4(hit.id,floatBitsToUint(hit.t),uint(params.grid.w),(uint(frame)<<16u)|(hit.flags&65535u));
 		}
 	}
-	result.identity.z=uint(params.grid.w);
-	if (params.cache.w!=0 && !dirty(p)) {
-		vec4 other=world.previous_clip*vec4(p,1.);
-		vec2 uv=other.xy/other.w*.5+.5;
-		bool rigid=length(texelFetch(motion,clamp(ivec2(uv*vec2(size)),ivec2(0),size-1),0).xy)<.05;
-		ivec2 q=ivec2(floor(uv*vec2(params.grid.xy)));
-		if (rigid && (result.identity.w&16u)==0u && other.w>.001 && all(greaterThanEqual(q,ivec2(0))) && all(lessThan(q,params.grid.xy))) {
-			Sample prior=samples[q.x+q.y*params.grid.x+PAGE*(1-(frame&1))];
-			float dt=abs(uintBitsToFloat(prior.identity.y)-uintBitsToFloat(result.identity.y));
-			if (prior.identity.z==uint(params.grid.w) && prior.identity.x==result.identity.x && dt<.12 &&
-				distance(prior.position.xyz,p)<.075 && dot(n,prior.normal.xyz)>.94 && abs(prior.normal.a-rough)<.07) {
-				result.color+=clamp(prior.color-result.color,vec4(-.055),vec4(.055))*.54;
-			}
-		}
-	}
+	if (gloss) accumulate_gloss(result);
 	samples[slot]=result;
+}
+
+// Integrate the reflection footprint on the sparse grid before upsampling.
+// Reject other receiver planes, but allow different reflected objects (e.g.
+// leaves against the sky) to share a footprint. Read only history fields
+// here so neighbouring invocations can write display independently.
+void filter_gloss(ivec2 tile) {
+	int base=PAGE*(int(params.eye.w)&1);
+	int slot=base+tile.y*params.grid.x+tile.x;
+	vec4 point=samples[slot].position;
+	if (point.w<=0.) return;
+	vec4 plane=samples[slot].normal;
+	if (plane.w>=.63) return;
+	float sigma=mix(.8,1.65,smoothstep(.08,.32,abs(plane.w)));
+	float falloff=-.72135/(sigma*sigma);
+	float depth=distance(point.xyz,params.eye.xyz);
+	float tolerance=.005+.001*depth;
+	vec4 total=vec4(0.);
+	float weight=0.;
+	for (int y=-3;y<=3;y++) for (int x=-3;x<=3;x++) {
+		ivec2 q=tile+ivec2(x,y);
+		if (any(lessThan(q,ivec2(0))) || any(greaterThanEqual(q,params.grid.xy))) continue;
+		int at_index=base+q.y*params.grid.x+q.x;
+		vec4 other=samples[at_index].position;
+		if (other.w<=0. || samples[at_index].identity.z!=uint(params.grid.w)) continue;
+		vec4 surface=samples[at_index].normal;
+		if (!same_receiver(plane.w,surface.w)) continue;
+		vec3 delta=other.xyz-point.xyz;
+		float gap=max(abs(dot(delta,plane.xyz)),abs(dot(delta,surface.xyz)));
+		float w=exp2(float(x*x+y*y)*falloff)*other.w;
+		w*=smoothstep(.96,.998,dot(surface.xyz,plane.xyz));
+		w*=1.-smoothstep(tolerance,2.*tolerance,gap);
+		w*=1.-smoothstep(.04,.15,abs(surface.w-plane.w));
+		total+=samples[at_index].color*w;
+		weight+=w;
+	}
+	vec4 value=total/max(1.,weight);
+	if (value.a<.999) {
+		vec3 dir=reflect(normalize(point.xyz-params.eye.xyz),plane.xyz);
+		vec4 capture=room_sample(point.xyz+plane.xyz*.025,dir,abs(plane.w));
+		value+=vec4(capture.rgb,1.)*(capture.a*(1.-value.a));
+	}
+	samples[slot].display=value;
 }
 
 void resolve(ivec2 xy) {
@@ -1052,41 +1547,92 @@ void resolve(ivec2 xy) {
 	float depth,rough;
 	vec3 p=surface_position(xy,n,rough,depth);
 	float distance_to_eye=distance(p,params.eye.xyz);
-	if (depth<=0. || distance_to_eye>world.limits.x) return;
+	bool solid=depth>0. && distance_to_eye<=world.limits.x;
+	vec4 layer=texelFetch(interfaces,xy,0);
+	bool pane=params.quota.z>0 && layer.r!=0. && abs(layer.r)<view_z(depth);
+	if (!solid && !pane) return;
 	vec2 uv=(vec2(xy)+.5)/vec2(size)*vec2(params.grid.xy)-.5;
 	ivec2 first=ivec2(floor(uv));
 	vec4 sum=vec4(0.);
-	float weight=0.,contact=1.,owner=0.;
+	float weight=0.,occlusion=0.,coverage=0.;
+	vec3 geometric=solid?receiver_normal(xy,p,depth,n):n;
+	vec3 start=p+geometric*.025;
+	vec3 plane=geometric;
+	vec3 receiver=p;
+	if (pane) {
+		receiver=interface_point(xy,layer,plane);
+		rough=layer.r<0.?-.16:-.1;
+	}
+	float range=distance(receiver,params.eye.xyz);
+	int owner=-2;
+	if (solid && params.quota.w>0) {
+		vec3 L;
+		float reach;
+		strongest(start,geometric,radiance(start).a,L,reach,owner);
+	}
 	for (int i=0;i<4;i++) {
-		ivec2 q=clamp(first+ivec2(i&1,i>>1),ivec2(0),params.grid.xy-1);
+		ivec2 q=first+ivec2(i&1,i>>1);
+		if (any(lessThan(q,ivec2(0))) || any(greaterThanEqual(q,params.grid.xy))) continue;
 		Sample tap=samples[q.x+q.y*params.grid.x+PAGE*(int(params.eye.w)&1)];
-		if (tap.position.w==0.) continue;
-		vec3 delta=tap.position.xyz-p;
-		float w=smoothstep(.72,.98,dot(tap.normal.xyz,n));
-		w*=1.-smoothstep(.03,.17,abs(tap.normal.w-rough));
-		w*=1.-smoothstep(.005,.026+.001*distance_to_eye,abs(dot(n,delta)));
-		w*=1.-smoothstep(.02,.035+.021*distance_to_eye,length(delta));
 		vec2 offset=1.-abs(uv-vec2(q));
-		w*=max(.0,offset.x*offset.y);
-		sum+=tap.color*w;
-		float contribution=1.-(1.-tap.position.w)*smoothstep(.015,.35,w);
-		if (contribution<contact) {
-			contact=contribution;
-			owner=float(tap.identity.w>>24);
+		if (tap.position.w>0. && same_receiver(tap.normal.w,rough)) {
+			vec3 delta=tap.position.xyz-receiver;
+			float w=smoothstep(.86,.98,dot(tap.normal.xyz,plane));
+			w*=1.-smoothstep(.03,.15,abs(tap.normal.w-rough));
+			float gap=max(abs(dot(plane,delta)),abs(dot(tap.normal.xyz,delta)));
+			w*=1.-smoothstep(.005,.026+.001*range,gap);
+			// Projected footprints stretch along a receding floor.
+			float incidence=abs(dot(plane,normalize(params.eye.xyz-receiver)));
+			w*=1.-smoothstep(.02,.035+.021*range,max(.08,incidence)*length(delta));
+			w*=max(.0,offset.x*offset.y);
+			sum+=tap.display*(tap.position.w*w);
+			weight+=w;
 		}
-		weight+=w;
+		Contact c=tap.contact;
+		if (solid && c.state.z>0u && c.state.w==uint(owner+2)) {
+			float age=float((uint(params.eye.w)-c.state.y)&65535u);
+			vec3 separation=c.point.xyz-p;
+			float support=max(0.,offset.x*offset.y)*smoothstep(.86,.98,dot(c.plane.xyz,geometric));
+			support*=1.-smoothstep(.005,.02+.001*distance_to_eye,abs(dot(geometric,separation)));
+			support*=1.-smoothstep(.025,.06+.02*distance_to_eye,length(separation));
+			support*=1.-smoothstep(.02+.006*distance_to_eye,.08+.025*distance_to_eye,
+				abs(c.point.w-dot(params.eye.xyz-p,params.back_axis.xyz)));
+			float confidence=mix(.65,1.,min(1.,float(c.state.z)*.25));
+			float lifetime=contact_lifetime();
+			occlusion+=(1.-c.plane.w)*support*confidence*(1.-smoothstep(lifetime,lifetime+30.,age));
+			coverage+=support;
+		}
 	}
 	float fade=1.-smoothstep(world.limits.x*.76,world.limits.x,distance_to_eye);
-	if (params.quota.x>0 && open_cell(p+n*.025)) {
-		vec4 indirect=bounce(p,n);
+	if (solid && params.quota.x>0 && open_cell(start)) {
+		vec4 indirect=bounce(p,geometric);
 
 		imageStore(irradiance,xy,vec4(indirect.rgb,indirect.a*fade));
 	}
-	if (weight<.005) return;
-	imageStore(contacts,xy,vec4(owner,contact,0.,0.));
-	sum/=weight;
+	if (coverage>.005) {
+		// Unsupported taps retain the full-resolution raster visibility.
+		float contact=1.-occlusion/max(1.,coverage)*fade;
+		imageStore(contacts,xy,vec4(float(owner+2),contact,0.,0.));
+	}
+	if (pane) {
+		// The grid carries premultiplied radiance. Missing support near a
+		// silhouette reduces confidence instead of painting across it.
+		if (sum.a>.0001) imageStore(interface_gloss,xy,vec4(sum.rgb/sum.a,sum.a/max(.65,weight)));
+		return;
+	}
+	// Screen hits belong to the actual pixel, especially along fine grooves
+	// and small fittings. Only off-screen radiance uses the sparse grid.
+	vec4 reflection=sum*((1.-smoothstep(.3,.63,rough))/max(.35,weight));
+	if (params.quota.z>0 && rough<.57 && params.cache.w!=0 && world.limits.y>.5 && !dirty(p)) {
+		vec3 view=world.old_axes[2].w>.5?-params.back_axis.xyz:normalize(p-params.eye.xyz);
+		vec3 dir=reflect(view,n);
+		vec4 screen=dot(dir,geometric)>0.?screen_hit(p+geometric*.006,dir):vec4(0.);
+		float strength=screen.a*(1.-smoothstep(.22,.57,rough));
+		reflection=mix(reflection,vec4(screen.rgb,1.),strength);
+	}
+	if (reflection.a<.0001) return;
 	if ((xy.x&7)==0 && (xy.y&7)==0) atomicAdd(counts[6],1u);
-	imageStore(image,xy,vec4(sum.rgb,sum.a*fade*min(1.,weight/.35)));
+	imageStore(image,xy,vec4(reflection.rgb/reflection.a,fade*reflection.a));
 }
 
 // The 32x32x6 near field has its own budget within the global counter.
@@ -1097,7 +1643,7 @@ void beam_visibility(ivec2 pixel) {
 	vec4 result=vec4(1.,1.,1.,0.);
 	if (params.quota.w>0 && world.sun.w>0. && open_cell(p)) {
 		vec3 tr;
-		if (clip_ray(p,world.sun.xyz,16.,true,tr)==1) {
+		if (clip_ray(p,world.sun.xyz,16.,true,true,tr)==1) {
 			Hit hit;
 			bool blocked=query_scene(p,world.sun.xyz,12.,MEDIUM,3u,hit);
 			if (hit.t>=0.) result=vec4(vec3(blocked?0.:1.),1.);
@@ -1112,11 +1658,14 @@ void main() {
 	else if (params.grid.z==-2) fill_shadow();
 	else if (params.grid.z<0) {
 		int slot=xy.y*256+xy.x;
-		if (dirty(probes[slot].point.xyz)) probes[slot].point.w=0.;
+		vec4 point=probes[slot].point;
+		if (point.w!=float(params.grid.w)) return;
+		if (dirty(point.xyz)) probes[slot].point.w=0.;
+		else if (edited(point.xyz,2)) probes[slot].moments[0].z=1.;
 	} else if (params.grid.z==0) update_probe(xy.y*16+xy.x);
 	else if (params.grid.z==1) {
-		if (xy==ivec2(0)) dimensions[0]=uvec4((min(work.visibility_count,uint(params.quota.y))+63u)/64u,1u,1u,0u);
-	} else if (params.grid.z==2) secondary_ray(gl_WorkGroupID.x*64u+gl_LocalInvocationIndex);
+		if (xy==ivec2(0)) plan_secondary();
+	} else if (params.grid.z==2) secondary_ray();
 	else if (params.grid.z==3) publish_probe(xy.y*16+xy.x);
 	else if (params.grid.z==4) {
 		update_room(xy);
@@ -1124,6 +1673,7 @@ void main() {
 	} else if (params.grid.z==5) {
 		if (xy==ivec2(0)) plan_tiles();
 	} else if (params.grid.z==6) trace_tile(gl_WorkGroupID.x*64u+gl_LocalInvocationIndex);
-	else if (params.grid.z==7) resolve(xy);
+	else if (params.grid.z==7) filter_gloss(xy);
+	else if (params.grid.z==8) resolve(xy);
 	else filter_room(xy,int(gl_GlobalInvocationID.z));
 }

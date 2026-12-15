@@ -182,12 +182,18 @@ func _draw() -> void:
 	buttons.clear()
 	if v.pid == 0:
 		var mid := size / 2
-		box(Rect2(mid - Vector2(230, 94), Vector2(460, 188)))
-		logo(mid - Vector2(169, 58))
-		label(mid.x - 131, mid.y - 27, "df3d   /   要塞透视", 26, PAPER, 1)
-		label(mid.x - 186, mid.y + 28, v.offline, 19, GOLD)
-		var platform := "Windows" if OS.get_name() == "Windows" else "Proton"
-		label(mid.x - 186, mid.y + 63, "只读连接  ·  Steam  /  %s  ·  自动重连" % platform, 15, MUTE)
+		var hint: String = v.startup_hint
+		if v.ready_assets:
+			var platform := "Windows" if OS.get_name() == "Windows" else "Proton"
+			hint = "只读连接  ·  Steam  /  %s  ·  自动重连" % platform
+		var content := maxf(372, font.get_string_size(v.offline, HORIZONTAL_ALIGNMENT_LEFT, -1, 19).x)
+		content = maxf(content, font.get_string_size(hint, HORIZONTAL_ALIGNMENT_LEFT, -1, 15).x)
+		var left := mid.x - content * .5
+		box(Rect2(left - 44, mid.y - 94, content + 88, 188))
+		logo(Vector2(left + 17, mid.y - 58))
+		label(left + 55, mid.y - 27, "df3d   /   要塞透视", 26, PAPER, 1)
+		label(left, mid.y + 28, v.offline, 19, GOLD)
+		label(left, mid.y + 63, hint, 15, MUTE)
 		return
 	box(Rect2(22, 22, 389, 72))
 	logo(Vector2(59, 36))

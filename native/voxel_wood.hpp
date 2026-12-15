@@ -90,6 +90,7 @@ void split_edges(Mesh &mesh, const std::vector<uint8_t> &detail, Midpoint midpoi
 inline void refine_details(const Grid &grid, Mesh &mesh) {
     constexpr int bark = 15; // Brushes.Mat.BARK
     auto pure = [](const std::array<float, 4> &s) {
+        if (uint32_t(s[3]) & mask_contact) return false;
         for (int i = 0; i < 3; ++i) {
             if (i && !s[i]) continue;
             const auto key = uint32_t(s[i]);

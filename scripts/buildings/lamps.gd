@@ -64,7 +64,9 @@ func draw(kind: String) -> bool:
 func mount() -> void:
 	# Recessed plate, raised lip and separate cast fasteners.
 	var p := Vector3(0,41.4,1.2)
-	box(p,Vector3(11.5,13.6,3.4),IRON,.86)
+	# Sink the back of the plate into the deepest pick cuts, keeping
+	# the outside lip and wick on their original mounting plane.
+	box(p-Z*1.65,Vector3(11.5,13.6,6.7),IRON,.86)
 	box(p+Z*1.75,Vector3(9.4,11.8,1.1),BRASS,.46)
 	box(p+Z*2.4,Vector3(8.4,10.6,.84),IRON,.35)
 	for side in BOTH:
