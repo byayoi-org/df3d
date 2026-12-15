@@ -1,0 +1,86 @@
+shader_type spatial;
+render_mode specular_schlick_ggx;
+
+#include "res://shaders/surface.gdshaderinc"
+#include "res://shaders/df_material.gdshaderinc"
+
+uniform float ambient_scale = .5;
+uniform sampler2D grain_map : repeat_enable, filter_linear_mipmap_anisotropic;
+varying vec3 point;
+varying flat vec3 finish;
+varying flat vec4 paint;
+varying flat vec4 df_finish;
+varying float elevation;
+
+void vertex() {
+	point = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz;
+	// Each part has its own longitudinal UVs. Vary the cut across instances.
+	vec2 origin = MODEL_MATRIX[3].xz;
+	UV += fract(origin * vec2(.753, .471));
+	df_finish = df_lookup(df_instance_id(INSTANCE_CUSTOM.xy));
+	finish = vec3(mod(INSTANCE_CUSTOM.x,32.0), INSTANCE_CUSTOM.z, fract(dot(origin,vec2(.317,.715))));
+	paint = CUSTOM0;
+	if (df_finish.a >= 0.0 && mod(INSTANCE_CUSTOM.y,32.0) > .5) { paint.a = 0.0; }
+	elevation = VERTEX.y;
+}
+
+void fragment() {
+	bool primary = paint.a < .1;
+	bool stone = (primary && finish.x > .5) || (paint.a > .3 && paint.a < .5);
+	bool wood = !stone && paint.a < .3;
+	bool metal = paint.a > .5 && paint.a < .7;
+	vec3 base = paint.rgb;
+	bool resolved = primary && df_finish.a >= 0.0;
+	int family = int(df_finish.a);
+	if (resolved) {
+		wood = family == 1;
+		metal = family == 2;
+		stone = !wood && !metal;
+		base = df_finish.rgb * (.35 + base.r);
+	} else if (primary && stone) {
+		float value = .18 + base.r * .66;
+		base = value * mix(vec3(.83,.91,1.0),vec3(1.0,.93,.80),finish.z);
+	}
+	vec2 uv = UV;
+	float rings = texture(grain_map,uv * 1.7).r - .5;
+	if (wood) {
+		uv.y += .014*rings;
+		uv *= vec2(.72,5.8);
+	}
+	float pattern = texture(grain_map,uv * 2.3).r - .5;
+	float flecks = texture(grain_map,uv * (wood ? 8.2 : 18.0)).r - .5;
+	float relief = pattern*.64 + flecks*.36;
+	if (wood) {
+		base *= 1.0 + .34*rings + .73*relief;
+	} else if (stone) {
+		float vein = 1.0 - smoothstep(.01,.07,abs(rings + pattern*.24));
+		base *= 1.0 + .48*relief + .14*rings + .088*vein;
+	} else if (paint.a > .9) {
+		base *= (1.0 + .52*rings + .92*relief) * (.62 + .5*smoothstep(.009,.085,elevation));
+	} else {
+		base *= 1.0 + relief * (metal ? .54 : .26);
+	}
+	// Screen-space surface gradient, in view coordinates. Mips reduce the
+	// perturbation on distant instances without requiring a second normal map.
+	vec3 dx = dFdx(VERTEX);
+	vec3 dy = dFdy(VERTEX);
+	vec3 s = cross(dy, NORMAL);
+	vec3 t = cross(NORMAL, dx);
+	float det = dot(dx,s);
+	float height = (pattern*.8 + flecks*.2) * (wood ? .00073 : .00055);
+	vec3 grad = (s*dFdx(height) + t*dFdy(height)) * sign(det) / max(abs(det),1e-12);
+	NORMAL = normalize(NORMAL - grad / (1.0 + length(grad)*1.45));
+	base *= (.94 + .115*finish.z) * finish.y;
+	if (resolved) {
+		base *= df_pattern(point,df_pattern_weights(family),relief,length(fwidth(point)));
+	}
+	ALBEDO = df_output(base);
+	METALLIC = resolved ? df_metal(family) : (metal ? .68 : 0.0);
+	ROUGHNESS = clamp((resolved ? df_roughness(family) : (metal ? .38 : (wood ? .62 : .79))) + .34*relief,.16,.96);
+	vec3 n = mat3(INV_VIEW_MATRIX)*NORMAL;
+	vec4 field = irradiance(point,n);
+	AO = fortress_ao(field.a);
+	IRRADIANCE = fortress_ambient(field,n,ambient_scale);
+	RADIANCE = fortress_radiance(field);
+	weather(point,n,field.a,TIME,ALBEDO,ROUGHNESS);
+}

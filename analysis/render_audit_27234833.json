@@ -1,0 +1,329 @@
+{
+  "exe": "598f0973a2bc5752f0e9ce1f70a5fccbe1387f9b9a0a19100b8aa80dabdf21d6",
+  "kfc": "4c77a2a2b682a48d28d4979504fd829efe1bb680243e2737abe649b408a6cbc5",
+  "enums": {
+    "WorldMaterialBlending2BakingLayerFlag": {
+      "Surface": 1,
+      "Underworld": 2,
+      "Top": 4,
+      "Bottom": 8,
+      "Side": 16
+    },
+    "WorldMaterialBlending2MaterialLayerFlag": {
+      "MappingDirectionSide": 1,
+      "MappingDirectionTop": 2,
+      "MappingDirectionBottom": 4,
+      "DetailBlendMaterialAlphaMask": 8,
+      "DetailNormalBlendOverlay": 16,
+      "UsesDetailScattering": 32,
+      "UsesSnowDisplacement": 64,
+      "DisableFrostShader": 128,
+      "DisableSnowShader": 256,
+      "DisableWetnessShader": 512,
+      "UsesFrostShaderGlitter": 1024
+    },
+    "GiProbeType": {
+      "FrustumProbe": 0,
+      "WorldCacheProbe": 1,
+      "AmbientProbe": 2,
+      "Invalid": 3
+    },
+    "WorldSdfRayHitType": {
+      "Invalid": 0,
+      "Terrain": 1,
+      "Building": 2,
+      "Sky": 3,
+      "SdfModel": 4,
+      "TransparentSdfModel": 5
+    },
+    "VolumetricFog3MaterialType": {
+      "Decorative": 0,
+      "Dangerous": 1,
+      "Deadly": 2,
+      "Cloud": 3,
+      "Tree": 4
+    }
+  },
+  "compute_variants_checked": 728,
+  "pipelines": {
+    "scatter_objects": {
+      "raster": 0,
+      "compute": 16,
+      "compute_variants": 25,
+      "requires_rt": [],
+      "ray_query_pipelines": []
+    },
+    "world_sdf": {
+      "raster": 0,
+      "compute": 40,
+      "compute_variants": 65,
+      "requires_rt": [],
+      "ray_query_pipelines": []
+    },
+    "volumetric_fog3": {
+      "raster": 0,
+      "compute": 54,
+      "compute_variants": 57,
+      "requires_rt": [],
+      "ray_query_pipelines": []
+    },
+    "stochastic_screen_space_reflections": {
+      "raster": 0,
+      "compute": 54,
+      "compute_variants": 88,
+      "requires_rt": [
+        "ShootWorldRaysPipelineRT",
+        "ShootMirrorWorldRaysPipelineRT"
+      ],
+      "ray_query_pipelines": [
+        "ShootMirrorWorldRaysPipelineRT",
+        "ShootWorldRaysPipelineRT"
+      ]
+    },
+    "post_processing": {
+      "raster": 0,
+      "compute": 12,
+      "compute_variants": 16,
+      "requires_rt": [],
+      "ray_query_pipelines": []
+    },
+    "bake_voxel_materials": {
+      "raster": 0,
+      "compute": 2,
+      "compute_variants": 2,
+      "requires_rt": [],
+      "ray_query_pipelines": [],
+      "baking": {
+        "BakeWorldTriangleMaterialDataVertexPipeline": {
+          "group": [
+            64,
+            1,
+            1
+          ],
+          "size": 11180,
+          "sha256": "a4930c3d1fa3aa27aab85a9ebbbd60559871fac82930719853ad625736808c64"
+        },
+        "BakeWorldTriangleMaterialDataTrianglePipeline": {
+          "group": [
+            64,
+            1,
+            1
+          ],
+          "size": 15400,
+          "sha256": "4ff8d018226f02177c0782571d57b8e27fdd09083a063f5edd4f5b6a70599b59"
+        }
+      }
+    },
+    "many_lights_shadows": {
+      "raster": 0,
+      "compute": 18,
+      "compute_variants": 22,
+      "requires_rt": [
+        "UpdateShadowAtlasPipelineRT"
+      ],
+      "ray_query_pipelines": [
+        "UpdateShadowAtlasPipelineRT"
+      ]
+    },
+    "gtao": {
+      "raster": 0,
+      "compute": 9,
+      "compute_variants": 9,
+      "requires_rt": [],
+      "ray_query_pipelines": []
+    },
+    "brick_renderer": {
+      "raster": 2,
+      "compute": 27,
+      "compute_variants": 43,
+      "requires_rt": [],
+      "ray_query_pipelines": []
+    },
+    "water": {
+      "raster": 10,
+      "compute": 54,
+      "compute_variants": 63,
+      "requires_rt": [],
+      "ray_query_pipelines": []
+    },
+    "gi": {
+      "raster": 6,
+      "compute": 156,
+      "compute_variants": 316,
+      "requires_rt": [
+        "GiProbeShootRaysPipelineRT",
+        "GiShootShadowRaysPipelineRT",
+        "GiShootAmbientRaysPipelineRT",
+        "GiShootAmbientProbesVisibilityRaysRT"
+      ],
+      "ray_query_pipelines": [
+        "GiProbeShootRaysPipelineRT",
+        "GiShootAmbientProbesVisibilityRaysRT",
+        "GiShootAmbientRaysPipelineRT",
+        "GiShootShadowRaysPipelineRT"
+      ]
+    },
+    "shadow_mask": {
+      "raster": 1,
+      "compute": 8,
+      "compute_variants": 11,
+      "requires_rt": [],
+      "ray_query_pipelines": []
+    },
+    "renderer": {
+      "raster": 139,
+      "compute": 10,
+      "compute_variants": 11,
+      "requires_rt": [],
+      "ray_query_pipelines": []
+    }
+  },
+  "native_counts": {
+    "WorldMaterialBlending2Resource": 222,
+    "BuildingMaterialBlendingResource": 86,
+    "GiVoxelBuildingMaterialResource": 86
+  },
+  "terrain_86": [
+    {
+      "index": 159,
+      "mask": 5,
+      "top": [
+        -2.0,
+        1.5
+      ],
+      "bottom": [
+        -20.0,
+        10.5
+      ]
+    },
+    {
+      "index": 160,
+      "mask": 9,
+      "top": [
+        -2.0,
+        1.5
+      ],
+      "bottom": [
+        -20.0,
+        10.5
+      ]
+    },
+    {
+      "index": 161,
+      "mask": 17,
+      "top": [
+        -2.0,
+        1.5
+      ],
+      "bottom": [
+        -20.0,
+        10.5
+      ]
+    },
+    {
+      "index": 162,
+      "mask": 6,
+      "top": [
+        -100.0,
+        30.5
+      ],
+      "bottom": [
+        -5.0,
+        3.0
+      ]
+    },
+    {
+      "index": 163,
+      "mask": 10,
+      "top": [
+        -100.0,
+        30.5
+      ],
+      "bottom": [
+        -5.0,
+        3.0
+      ]
+    },
+    {
+      "index": 164,
+      "mask": 18,
+      "top": [
+        -100.0,
+        30.5
+      ],
+      "bottom": [
+        -5.0,
+        3.0
+      ]
+    }
+  ],
+  "terrain_ids_with_layers": 116,
+  "texture_rows": 499,
+  "df_materials": 23,
+  "df_displacement_slots": 12,
+  "region": {
+    "world": "dbea9f50604c5f429c7cdeeefd9b6920:solid",
+    "origin": [
+      10112,
+      1520,
+      10112
+    ],
+    "vertices": 282547,
+    "triangles": 558818,
+    "special_ids": {
+      "157": 861859,
+      "160": 43301,
+      "199": 60236,
+      "201": 8554,
+      "204": 219
+    },
+    "special_samples": 974169,
+    "special_corners_present": 136056,
+    "primary_zero": 40147,
+    "downward": 40812,
+    "nonzero_second_weight": 24126,
+    "nonzero_third_weight": 533,
+    "second_weight_below_32": 1883,
+    "surface": {
+      "all_slot_candidate_histogram": {
+        "0": 39,
+        "1": 217
+      },
+      "primary_unbound": 41459,
+      "any_unbound_weight": 41473,
+      "unbound_weight_fraction": 0.14673724360460383
+    },
+    "underworld": {
+      "all_slot_candidate_histogram": {
+        "0": 44,
+        "1": 211,
+        "2": 1
+      },
+      "primary_unbound": 65182,
+      "any_unbound_weight": 70115,
+      "unbound_weight_fraction": 0.23203114216395856
+    },
+    "fog_nonzero_same_box": 0,
+    "fog_9744_1568_9408_96cubed": {
+      "0": 354249,
+      "8": 396690,
+      "69": 133797
+    }
+  },
+  "scene": {
+    "first_wall_vertices": 450,
+    "positions_equal": true,
+    "pair_before": [
+      9.0
+    ],
+    "pair_after": [
+      297.0
+    ],
+    "changed_vertices": 450,
+    "tint_changed_attributes": false,
+    "y_range": [
+      -0.25,
+      1.0
+    ]
+  }
+}

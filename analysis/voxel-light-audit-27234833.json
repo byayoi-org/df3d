@@ -1,0 +1,276 @@
+{
+  "exe": "598f0973a2bc5752f0e9ce1f70a5fccbe1387f9b9a0a19100b8aa80dabdf21d6",
+  "kfc": "4c77a2a2b682a48d28d4979504fd829efe1bb680243e2737abe649b408a6cbc5",
+  "selection": {
+    "world": "dbea9f50604c5f429c7cdeeefd9b6920:solid",
+    "level": 6,
+    "origin": [
+      10112,
+      1520,
+      10112
+    ],
+    "size": [
+      256,
+      256,
+      256
+    ],
+    "spacing": 0.5,
+    "collision": false,
+    "source": "4c77a2a2b682a48d28d4979504fd829efe1bb680243e2737abe649b408a6cbc5"
+  },
+  "checked_variants": 728,
+  "building": {
+    "type_hash": "0xf7452b6b",
+    "bytes": 92872,
+    "material_slots": 86,
+    "rule_types": 35,
+    "model_slots": 2019,
+    "distinct_models": 2019,
+    "totals": {
+      "rules": 594,
+      "slots_with_rules": 75,
+      "Default": 71,
+      "Roof": 15
+    },
+    "active": {
+      "29": {
+        "mapping": "Default",
+        "samples": 861859,
+        "high_byte": {
+          "119": 861810,
+          "247": 49
+        },
+        "rules": 9,
+        "flags": {
+          "onDestructionEdge": 3,
+          "hideUnderRoof": 1,
+          "limitOnePerVoxel": 1,
+          "symmetrical": 0
+        },
+        "rule_types": [
+          "MaterialEdgeTop",
+          "MaterialEdgeBottom",
+          "VoxelEdgeSide",
+          "MaterialEdgeBottomCornerOuter",
+          "WallCeilingCorner",
+          "MaterialEdgeTopCornerOuter",
+          "VoxelEdgeSide",
+          "MaterialEdgeTop",
+          "VoxelEdgeBottom"
+        ],
+        "unique_model_indices": 26,
+        "model_refs": 42,
+        "gi_albedo_refs": 3
+      },
+      "32": {
+        "mapping": "Default",
+        "samples": 43301,
+        "high_byte": {
+          "119": 43295,
+          "247": 6
+        },
+        "rules": 4,
+        "flags": {
+          "onDestructionEdge": 0,
+          "hideUnderRoof": 1,
+          "limitOnePerVoxel": 0,
+          "symmetrical": 0
+        },
+        "rule_types": [
+          "MaterialEdgeTop",
+          "MaterialEdgeBottom",
+          "MaterialEdgeBottomCornerOuter",
+          "MaterialEdgeTopCornerOuter"
+        ],
+        "unique_model_indices": 10,
+        "model_refs": 10,
+        "gi_albedo_refs": 3
+      },
+      "71": {
+        "mapping": "Default",
+        "samples": 60236,
+        "high_byte": {
+          "119": 60236
+        },
+        "rules": 7,
+        "flags": {
+          "onDestructionEdge": 3,
+          "hideUnderRoof": 2,
+          "limitOnePerVoxel": 3,
+          "symmetrical": 0
+        },
+        "rule_types": [
+          "VoxelEdgeSide",
+          "WallEndSide",
+          "RoofTop",
+          "VoxelEdgeBottom",
+          "MaterialEdgeTop",
+          "VoxelEdgeBottom",
+          "SupportBeams"
+        ],
+        "unique_model_indices": 28,
+        "model_refs": 33,
+        "gi_albedo_refs": 3
+      },
+      "73": {
+        "mapping": "Default",
+        "samples": 8554,
+        "high_byte": {
+          "119": 7121,
+          "247": 1433
+        },
+        "rules": 9,
+        "flags": {
+          "onDestructionEdge": 3,
+          "hideUnderRoof": 0,
+          "limitOnePerVoxel": 0,
+          "symmetrical": 0
+        },
+        "rule_types": [
+          "MaterialEdgeTop",
+          "MaterialEdgeTopCornerOuter",
+          "WallFloorCorner",
+          "WallFloorCornerOuter",
+          "WallCeilingCorner",
+          "WallCeilingCornerOuter",
+          "VoxelEdgeTop",
+          "VoxelEdgeSide",
+          "VoxelEdgeTop"
+        ],
+        "unique_model_indices": 23,
+        "model_refs": 35,
+        "gi_albedo_refs": 3
+      },
+      "76": {
+        "mapping": "Roof",
+        "samples": 219,
+        "high_byte": {
+          "119": 209,
+          "247": 10
+        },
+        "rules": 8,
+        "flags": {
+          "onDestructionEdge": 4,
+          "hideUnderRoof": 0,
+          "limitOnePerVoxel": 0,
+          "symmetrical": 0
+        },
+        "rule_types": [
+          "RoofTop",
+          "RoofBottom",
+          "RoofBrokenSideRight",
+          "RoofSideLeft",
+          "RoofBrokenSideLeft",
+          "RoofBrokenTop",
+          "RoofSideRight",
+          "SupportBeams"
+        ],
+        "unique_model_indices": 18,
+        "model_refs": 48,
+        "gi_albedo_refs": 3
+      }
+    }
+  },
+  "terrain": {
+    "records": 246508,
+    "triangles": 475904,
+    "underground": 109607,
+    "wide_changes_material_or_weight": 79649,
+    "wide_changes_primary": 7924,
+    "area_changes_layer_or_weight": 103393,
+    "area_changes_dominant": 102907,
+    "secondary_nonzero": 24523,
+    "secondary_erased_records": 2010,
+    "secondary_decode_diff": 22614,
+    "max_secondary_abs_diff": 0.06862745098039214,
+    "nibble_rounding_diff": 6002,
+    "area_changed_by_primary": {
+      "10": 25407,
+      "86": 77005,
+      "87": 452,
+      "88": 411,
+      "92": 87,
+      "95": 31
+    },
+    "secondary_codes": {
+      "0": 469986,
+      "1": 6416,
+      "2": 7701,
+      "3": 7514,
+      "4": 1399
+    },
+    "independent_nibble_sum": {
+      "14": 3434,
+      "15": 241027,
+      "16": 2047
+    }
+  },
+  "area": {
+    "mapping_types": {
+      "Gameplay": 0,
+      "Decorative": 1
+    },
+    "medium_types": {
+      "Decorative": 0,
+      "Dangerous": 1,
+      "Deadly": 2,
+      "Cloud": 3,
+      "Tree": 4
+    },
+    "rows": 96,
+    "raw_with_halo": {
+      "0": 17984728
+    },
+    "active_lookup_rows": 95,
+    "fog_box": [
+      9744,
+      1568,
+      9408
+    ],
+    "fog_size": [
+      96,
+      96,
+      96
+    ],
+    "active_fog_samples": 530487
+  },
+  "textures": {
+    "used": 209,
+    "original_width": {
+      "16": 2,
+      "512": 1,
+      "1024": 39,
+      "2048": 128,
+      "4096": 39
+    },
+    "forward_plus": {
+      "array_width": 1024,
+      "reduced": 167
+    },
+    "gl": {
+      "array_width": 512,
+      "reduced": 206
+    }
+  },
+  "probes": {
+    "stride_samples": 4,
+    "cells": 262144,
+    "mixed": 13623,
+    "mixed_sampled_air": 4841,
+    "sky_full_stride": 116805,
+    "sky_fine_step": 116761,
+    "false_open": 44,
+    "affected_columns": 17,
+    "building_quads": 284795,
+    "adjacent_ordinary_solid": 133134
+  },
+  "fog": {
+    "records": 169,
+    "nonempty": 94,
+    "tiles": 6507,
+    "referenced_bytes": 26652672,
+    "world_records": 96,
+    "world_nonempty": 89,
+    "world_tiles": 6315
+  }
+}

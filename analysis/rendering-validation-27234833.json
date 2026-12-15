@@ -1,0 +1,222 @@
+{
+  "selection": {
+    "world": "dbea9f50604c5f429c7cdeeefd9b6920:solid",
+    "level": 6,
+    "origin": [
+      10112,
+      1520,
+      10112
+    ],
+    "size": [
+      256,
+      256,
+      256
+    ],
+    "spacing": 0.5,
+    "collision": false,
+    "source": "4c77a2a2b682a48d28d4979504fd829efe1bb680243e2737abe649b408a6cbc5"
+  },
+  "layers": 23,
+  "building_slots": [
+    29,
+    32,
+    71,
+    73,
+    76
+  ],
+  "levels": [
+    {
+      "level": 6,
+      "pages": 50,
+      "records": 246508,
+      "underground": 109607,
+      "terrain": 475904,
+      "missing": 0,
+      "submitted": 1444095,
+      "buildings": 569590
+    },
+    {
+      "level": 5,
+      "pages": 6,
+      "records": 53802,
+      "underground": 19553,
+      "terrain": 102802,
+      "missing": 0,
+      "submitted": 346560,
+      "buildings": 135298
+    },
+    {
+      "level": 4,
+      "pages": 1,
+      "records": 12017,
+      "underground": 3420,
+      "terrain": 22580,
+      "missing": 0,
+      "submitted": 84183,
+      "buildings": 32054
+    }
+  ],
+  "df_wall": {
+    "first_wall_vertices": 450,
+    "positions_equal": true,
+    "pair_before": [
+      6153.0
+    ],
+    "pair_after": [
+      6153.0
+    ],
+    "changed_vertices": 0,
+    "tint_changed_attributes": true,
+    "y_range": [
+      -0.25,
+      1.0
+    ]
+  },
+  "fog": [
+    {
+      "origin": [
+        10112,
+        1520,
+        10112
+      ],
+      "size": [
+        256,
+        256,
+        256
+      ],
+      "samples": {
+        "0": 16777216
+      }
+    },
+    {
+      "origin": [
+        9744,
+        1568,
+        9408
+      ],
+      "size": [
+        96,
+        96,
+        96
+      ],
+      "samples": {
+        "0": 354249,
+        "8": 396690,
+        "69": 133797
+      }
+    }
+  ],
+  "room": {
+    "unshadowed": {
+      "closed": {
+        "probe": 0,
+        "steps": 8,
+        "luma": 0.36405649781227
+      },
+      "open": {
+        "probe": 77,
+        "steps": 8,
+        "luma": 0.42484629154205
+      },
+      "sealed": {
+        "probe": 0,
+        "steps": 8,
+        "luma": 0.36405649781227
+      },
+      "dug": {
+        "probe": 77,
+        "steps": 8,
+        "luma": 0.42484629154205
+      },
+      "resealed": {
+        "probe": 0,
+        "steps": 8,
+        "luma": 0.36405649781227
+      }
+    },
+    "direct": {
+      "closed": {
+        "probe": 0,
+        "steps": 8,
+        "luma": 0.00392156885937
+      },
+      "open": {
+        "probe": 77,
+        "steps": 8,
+        "luma": 0.08952627331018
+      },
+      "sealed": {
+        "probe": 0,
+        "steps": 8,
+        "luma": 0.00392156885937
+      },
+      "dug": {
+        "probe": 77,
+        "steps": 8,
+        "luma": 0.09428156912327
+      },
+      "resealed": {
+        "probe": 0,
+        "steps": 8,
+        "luma": 0.00392156885937
+      }
+    },
+    "indirect": {
+      "closed": {
+        "probe": 0,
+        "steps": 8,
+        "luma": 0.0227113738656
+      },
+      "open": {
+        "probe": 77,
+        "steps": 8,
+        "luma": 0.24920471012592
+      },
+      "sealed": {
+        "probe": 0,
+        "steps": 8,
+        "luma": 0.0227113738656
+      },
+      "dug": {
+        "probe": 77,
+        "steps": 8,
+        "luma": 0.25032156705856
+      },
+      "resealed": {
+        "probe": 0,
+        "steps": 8,
+        "luma": 0.0227113738656
+      }
+    }
+  },
+  "benchmark": {
+    "cpu_ms": [
+      0.208,
+      0.912
+    ],
+    "detail_replacements": 48,
+    "frame_ms": [
+      16.653,
+      19.694
+    ],
+    "frames": 272,
+    "gpu_ms": [
+      2.55,
+      5.576
+    ],
+    "peak_pages": 56,
+    "peak_video_bytes": 1926395264,
+    "renderer": "forward_plus",
+    "request_ms": [
+      15.5,
+      19.161
+    ],
+    "return_pages": 50,
+    "size": "(3840, 2160)",
+    "swaps": 5,
+    "upload_ms": [
+      0.856,
+      4.365
+    ]
+  }
+}
