@@ -195,7 +195,7 @@ func _draw() -> void:
 	label(98, 77, "d f 3 d", 13, GOLD, 2)
 	draw_line(Vector2(211, 37), Vector2(211, 79), HAIR, 1)
 	draw_circle(Vector2(235, 45), 4, TEAL)
-	label(249, 51, "实时连接", 16, TEAL, 1)
+	label(249, 51, "已断开" if v.frozen else "实时连接", 16, GOLD if v.frozen else TEAL, 1)
 	label(335, 51, "暂停" if v.paused else "运行", 15, GOLD)
 	label(230, 77, "%s / %d×%d" % [v.region, v.dims.x, v.dims.y], 15, MUTE, 2)
 	box(Rect2(x, 22, 244, 318 if v.tour else 513))
@@ -282,14 +282,27 @@ func _draw() -> void:
 		PAPER
 	)
 	label(333, 134, "只读", 14, TEAL)
+	var ray_info: String = v.lighting.rays.summary() if v.lighting.rays else "硬件射线查询不可用"
+	var ry := 352 if v.tour else 547
+	var lines := ray_info.split("\n")
+	if ry+lines.size()*20+24<bottom-54:
+		box(Rect2(x,ry,244,lines.size()*20+22))
+		for i in lines.size():
+			label(x+16,ry+24+i*20,lines[i],14,TEAL if i==0 else MUTE)
 	if v.tour or v.immersion or v.inspect_room or v.interior.visible:
 		box(Rect2(22,162,295,40))
 		var mode := "场景光" if v.immersion else "剖面辅助光"
 		var lamp := "查看灯已开" if v.interior.visible else ("查看灯待命" if v.inspect_room else "查看灯已关")
 		label(39,188,mode + "  I      " + lamp + "  L",15,GOLD if v.interior.visible else TEAL)
-	if Time.get_ticks_msec() < v.render_until:
+	if v.frozen:
+		box(Rect2(22,214,490,40))
+		label(39,240,"画面已冻结 · "+v.offline,15,GOLD)
+	elif Time.get_ticks_msec() < v.render_until:
 		box(Rect2(22,214,295,40))
 		label(39,240,v.render_notice,15,PAPER)
+	elif v.frame_budget.pressure:
+		box(Rect2(22,214,295,40))
+		label(39,240,v.frame_budget.notice(),15,GOLD)
 	var eye_z := floori(eye.y + v.terrain.SLAB_DEPTH)
 	if v.tour:
 		if v.looking:
@@ -298,6 +311,9 @@ func _draw() -> void:
 		else:
 			box(Rect2(size.x / 2 - 129, 24, 258, 41))
 			label(size.x / 2 - 104, 51, "单击继续观光    Esc  退出", 16, TEAL)
+	elif v.entering:
+		box(Rect2(size.x / 2 - 168,24,336,41))
+		label(size.x / 2 - 142,51,"正在读取落点附近的地形和物件    Esc  取消",15,TEAL)
 	elif Time.get_ticks_msec() < v.tour_notice_until:
 		box(Rect2(size.x / 2 - 184, 24, 368, 41))
 		label(size.x / 2 - 163, 51, "附近没有安全落脚点，请选中已揭示的地面", 16, GOLD)

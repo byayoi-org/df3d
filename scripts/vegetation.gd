@@ -57,7 +57,7 @@ func woody(batch, p: Vector3, seed_n: int, sapling: bool, dead: bool) -> void:
 
 # Stagger several small root clusters across the tile, with taller and
 # shorter patches extending across block boundaries. No mutable RNG state.
-func ground(batch, p: Vector3, seed_n: int, material_name: String) -> void:
+func ground(batch, p: Vector3, seed_n: int, material_name: String, slope: Vector2i, walls: int) -> void:
 	var dry := material_name in ["GRASS_DRY", "GRASS_DEAD"]
 	var faded := material_name == "GRASS_DEAD"
 	var undergrowth := material_name == "PLANT"
@@ -73,11 +73,26 @@ func ground(batch, p: Vector3, seed_n: int, material_name: String) -> void:
 		var angle := phase + i*PlantMesh.GOLDEN_ANGLE
 		var radius := .45 * sqrt((i + .26) / count)
 		var at := p + Vector3(cos(angle), 0, sin(angle))*radius
+		var offset := at-p
+		if slope != Vector2i.ZERO:
+			var rise := .5+offset.dot(Vector3(slope.x,0,slope.y))
+			if rise>.8:
+				continue
+			at.y += rise-.035
+			if rise<.26 and h%4==0:
+				batch.prop("pebbles",at-Vector3.UP*.03,Vector3(.12,.08,.15),h%4)
+				continue
+		var edge := .5
+		for j in 4:
+			if walls & (1<<j):
+				edge = minf(edge,.5-offset.dot(Vector3.BACK.rotated(Vector3.UP,j*PI*.5)))
+		if edge<.07:
+			continue
 		var key: String = GRASSES[h % 2] if faded or h % 5 else "ryegrass"
 		if not dry and h % 7 == 0:
 			key = "daisies" if h % 35 == 0 else "dock"
 		var spread := 1.01 + .34*((h >> 5) & 255)/255.0
 		var size := Vector3(spread, height*(.79 + .41*((h >> 13) & 255)/255.0), spread)
-		var light := .85 + .23*((h >> 21) & 255)/255.0
+		var light := (.85 + .23*((h >> 21) & 255)/255.0)*lerpf(.65,1,smoothstep(.06,.26,edge))
 		var straw := (100 if faded else 48 + h % 44) if dry else 0
 		batch.put(key, at, size, straw, h % 101, light, 0, (h & 1023)/256.0)

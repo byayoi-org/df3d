@@ -59,6 +59,32 @@ inline void fit_density(const Grid &grid, Point &p, Point &normal) {
     }
 }
 
+// A marked edge has a single midpoint shared by both incident faces.
+template<class Midpoint, class Complete>
+void split_edges(Mesh &mesh, const std::vector<uint8_t> &detail, Midpoint midpoint, Complete complete) {
+    auto triangles = std::move(mesh.indices);
+    mesh.indices.clear();
+    mesh.indices.reserve(triangles.size());
+    for (size_t i = 0; i < triangles.size(); i += 3) {
+        const uint32_t a = triangles[i], b = triangles[i+1], c = triangles[i+2];
+        const int mask = detail[a] | (detail[b] << 1) | (detail[c] << 2);
+        if (mask == 7) {
+            complete(a,b,c);
+            const auto ab = midpoint(a,b,c), bc = midpoint(b,c,a), ca = midpoint(c,a,b);
+            mesh.indices.insert(mesh.indices.end(), {a,ab,ca, ab,b,bc, ca,bc,c, ab,bc,ca});
+        } else if (mask == 3 || mask == 5 || mask == 6) {
+            // A transition triangle shares exactly one subdivided edge.
+            const auto u = !detail[a] ? b : (!detail[b] ? c : a);
+            const auto v = !detail[a] ? c : (!detail[b] ? a : b);
+            const auto w = !detail[a] ? a : (!detail[b] ? b : c);
+            const auto mid = midpoint(u,v,w);
+            mesh.indices.insert(mesh.indices.end(), {u,mid,w, mid,v,w});
+        } else {
+            mesh.indices.insert(mesh.indices.end(), {a,b,c});
+        }
+    }
+}
+
 // Refine wood and stone. Both owners of an edge use its original endpoints
 // and the same density samples, including across levels and block boundaries.
 inline void refine_details(const Grid &grid, Mesh &mesh) {
@@ -106,29 +132,11 @@ inline void refine_details(const Grid &grid, Mesh &mesh) {
         }
         return mid;
     };
-    auto triangles = std::move(mesh.indices);
-    mesh.indices.clear();
-    mesh.indices.reserve(triangles.size());
-    for (size_t i = 0; i < triangles.size(); i += 3) {
-        const uint32_t a = triangles[i], b = triangles[i+1], c = triangles[i+2];
-        const int mask = detail[a] | (detail[b] << 1) | (detail[c] << 2);
-        if (mask == 7) {
-            ++rings[a].faces;
-            ++rings[b].faces;
-            ++rings[c].faces;
-            const auto ab = midpoint(a,b,c), bc = midpoint(b,c,a), ca = midpoint(c,a,b);
-            mesh.indices.insert(mesh.indices.end(), {a,ab,ca, ab,b,bc, ca,bc,c, ab,bc,ca});
-        } else if (mask == 3 || mask == 5 || mask == 6) {
-            // A transition triangle shares exactly one subdivided edge.
-            const auto u = !detail[a] ? b : (!detail[b] ? c : a);
-            const auto v = !detail[a] ? c : (!detail[b] ? a : b);
-            const auto w = !detail[a] ? a : (!detail[b] ? b : c);
-            const auto mid = midpoint(u,v,w);
-            mesh.indices.insert(mesh.indices.end(), {u,mid,w, mid,v,w});
-        } else {
-            mesh.indices.insert(mesh.indices.end(), {a,b,c});
-        }
-    }
+    split_edges(mesh, detail, midpoint, [&](uint32_t a, uint32_t b, uint32_t c) {
+        ++rings[a].faces;
+        ++rings[b].faces;
+        ++rings[c].faces;
+    });
     for (size_t i = 0; i < mesh.vertices.size(); ++i) {
         if (i < original) {
             if (!detail[i]) continue;

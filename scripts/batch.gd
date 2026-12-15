@@ -7,10 +7,12 @@ var bevel_bounds := {}
 var offset := Vector3.ZERO
 var factor := 1.0
 var finish_id := 0
+var dye := -1
 var layers := Vector2i(-1, -1)
 var brushes
 # Optional world-space bounds for solid fixtures, using the exact fitted instance.
 var obstacles: Variant = null
+var fitted := Transform3D.IDENTITY
 
 
 func _init(library) -> void:
@@ -19,6 +21,7 @@ func _init(library) -> void:
 
 func use_material(row: Dictionary, replace_layers := true) -> void:
 	finish_id = row.get("id", 0)
+	dye = -1
 	layers = row.built if finish_id and replace_layers else Vector2i(-1, -1)
 
 
@@ -65,6 +68,10 @@ func put_basis(key: String, p: Vector3, transform: Basis, mat: int, side := -1, 
 	if finish_id:
 		mat += (finish_id & 63) << 5
 		side += (finish_id >> 6) << 5
+	if dye>=0 and not brushes.sizes.has(key):
+		# Negative W carries three 7-bit dye channels and the hinge bit.
+		var rgb := ((dye>>17)<<14) | (((dye>>9)&127)<<7) | ((dye>>1)&127)
+		style = -1-(rgb<<1)-(style&1)
 	if not buffers.has(key):
 		buffers[key] = PackedFloat32Array()
 	buffers[key].append_array(
@@ -91,8 +98,9 @@ func put_basis(key: String, p: Vector3, transform: Basis, mat: int, side := -1, 
 	)
 
 
-func make() -> Node3D:
-	var group := Node3D.new()
+func make(group: Node3D = null, handles: Variant = null) -> Node3D:
+	if not group:
+		group = Node3D.new()
 	for key in buffers:
 		var mm := MultiMesh.new()
 		mm.transform_format = MultiMesh.TRANSFORM_3D
@@ -100,8 +108,16 @@ func make() -> Node3D:
 		mm.mesh = brushes.meshes[key]
 		mm.instance_count = buffers[key].size() / 16
 		mm.buffer = buffers[key]
+		preload("res://scripts/ray_scene.gd").batch(mm,key,buffers[key])
+		if handles != null and (key in ["door","hatch"] or key.begins_with("inlay_")):
+			handles[key] = mm
 		var node := MultiMeshInstance3D.new()
 		node.multimesh = mm
+		if key == "door":
+			node.extra_cull_margin = .86
+		if key.begins_with("wick_") or key in ["auto_lamp_mushroom","auto_lamp_carpet","glazing"]:
+			# The bracket, oil cup, shade and cage remain shadow casters.
+			node.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 		group.add_child(node)
 		if bevels.has(key):
 			var parts := {}
@@ -128,4 +144,5 @@ func prop(key:String,center:Vector3,limit:Vector3,turn:=0,state:=0,keep_width:=f
 	# The AABB already includes the source voxel dimensions. Applying the
 	# nominal brush size again would shrink a loose stone below its slot.
 	var basis := Basis(Vector3.UP, turn * PI / 2).scaled(Vector3(width, height, width))
-	put_basis(key, center - basis * anchor, basis, 0, 0, 1, state)
+	fitted = Transform3D(basis,center-basis*anchor)
+	put_basis(key, fitted.origin, basis, 0, 0, 1, state)

@@ -1,12 +1,13 @@
 shader_type spatial;
 // Refraction already includes the opaque scene. Keep only the nearest water
 // surface, even when a bank or another section is submitted after it.
-render_mode cull_disabled, depth_draw_always;
+render_mode cull_disabled, depth_draw_always, fog_disabled;
 #include "res://shaders/visibility.gdshaderinc"
 #include "res://shaders/surface.gdshaderinc"
 uniform sampler2D depth_map : hint_depth_texture, filter_nearest, repeat_disable;
 uniform sampler2D scene_map : hint_screen_texture, filter_linear_mipmap, repeat_disable;
 uniform bool magma;
+#include "res://shaders/room_capture.gdshaderinc"
 uniform float snapshot_time=-1.;
 
 float view_depth(vec2 uv, mat4 inv_projection) {
@@ -89,7 +90,11 @@ void fragment() {
 		vec3 p = (INV_VIEW_MATRIX*vec4(VERTEX,1.)).xyz;
 		vec3 n = normalize(mat3(INV_VIEW_MATRIX)*NORMAL);
 		vec4 field = irradiance(p,n);
-		RADIANCE = fortress_radiance(field);
+		vec4 capture = vec4(0.0);
+		if (use_room_atlas) {
+			capture = room_capture(p+n*.018,reflect(normalize(p-CAMERA_POSITION_WORLD),n),ROUGHNESS);
+		}
+		RADIANCE = capture.a>.5 ? capture : room_reflection(p,n,CAMERA_POSITION_WORLD,ROUGHNESS,field);
 		IRRADIANCE = fortress_ambient(field,n,ambient_scale);
 	}
 	ALPHA=1.0;

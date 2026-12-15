@@ -9,8 +9,11 @@ const BASE := {2048:0, 1024:128, 512:256, 256:384, 16:512}
 var file: FileAccess
 var info: Dictionary
 var prop_textures := {}
+var mips := preload("res://scripts/resident_mips.gd").new()
+var ray_maps := {}
 var props := {}
 var diffuse := {}
+var reflectance := PackedVector4Array()
 
 
 static func round_directions(arrays: Array) -> void:
@@ -99,6 +102,9 @@ func terrain(shader: ShaderMaterial) -> bool:
 		var color:=diffuse_mip(material.channels.albedo).srgb_to_linear()
 		var metal:=diffuse_mip(material.channels.metallic).r if material.channels.has("metallic") else 0.0
 		diffuse[surface.size()]=Vector3(color.r,color.g,color.b)*(1.0-metal)
+		var roughness := diffuse_mip(material.channels.roughness).r
+		var finish := roundi(metal*255.)*256+roundi(roughness*255.)
+		reflectance.append(Vector4(color.r,color.g,color.b,finish))
 		var slots := {}
 		for channel in material.channels:
 			var ref: String = material.channels[channel]
@@ -123,6 +129,7 @@ func terrain(shader: ShaderMaterial) -> bool:
 		var texture := Texture2DArray.new()
 		if texture.create_from_images(images) != OK:
 			return false
+		mips.register(texture,groups[key],info.textures,FORMATS)
 		shader.set_shader_parameter(key, texture)
 	shader.set_shader_parameter("surface",surface)
 	shader.set_shader_parameter("extra",extra)
@@ -140,6 +147,7 @@ func make_material(data: Dictionary) -> ShaderMaterial:
 			if not image or image.is_empty():
 				return null
 			prop_textures[ref] = ImageTexture.create_from_image(image)
+			mips.register(prop_textures[ref],[ref],info.textures,FORMATS)
 		result.set_shader_parameter(channel+"_map",prop_textures[ref])
 	result.set_shader_parameter("cutout",(int(data.flags)&2)!=0)
 	result.set_shader_parameter("two_sided",(int(data.flags)&4)!=0)
@@ -230,10 +238,44 @@ static func leaf_cluster(meshes: Dictionary, mesh: ArrayMesh, index: int, vertic
 	meshes[prefix + "leaf_stems"] = wood
 
 
+# Use the model's authored colour, coverage and MRA channels, including
+# the native mip chain. No texture readback from the running renderer.
+func ray_material(id: String) -> PackedByteArray:
+	if ray_maps.has(id):
+		return ray_maps[id]
+	var channels: Dictionary = info.surfaces[id].channels
+	var data := PackedByteArray()
+	data.resize(16)
+	for i in 2:
+		var key: String = ["albedo","material"][i]
+		if not channels.has(key):
+			return PackedByteArray()
+		var texture: Dictionary = info.textures[channels[key]]
+		var width := int(texture.width)
+		var height := int(texture.height)
+		var block := 8 if int(texture.format) in [131,132,139] else 16
+		var offset := int(texture.offset)
+		while maxi(width,height)>=128:
+			offset += ((width+3)/4)*((height+3)/4)*block
+			width = maxi(1,width/2)
+			height = maxi(1,height/2)
+		file.seek(offset)
+		var bytes := file.get_buffer(((width+3)/4)*((height+3)/4)*block)
+		var plane := Image.create_from_data(width,height,false,FORMATS[int(texture.format)],bytes)
+		if not plane:
+			return PackedByteArray()
+		if plane.is_compressed() and plane.decompress()!=OK:
+			return PackedByteArray()
+		plane.convert(Image.FORMAT_RGBA8)
+		data.encode_u32(i*8,plane.get_width())
+		data.encode_u32(i*8+4,plane.get_height())
+		data.append_array(plane.get_data())
+	ray_maps[id] = data
+	return data
+
+
 func load_into(data: Dictionary, meshes: Dictionary, shader: ShaderMaterial) -> bool:
 	info = data
-	if data.get("schema",0)!=5:
-		return false
 	file = FileAccess.open("res://.local/assets.bin",FileAccess.READ)
 	if not file or file.get_length()!=int(data.bytes):
 		return false
@@ -258,10 +300,26 @@ func load_into(data: Dictionary, meshes: Dictionary, shader: ShaderMaterial) -> 
 			if mesh.get_surface_count()!=index+1:
 				return false
 			mesh.surface_set_material(index,props[s.material])
+			var mat: ShaderMaterial = props[s.material]
+			if not mat.get_shader_parameter("foliage") and not mat.get_shader_parameter("skinned"):
+				const Rays = preload("res://scripts/ray_scene.gd")
+				var flags := Rays.LEAF if mat.get_shader_parameter("is_leaf") else 0
+				if not mat.get_shader_parameter("main_surface"):
+					flags |= Rays.ACCESSORY
+				if mat.get_shader_parameter("keep_fittings"):
+					flags |= Rays.FITTINGS
+				var maps := ray_material(s.material)
+				if not maps.is_empty():
+					flags |= Rays.TEXTURED
+					if mat.get_shader_parameter("cutout"):
+						flags |= Rays.CUTOUT
+				if not maps.is_empty() or not mat.get_shader_parameter("cutout"):
+					Rays.retain(mesh,a,flags,maps)
 			# Keep the source sapling intact for standalone instances.
 			if key == "sapling" and data.surfaces[s.material].channels.has("translucency"):
 				leaf_cluster(meshes, mesh, index, a[Mesh.ARRAY_VERTEX], shader)
 				leaf_cluster(meshes, mesh, index, a[Mesh.ARRAY_VERTEX], shader, true)
 		meshes[key] = mesh
 	file.close()
+	ray_maps.clear()
 	return meshes.has("leaves")

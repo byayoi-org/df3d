@@ -17,7 +17,7 @@ from worlds import CACHE, INDEX, LOCAL, WORKER
 class World:
     def __init__(self, name=None, level=6):
         index = json.loads(INDEX.read_text('utf-8'))
-        if index['schema'] != 1 or CACHE.stat().st_size != index['bytes']:
+        if CACHE.stat().st_size != index['bytes']:
             raise ValueError('Incomplete world cache; run tools/worlds.py')
         self.contents = index['contents']
         records = index['records']
@@ -132,7 +132,7 @@ class World:
             stats['source'] = json.loads(INDEX.read_text('utf-8'))['source']
             if render:
                 from render_region import generate
-                generate(stats, LOCAL/'render-v4',publish=True)
+                generate(stats, LOCAL/'render',publish=True)
             temp.replace(target)
             (LOCAL / 'region.json').write_text(json.dumps(stats), encoding='utf-8')
         finally:

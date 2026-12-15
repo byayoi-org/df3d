@@ -14,6 +14,8 @@ const RAMP := 16
 const TRUNK := 128
 const BOULDER := 256
 const PEBBLES := 512
+const Ramps = preload("res://scripts/ramps.gd")
+const RAMP_CORNERS := 10
 const DENSITY := RAMP | BOULDER | PEBBLES
 const PARTIAL := WINDOW | DENSITY | TRUNK
 var density_samples := {}
@@ -44,6 +46,7 @@ var occupancy := PackedInt32Array()
 var sources := PackedByteArray()
 # Byte fields remain readable by diagnostics. Transport and GPU storage are HDR.
 var injected := PackedVector3Array()
+var direct := PackedVector3Array()
 var hdr := PackedFloat32Array()
 var materials := []
 var roof:MultiMeshInstance3D
@@ -59,14 +62,17 @@ var below_cut := false
 var filtered := true
 var transition_fill := 0.0
 var links: ImageTexture
+var surfaces: ImageTexture
 var transport := PackedByteArray() # R = open half-rays, GBA = incoming light direction
 var half_rays := {}
+var panes := {}
 var door_shadows: MultiMeshInstance3D
-var lamp_color := Color("#ffad58")
+var lamp_color := preload("res://scripts/terrain_lights.gd").FIRE
 var lamp_range := 3.6
 var lamp_power := 1.35
 const DIRECTIONS := [Vector3.RIGHT,Vector3.LEFT,Vector3.BACK,Vector3.FORWARD,Vector3.UP,Vector3.DOWN]
 const VALID := 64
+const CLEAR_PATCH := 128
 
 
 func initialize(parent:Node3D, shaders:Array) -> void:
@@ -157,6 +163,8 @@ func detail_blocked(mask:int,point:Vector3) -> bool:
 		# A centered approximation for probe rays through a partial tile.
 		var radius := .24 + (.16 * maxf(0.,1.-point.y*2.) if mask&SLAB else 0.)
 		return Vector2(point.x-.5,point.z-.5).length_squared() < radius*radius
+	if mask >> RAMP_CORNERS:
+		return point.y <= Ramps.height(mask >> RAMP_CORNERS, point)
 	var x:=clampi(floori(point.x*8),0,7)
 	var y:=clampi(floori(point.y*8),0,7)
 	var z:=clampi(floori(point.z*8),0,7)
@@ -182,6 +190,12 @@ func obstruction(cell: Vector3i) -> int:
 
 
 func clear_line(a:Vector3,b:Vector3) -> bool:
+	return transmission(a,b)!=Vector3.ZERO
+
+
+func transmission(a: Vector3,b: Vector3) -> Vector3:
+	var throughput := Vector3.ONE
+	var layers := 0
 	# Traverse plane crossings in order, including the higher cell's bottom slab.
 	var cell := Vector3i(a.floor())
 	var end := Vector3i(b.floor())
@@ -198,17 +212,25 @@ func clear_line(a:Vector3,b:Vector3) -> bool:
 	while true:
 		var mask := obstruction(cell)
 		if mask&CLOSED:
-			return false
+			return Vector3.ZERO
 		var axis := next.min_axis_index()
+		if mask&WINDOW:
+			var index := local_index(cell)
+			if panes.has(index):
+				layers += 1
+				if layers>2:
+					return Vector3.ZERO
+				var pane: Color = panes[index]
+				throughput *= Vector3.ONE*.82*.7+Vector3(pane.r,pane.g,pane.b)*.3
 		if mask&PARTIAL:
 			var leave := minf(1.0,next[axis])
 			if entry == 0.0 and detail_blocked(mask,a-Vector3(cell)):
-				return false
+				return Vector3.ZERO
 			var ticks := maxi(1,ceili((leave-entry)*ray.length()*16))
 			for k in ticks:
 				var hit := a+ray*lerpf(entry,leave,(k+.5)/ticks)
 				if detail_blocked(mask,hit-Vector3(cell)):
-					return false
+					return Vector3.ZERO
 		if cell == end:
 			break
 		var prev := cell
@@ -219,8 +241,8 @@ func clear_line(a:Vector3,b:Vector3) -> bool:
 			var upper := prev if direction.y<0 else cell
 			var ceiling := obstruction(upper)
 			if ceiling&SLAB:
-				return false
-	return true
+				return Vector3.ZERO
+	return throughput
 
 
 func update(terrain,entities,focus:Vector3,level:int,lights:Array,immersion:bool) -> void:
@@ -247,6 +269,7 @@ func scroll(delta:Vector3i) -> bool:
 		old_openings[i]=old_openings[j]
 		sources.encode_u32(i*4,sources.decode_u32(j*4))
 		injected[i]=injected[j]
+		direct[i]=direct[j]
 		transport.encode_u32(i*4,transport.decode_u32(j*4))
 		for layer in propagation:
 			layer[i]=layer[j]
@@ -258,7 +281,7 @@ func scroll(delta:Vector3i) -> bool:
 
 func prepare(terrain, entities, focus:Vector3, level:int, immersion:bool) -> void:
 	var start := Vector3i(floori(focus.x/8)*8-32,level-1,floori(focus.z/8)*8-32)
-	var signature := hash([entities.details,entities.objects,terrain.canopy,terrain.upper,terrain.materials.revision,terrain.lower,filtered])
+	var signature := hash([entities.geometry_revision,terrain.canopy,terrain.upper,terrain.materials.revision,terrain.lower,filtered])
 	var delta:=start-origin
 	moved=start!=origin
 	dirty=dirty or moved or signature!=object_hash or immersive!=immersion
@@ -429,9 +452,14 @@ func rebuild(terrain,entities) -> void:
 			if x<0 or z<0 or x>=SIDE or z>=SIDE:
 				continue
 			var info:Array=terrain.brushes.tiles[id]
-			if info[0] in terrain.OPEN_SHAPES:
-				continue
 			var h := key.z-origin.y
+			if info[0] in terrain.OPEN_SHAPES:
+				# Treads intercept overhead sky. Leave the shaft open to
+				# lamp light and diffuse transport between storeys.
+				if info[0] == "STAIR_DOWN" or info[0] == "STAIR_UPDOWN":
+					var column := x + z * SIDE
+					cap[column] = maxi(cap[column], h)
+				continue
 			var mask := SLAB
 			if not terrain.canopy and info[1] == "MUSHROOM":
 				continue
@@ -445,6 +473,10 @@ func rebuild(terrain,entities) -> void:
 						mask=TRUNK | (SLAB if form&terrain.GROUND else 0)
 			elif info[0]=="WALL":
 				mask|=CLOSED
+			elif Ramps.built(info):
+				var corners: int = terrain.ramp_profile(origin.x+x, origin.z+z, key.z) & Ramps.HIGH
+				if corners:
+					mask |= RAMP | (corners << RAMP_CORNERS)
 			elif info[0]=="RAMP":
 				mask|=RAMP|(terrain.climb(origin.x+x,origin.z+z,key.z)<<5)
 			elif info[0] in ["BOULDER","PEBBLES"]:
@@ -456,11 +488,12 @@ func rebuild(terrain,entities) -> void:
 			var index := x+z*SIDE+h*AREA
 			if h<LEVELS:
 				occupancy[index]=mask
-				if mask&CLOSED:
+				if mask&(SLAB|CLOSED):
 					surface[index]=reflectance(terrain,key,i,cells[i])
 			if h>=2:
 				blockers[origin+Vector3i(x,h,z)]=mask
 	var doors := []
+	panes.clear()
 	for p:Vector3i in entities.details:
 		var pos := Vector3i(p.x,p.z,p.y)
 		var q := pos-origin
@@ -481,6 +514,11 @@ func rebuild(terrain,entities) -> void:
 			var rotated: bool = terrain.tile_info(p.x,p.y-1,p.z)[0] == "WALL" and terrain.tile_info(p.x,p.y+1,p.z)[0] == "WALL"
 			if kind.begins_with("building_window"):
 				mask = WINDOW | (32 if rotated else 0)
+				if i>=0:
+					var row: PackedByteArray = entities.object_rows[details[0]]
+					var raw: Dictionary = terrain.materials.entries.get(row.decode_u16(row.size()-2),{})
+					var glass: Color = raw.get("color",Color(.79,.88,.92))
+					panes[i] = glass.srgb_to_linear()
 			else:
 				mask = CLOSED
 				# The display leaf can fade as a visitor walks through. Keep its
@@ -545,12 +583,51 @@ func rebuild(terrain,entities) -> void:
 	for i in CELLS:
 		if occupancy[i]&CLOSED:
 			continue
-		if cap[i%AREA]<=i/AREA:
+		var local := Vector3i(origin.x+i%SIDE,origin.z+(i%AREA)/SIDE,origin.y+i/AREA)
+		if not terrain.known(local):
+			occupancy[i] |= CLOSED | SLAB
+			transport[4*i] = 0
+			continue
+		if cap[i%AREA]<=i/AREA and terrain.get_cell(local.x,local.y,local.z)&(1<<20):
 			base[4*i+3]=102 if occupancy[i]&LEAVES else 255
 			base[4*i]=18
 			base[4*i+1]=22
 			base[4*i+2]=29
+	# A 4x4 horizontal run may skip interior boundaries only when every
+	# cell is revealed and contains no thin or partial obstruction. Always
+	# resolve floor crossings and the edge of the patch separately.
+	for row in range(0,SIDE*LEVELS,4):
+		for col in range(0,SIDE,4):
+			var start := row*SIDE+col
+			var clear_patch := true
+			for k in 16:
+				var i := start+(k>>2)*SIDE+(k&3)
+				if occupancy[i]&~SLAB or (transport[4*i]&(VALID|15))!=(VALID|15):
+					clear_patch=false
+					break
+			if clear_patch:
+				for k in 16:
+					transport[4*(start+(k>>2)*SIDE+(k&3))] |= CLEAR_PATCH
 	roof.multimesh=shadow_boxes(poses)
+	# Preserve the colour of a surface even when it faces away from the
+	# camera. Unobserved cells have zero coverage and cannot return sky.
+	var faces := PackedByteArray()
+	faces.resize(CELLS*4)
+	for i in CELLS:
+		if panes.has(i) and not occupancy[i]&CLOSED:
+			var color: Color = panes[i]
+			faces.encode_u32(4*i,Color(color,.5).to_abgr32())
+			continue
+		if surface[i]==Vector3.ZERO:
+			continue
+		for c in 3:
+			faces[4*i+c] = clampi(roundi(surface[i][c]*255.0),0,255)
+		faces[4*i+3] = 255
+	var layer := Image.create_from_data(SIDE,SIDE*LEVELS,false,Image.FORMAT_RGBA8,faces)
+	if surfaces:
+		surfaces.update(layer)
+	else:
+		surfaces = ImageTexture.create_from_image(layer)
 
 
 func shadow_boxes(poses: Array) -> MultiMesh:
@@ -572,26 +649,33 @@ func neighbour(i:int,delta:int) -> int:
 	return j
 
 
-func illuminate(lights:Array) -> void:
-	var signature := hash([lights,lamp_color,lamp_power,lamp_range])
+func illuminate(lights:Array, colors := {}, active := []) -> void:
+	var signature := hash([lights,colors,lamp_color,lamp_power,lamp_range,active])
 	if not refresh and signature==light_hash:
 		return
 	generation+=1
 	light_hash=signature
 	var before:=sources
 	var last_injected:=injected
+	var last_direct:=direct
+	direct=PackedVector3Array()
+	direct.resize(CELLS)
 	injected=PackedVector3Array()
 	injected.resize(CELLS)
 	sources=base.duplicate()
-	var linear := lamp_color.srgb_to_linear()
-	var flux := Vector3(linear.r,linear.g,linear.b) * (144.0*lamp_power/1.35)
 	var extent := ceili(lamp_range)
 	for p:Vector3 in lights:
 		var i := local_index(Vector3i(p.floor()))
 		if accepts_lamp(p):
+			var color: Color = colors.get(p, lamp_color)
+			var linear := color.srgb_to_linear()
+			var flux := Vector3(linear.r,linear.g,linear.b) * (112.0*lamp_power/1.35)
 			# Unscattered paths are evaluated once per change, before diffuse
 			# exchange. Offset samples respect partial window and slab coverage.
 			injected[i]+=flux
+			var explicit_light := active.has(p)
+			if explicit_light:
+				direct[i]+=flux
 			var center:=Vector3i(p.floor())
 			for h in LEVELS:
 				for x in range(-extent,extent+1):
@@ -602,8 +686,11 @@ func illuminate(lights:Array) -> void:
 							continue
 						var target:=Vector3(cell)+Vector3(.5,.46,.5)
 						var distance:=p.distance_to(target)
-						if distance<lamp_range and clear_line(p,target):
-							injected[j]+=flux*pow(1.-distance/lamp_range,2.)
+						if distance<lamp_range:
+							var contribution := flux*transmission(p,target)*pow(1.-distance/lamp_range,2.)
+							injected[j]+=contribution
+							if explicit_light:
+								direct[j]+=contribution
 			for k in 3:
 				sources[i*4+k] = clampi(roundi(injected[i][k]),0,255)
 	var full := moved or before.is_empty()
@@ -611,7 +698,7 @@ func illuminate(lights:Array) -> void:
 	var dirty_cells := PackedByteArray()
 	dirty_cells.resize(CELLS)
 	for i in CELLS:
-		if full or injected[i]!=last_injected[i] or (refresh and (occupancy[i]!=old_occupancy[i] or surface[i]!=old_surface[i] or openings[i]!=old_openings[i])) or before.decode_u32(4*i)!=sources.decode_u32(4*i):
+		if full or injected[i]!=last_injected[i] or direct[i]!=last_direct[i] or (refresh and (occupancy[i]!=old_occupancy[i] or surface[i]!=old_surface[i] or openings[i]!=old_openings[i])) or before.decode_u32(4*i)!=sources.decode_u32(4*i):
 			changed.append(i)
 			dirty_cells[i]=1
 	# Never reuse light that could have crossed a newly sealed opening.
@@ -654,9 +741,9 @@ func illuminate(lights:Array) -> void:
 		field.encode_u32(4*i,sources.decode_u32(4*i))
 		energy[i]=Vector3(base[i*4],base[i*4+1],base[i*4+2])+injected[i]
 		for k in 3:
-			hdr[i*4+k]=energy[i][k]/255.
+			hdr[i*4+k]=maxf(0.,energy[i][k]-direct[i][k])/255.
 		hdr[i*4+3]=base[i*4+3]/255.
-		bounce[i]=Vector3.ZERO
+		bounce[i]=surface[i]*.44 if occupancy[i]&SLAB else Vector3.ZERO
 		if occupancy[i]&CLOSED:
 			continue
 		for d in STEPS:
@@ -682,7 +769,7 @@ func step() -> void:
 		for side in 6:
 			var d: int = STEPS[side]
 			var j:=neighbour(i,d)
-			if j>=0 and not occupancy[j]&CLOSED:
+			if j>=0 and connected(i,side):
 				var axis:=0 if absi(d)==1 else (2 if absi(d)==SIDE else 1)
 				var light := energy[j]*(openings[i][axis]*openings[j][axis])
 				incoming += light
@@ -694,13 +781,17 @@ func step() -> void:
 				transport[4*i+1+k] = clampi(roundi(128.0+127.0*moment[k]/weight),1,255)
 		# Six equal solid angles. Missing faces absorb flux. Even perfectly
 		# reflecting walls leave a row sum below one, so loops cannot amplify it.
-		var albedo := Vector3(.73,.73,.73)+bounce[i].min(Vector3.ONE*.23)
+		var albedo := Vector3(.66,.66,.66)+bounce[i].min(Vector3.ONE*.29)
 		var transfer := albedo*((.48 if occupancy[i]&LEAVES else 1.)/6.)
 		var sky := propagation[0][i]-injected[i]
-		var value:=sky*(Vector3.ONE-transfer*6.)+incoming*transfer+injected[i]
+		var ground := surface[i]*.26 if occupancy[i]&SLAB else Vector3.ZERO
+		var value := sky*(Vector3.ONE-transfer*6.+ground)+incoming*transfer+injected[i]
 		output[i]=value
 		for k in 3:
-			hdr[4*i+k]=value[k]/255.
+			# Direct lamps still illuminate neighbouring surfaces and
+			# participate in the next bounce. The rasterizer already paid
+			# for their first leg at this receiver.
+			hdr[4*i+k]=maxf(0.,value[k]-direct[i][k])/255.
 			field[4*i+k]=mini(255,roundi(value[k]))
 	upload()
 
@@ -723,5 +814,6 @@ func upload() -> void:
 		material.set_shader_parameter("use_probes",true)
 		material.set_shader_parameter("probes",texture)
 		material.set_shader_parameter("probe_links",links)
+		material.set_shader_parameter("probe_surfaces",surfaces)
 		material.set_shader_parameter("filtered_probes",filtered)
 		material.set_shader_parameter("probe_origin",Vector3(origin))

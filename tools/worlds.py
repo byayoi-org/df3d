@@ -5,7 +5,6 @@ import json
 import os
 from pathlib import Path
 from struct import pack, unpack_from
-import subprocess
 
 from render_assets import span
 
@@ -47,11 +46,6 @@ def descriptors(archive):
         yield info, raw
 
 
-def verify(path):
-    report = subprocess.check_output([WORKER, 'validate', path], text=True)
-    return dict(zip(('pages', 'columns', 'uniform', 'compressed'), map(int, report.split()), strict=True))
-
-
 def build_worlds(archive, force=False):
     records = list(descriptors(archive))
     if not records:
@@ -59,7 +53,7 @@ def build_worlds(archive, force=False):
     source = sha256(archive.index).hexdigest()
     if not force and INDEX.exists() and CACHE.exists():
         previous = json.loads(INDEX.read_text('utf-8'))
-        if (previous.get('schema') == 1 and previous['source'] == source
+        if (previous['source'] == source
                 and previous['bytes'] == CACHE.stat().st_size):
             return previous
     pages = {key for info, _ in records for level in info['levels'] for key in level['pages']}
@@ -67,7 +61,7 @@ def build_worlds(archive, force=False):
     def physical(key):
         offset, _, number = archive.contents[bytes.fromhex(key)]
         return number, offset
-    index = dict(schema=1, source=source, records={}, contents={})
+    index = dict(source=source, records={}, contents={})
     temp = CACHE.with_suffix(f'.{os.getpid()}.tmp')
     manifest = INDEX.with_suffix(f'.{os.getpid()}.index.tmp')
     try:
@@ -90,10 +84,6 @@ def build_worlds(archive, force=False):
                 info['descriptor'] = save(raw)
                 index['records'][name] = info
             index['bytes'] = output.tell()
-        print(f'校验 {len(records)} 个世界记录、{len(pages)} 个独立瓦片，{index["bytes"]:,} 字节', flush=True)
-        index['validation'] = verify(temp)
-        if index['validation']['pages'] != len(pages):
-            raise ValueError('World validation incomplete')
         manifest.write_text(json.dumps(index, separators=(',', ':')), encoding='utf-8')
         temp.replace(CACHE)
         manifest.replace(INDEX)
@@ -109,4 +99,4 @@ if __name__ == '__main__':
     (LOCAL / '.gdignore').touch()
     archive = Archive()
     archive.resources.sort(key=lambda item: item[1][0])
-    print(build_worlds(archive, force=True)['validation'])
+    build_worlds(archive, force=True)

@@ -36,8 +36,7 @@ struct Grid {
         return col + stride[1] * row + stride[2] * depth;
     }
     void insert(Bytes page, Coord origin) {
-        Counts stats;
-        tile(page, stats, [&](int block_x, int block_y, int block_z, int count, uint16_t uniform, const Brick *brick) {
+        tile(page, [&](int block_x, int block_y, int block_z, int count, uint16_t uniform, const Brick *brick) {
             const int left = origin[0] + halo + 8 * block_x;
             const int bottom = origin[1] + halo + 8 * block_y;
             const int back = origin[2] + halo + 8 * block_z;
@@ -100,6 +99,7 @@ struct Mesh {
     std::vector<Layers> layers;
     std::vector<std::array<float, 4>> styles;
     std::vector<uint32_t> indices;
+    std::vector<Coord> sourceCells, faceOwners;
 };
 
 inline int corner(int number, int axis) { return (number >> axis) & 1; }
@@ -150,7 +150,7 @@ inline Layers material_weights(const Grid &grid, ptrdiff_t cell, Point local, Po
 class Surface {
     const Grid &grid;
     Mesh mesh;
-    bool wide;
+    bool wide, provenance;
     std::vector<float> field;
     std::vector<uint32_t> cells;
     std::array<ptrdiff_t, 8> offsets;
@@ -185,6 +185,11 @@ class Surface {
         }
         if (mesh.vertices.size() >= UINT32_MAX) throw std::overflow_error("32-bit index overflow");
         cached = uint32_t(mesh.vertices.size());
+        if(provenance) {
+            Coord at;
+            for(int a=0;a<3;++a)at[a]=int(cell/grid.stride[a]%grid.size[a])-halo;
+            mesh.sourceCells.push_back(at);
+        }
         mesh.vertices.push_back(position);
         mesh.normals.push_back(normal);
         mesh.layers.push_back(material_weights(grid, cell, local, normal, mesh, wide));
@@ -193,13 +198,19 @@ class Surface {
 
     void face(ptrdiff_t base, int axis, bool reverse) {
         static constexpr int around[3][4] = {{0,4,6,2}, {0,1,5,4}, {1,0,2,3}};
+        if(provenance) {
+            auto solid=base+(reverse?grid.stride[axis]:0);
+            Coord at;
+            for(int a=0;a<3;++a)at[a]=int(solid/grid.stride[a]%grid.size[a])-halo;
+            mesh.faceOwners.push_back(at);
+        }
         uint32_t quad[4];
         for (int index = 0; index < 4; ++index)
             quad[index] = vertex(base - offsets[around[axis][reverse ? 3 - index : index]]);
         mesh.indices.insert(mesh.indices.end(), {quad[0], quad[1], quad[2], quad[0], quad[2], quad[3]});
     }
 public:
-    explicit Surface(const Grid &input, bool expanded = false) : grid(input), wide(expanded), field(grid.samples.size()), cells(field.size(), UINT32_MAX) {
+    explicit Surface(const Grid &input, bool expanded = false, bool keepCells=false) : grid(input), wide(expanded), provenance(keepCells), field(grid.samples.size()), cells(field.size(), UINT32_MAX) {
         for (int index = 0; index < 8; ++index)
             offsets[index] = grid.at(corner(index, 0), corner(index, 1), corner(index, 2));
     }

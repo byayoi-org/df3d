@@ -94,3 +94,10 @@ float df_grain(int family, vec3 p, float relief, float footprint) {
 	if (family == 5) { return 1.0 + .26*relief; }
 	return 1.0;
 }
+
+vec4 df_dyed_finish(vec4 substrate, float style) {
+	if (style >= 0.0) { return substrate; }
+	int rgb = (-int(style)-1)>>1;
+	vec3 pigment = vec3((rgb>>14)&127,(rgb>>7)&127,rgb&127)/127.0;
+	return vec4(mix(pigment,substrate.rgb,.13),substrate.a<0.0 ? 4.0 : substrate.a);
+}

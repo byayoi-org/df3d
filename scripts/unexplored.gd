@@ -1,9 +1,8 @@
 extends RefCounted
 
-# Visibility has its own stream. An undiscovered block may have no terrain
-# record at all, and must never occupy a detailed terrain slot.
+# Fully hidden pages need a mask but no detailed terrain slot.
 const CAVE = preload("res://scripts/brushes.gd").Mat.CAVE
-const RECORD := 6 + 16 * 2
+var changed := {}
 var layers := {} # DF level -> block XY -> sixteen little-endian row masks
 var bounds := {} # DF level -> merged world-space boxes
 var nodes := {}
@@ -31,6 +30,7 @@ func clear() -> void:
 		node.queue_free()
 	nodes.clear()
 	layers.clear()
+	changed.clear()
 	bounds.clear()
 
 
@@ -56,26 +56,27 @@ func show_layer(z: int) -> void:
 	node.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_SHADOWS_ONLY if z > upper else GeometryInstance3D.SHADOW_CASTING_SETTING_ON
 
 
-func receive(data: PackedByteArray, terrain) -> void:
-	if data.size() % RECORD:
-		return
-	var changed := {}
-	for off in range(0, data.size(), RECORD):
-		var key := Vector2i(data.decode_u16(off), data.decode_u16(off + 2))
-		var z := data.decode_u16(off + 4)
-		var rows := data.slice(off + 6, off + RECORD)
+func set_mask(block: Vector3i, rows: PackedByteArray, terrain) -> void:
+	var key := Vector2i(block.x, block.y)
+	var z := block.z
+	if rows.count(0) == 32:
+		if not layers.has(z) or not layers[z].erase(key):
+			return
+	else:
 		var layer: Dictionary = layers.get_or_add(z, {})
-		if rows.count(0) == 32:
-			layer.erase(key)
-		else:
-			layer[key] = rows
-		changed[z] = true
-		var block := Vector3i(key.x, key.y, z)
-		terrain.changes[block] = true
-		if terrain.engravings.blocks.has(block):
-			terrain.engravings.dirty = true
+		if layer.get(key) == rows:
+			return
+		layer[key] = rows
+	changed[z] = true
+	terrain.changes[block] = true
+	if terrain.engravings.blocks.has(block):
+		terrain.engravings.dirty = true
+
+
+func commit(terrain) -> void:
 	for z in changed:
 		rebuild(z, terrain)
+	changed.clear()
 
 
 # Merge adjacent bits into rectangles. The common 16x16 solid block costs

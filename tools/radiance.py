@@ -175,9 +175,9 @@ def build(world,grid,words,start,stride,table,info,dest,instances,lights,scene,p
     clearance = visibility.clearance(solid|(cover>0)|medium)
     cache[...,3] = (medium[INNER].astype('u1')<<7)|clearance[INNER]
     write_volume(dest,'visibility.rgba',cache,'u1')
-    version = sha256(b''.join(Path(__file__).with_name(f).read_bytes() for f in
+    digest = sha256(b''.join(Path(__file__).with_name(f).read_bytes() for f in
                     ('radiance.py','surface_field.py','visibility.py','bake.py','render_tables.py'))).hexdigest()
-    dirty = visibility.changes(dest,prior,old,version,lights,(grid,medium,visible,cover,colors,bits,normals,paint,emission,kinds))
+    dirty = visibility.changes(dest,prior,old,digest,lights,(grid,medium,visible,cover,colors,bits,normals,paint,emission,kinds))
     changed_lights = set(map(tuple,lights))^set(map(tuple,old.get('lights',[])))
     def solve(pitch,near):
         open_cells = ~solid[INNER][(slice(None,None,pitch),)*3]
@@ -195,7 +195,7 @@ def build(world,grid,words,start,stride,table,info,dest,instances,lights,scene,p
         return solve_grid(world,start,solid,cover,visible,mat,words,textures,table,lights,
                           dest,pitch,active,'near-' if near else '',colors,prior,dirty,changed_lights,field)
     result = solve(stride,False)
-    result.update(version=version,packed_visibility=True,surface=True,subcells=int(boundary.sum()),prop_cells=int((cover>0).sum()),
+    result.update(digest=digest,packed_visibility=True,surface=True,subcells=int(boundary.sum()),prop_cells=int((cover>0).sum()),
                   accelerated=int((clearance>0).sum()),changed_blocks=None if dirty is None else len(dirty),
                   fine=dict(size=fine.shape,stride=world.spacing),corrected=int(misses.sum()),
                   columns=int(misses.any(axis=1).sum()),open=int(check.sum()),near=solve(stride//2,True))

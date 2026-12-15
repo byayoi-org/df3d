@@ -21,8 +21,6 @@ func build(folder:String,manifest:Dictionary,info:Dictionary,lighting,previous=n
 	root.add_child(water)
 	root.add_child(lamps)
 	root.add_child(fixtures)
-	if not manifest.has("instances"):
-		return true
 	var scene=JSON.parse_string(FileAccess.get_file_as_string("res://.local/scene.json"))
 	if not scene is Dictionary or scene.source!=info.worlds:
 		return false
@@ -37,8 +35,8 @@ func build(folder:String,manifest:Dictionary,info:Dictionary,lighting,previous=n
 	trim.file=FileAccess.open("res://.local/scene.bin",FileAccess.READ)
 	if not models.file or not trim.file or trim.file.get_length()!=int(scene.bytes):
 		return false
-	var stride:=int(manifest.get("pose_floats",4))
-	if stride not in [4,6,7]:
+	const stride := 7
+	if int(manifest.pose_floats) != stride:
 		return false
 	for key:String in manifest.instances:
 		var deco:=key.length()==32
@@ -97,9 +95,8 @@ func build(folder:String,manifest:Dictionary,info:Dictionary,lighting,previous=n
 			for j in list.size():
 				var off:int=list[j]*stride
 				var point:=Vector3(points[off],points[off+1],points[off+2])
-				var rotation:=Basis.from_euler(Vector3(points[off+3],points[off+4],points[off+5])) if stride>=6 else Basis(Vector3.UP,points[off+3])
-				if stride==7:
-					rotation=rotation.scaled(Vector3.ONE*points[off+6])
+				var rotation:=Basis.from_euler(Vector3(points[off+3],points[off+4],points[off+5]))
+				rotation=rotation.scaled(Vector3.ONE*points[off+6])
 				mm.set_instance_transform(j,Transform3D(rotation,point))
 				mm.set_instance_custom_data(j,Color(0,0,1,0))
 			var node:=MultiMeshInstance3D.new()

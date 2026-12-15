@@ -200,7 +200,6 @@ def build():
     worlds = build_worlds(archive)
     from scene_assets import load
     load(worlds['source'],archive)
-    print('世界体素校验：', worlds['validation'])
     xml = ElementTree.parse(DFCN / "data/upstream/df-structures/df.d_basics.xml")
     tiles = []
     for element in xml.findall(".//enum-type[@type-name='tiletype']/enum-item"):
@@ -218,7 +217,7 @@ def build():
             models = extract_models(archive, assets, BRUSHES)
             tables = import_tables(assets, worlds, materials)
             length = output.tell()
-        result = dict(schema=5, worlds=worlds['source'], rig=assets.rig, models=models, brushes=BRUSHES, materials=materials, tiles=tiles,
+        result = dict(worlds=worlds['source'], rig=assets.rig, models=models, brushes=BRUSHES, materials=materials, tiles=tiles,
                       props=props, surfaces=assets.materials, textures=assets.textures, world_materials=tables,
                       bytes=length, sha256=assets.digest.hexdigest())
         manifest.write_text(json.dumps(result, separators=(",", ":")), encoding="utf-8")

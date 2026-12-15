@@ -11,13 +11,21 @@ varying flat vec3 finish;
 varying flat vec4 paint;
 varying flat vec4 df_finish;
 varying float elevation;
+uniform float flame_time;
+varying flat float flame_power;
 
 void vertex() {
+	float phase = dot(MODEL_MATRIX[3].xz,vec2(3.1,5.7));
+	flame_power = 1.0+.047*sin(flame_time*8.3+phase)+.029*sin(flame_time*13.7-phase);
+	if (abs(CUSTOM0.a-.9)<.01 && CUSTOM0.r>CUSTOM0.g) {
+		VERTEX.x += .006*sin(phase+flame_time*6.5)*smoothstep(.0,.08,VERTEX.y);
+		VERTEX.y *= flame_power;
+	}
 	point = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz;
 	// Each part has its own longitudinal UVs. Vary the cut across instances.
 	vec2 origin = MODEL_MATRIX[3].xz;
 	UV += fract(origin * vec2(.753, .471));
-	df_finish = df_lookup(df_instance_id(INSTANCE_CUSTOM.xy));
+	df_finish = df_dyed_finish(df_lookup(df_instance_id(INSTANCE_CUSTOM.xy)),INSTANCE_CUSTOM.w);
 	finish = vec3(mod(INSTANCE_CUSTOM.x,32.0), INSTANCE_CUSTOM.z, fract(dot(origin,vec2(.317,.715))));
 	paint = CUSTOM0;
 	if (df_finish.a >= 0.0 && mod(INSTANCE_CUSTOM.y,32.0) > .5) { paint.a = 0.0; }
@@ -75,12 +83,22 @@ void fragment() {
 		base *= df_pattern(point,df_pattern_weights(family),relief,length(fwidth(point)));
 	}
 	ALBEDO = df_output(base);
+	if (abs(paint.a - .9) < .01) {
+		bool fungus = paint.g > paint.r;
+		float intensity = fungus ? 1.25 : 2.6*flame_power;
+		EMISSION = df_output(paint.rgb) * intensity;
+	}
 	METALLIC = resolved ? df_metal(family) : (metal ? .68 : 0.0);
 	ROUGHNESS = clamp((resolved ? df_roughness(family) : (metal ? .38 : (wood ? .62 : .79))) + .34*relief,.16,.96);
+	if (paint.a > .75 && paint.a < .86) {
+		RIM = .16;
+		RIM_TINT = .72;
+	}
+	ROUGHNESS = min(.99,sqrt(ROUGHNESS*ROUGHNESS + min(.12,.15*dot(grad,grad))));
 	vec3 n = mat3(INV_VIEW_MATRIX)*NORMAL;
 	vec4 field = irradiance(point,n);
 	AO = fortress_ao(field.a);
 	IRRADIANCE = fortress_ambient(field,n,ambient_scale);
-	RADIANCE = fortress_radiance(field);
+	RADIANCE = room_reflection(point,n,CAMERA_POSITION_WORLD,ROUGHNESS,field);
 	weather(point,n,field.a,TIME,ALBEDO,ROUGHNESS);
 }

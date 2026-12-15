@@ -1,0 +1,14 @@
+[remap]
+
+importer="glsl"
+type="RDShaderFile"
+uid="uid://ccxc0wc3xunea"
+path="res://.godot/imported/fortress_rays.glsl-1699b019a258f6d2381864b9f53f12c6.res"
+
+[deps]
+
+source_file="res://shaders/fortress_rays.glsl"
+dest_files=["res://.godot/imported/fortress_rays.glsl-1699b019a258f6d2381864b9f53f12c6.res"]
+
+[params]
+

@@ -279,3 +279,44 @@ func make(short_body: bool, look := {}) -> Node3D:
 	dress(skeleton,look,complexion)
 	skeleton.position.y = .008*skeleton.scale.y
 	return figure
+
+
+# Distance advances the gait. Interpolate toward the captured dressed rest
+# pose on a stop, so two successive samples at the same DF cell never slide.
+func stride(actor: Dictionary, distance: float, dt: float, lod_distance: float) -> void:
+	var rig_node: Skeleton3D = actor.node.get_child(0) as Skeleton3D
+	if not rig_node:
+		return
+	var weight: float = actor.get("stride_weight",0.0)
+	if distance<.0001 and weight<=0.0:
+		return
+	var phase: float = actor.get("stride_phase",0.0)
+	var length := maxf(.15,rig_node.scale.y*1.72)
+	phase = fmod(phase + TAU*distance/length,TAU)
+	weight = move_toward(weight,clampf(distance/maxf(.001,dt)*1.7,0.0,1.0),dt*8.0)
+	actor.stride_phase = phase
+	actor.stride_weight = weight
+	actor.pose_age = actor.get("pose_age",0.0)+dt
+	if weight>0 and actor.pose_age < (.1 if lod_distance>25 else (.05 if lod_distance>10 else .0)):
+		return
+	actor.pose_age = 0.0
+	if not actor.has("neutral"):
+		actor.neutral = {}
+		for joint in [2,3,4,6,7,8,40,42,70,72]:
+			actor.neutral[joint] = rig_node.get_bone_pose_rotation(joint)
+	for joint in actor.neutral:
+		rig_node.set_bone_pose_rotation(joint,actor.neutral[joint])
+	for side in 2:
+		var hip := 2+4*side
+		var shoulder := 40+30*side
+		var a := phase+PI*side
+		var swing := sin(a)
+		var bend := maxf(0.0,cos(a))
+		var thigh := (-24.0*swing-11.0*bend)*weight
+		var knee := (3.0+37.0*bend*bend)*weight
+		turn(rig_node,hip,Vector3.RIGHT,thigh)
+		turn(rig_node,hip+1,Vector3.RIGHT,knee)
+		turn(rig_node,hip+2,Vector3.RIGHT,-thigh-knee+6*bend*weight)
+		turn(rig_node,shoulder,Vector3.RIGHT,17*swing*weight)
+		turn(rig_node,shoulder+2,Vector3.RIGHT,-8*bend*weight)
+	rig_node.position.y = rig_node.scale.y*(.008-.036*sin(phase)*sin(phase)*weight)

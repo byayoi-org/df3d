@@ -18,7 +18,6 @@ var ready := false
 var output := ""
 var settled := 0
 var fixed := -1
-var pass_number := 0
 var folder := ""
 var manifest_path := ""
 var revision := ""
@@ -39,20 +38,14 @@ func _initialize() -> void:
 
 
 func load_region() -> bool:
-	var fallback:="render-v3" if FileAccess.file_exists(LOCAL+"render-v3/manifest.json") else "render"
-	if FileAccess.file_exists(LOCAL+"render-v4/manifest.json"):
-		var newest=JSON.parse_string(FileAccess.get_file_as_string(LOCAL+"render-v4/manifest.json"))
-		var active_region=JSON.parse_string(FileAccess.get_file_as_string(LOCAL+"region.json"))
-		if newest is Dictionary and active_region is Dictionary and ["world","level","origin","size","source"].all(func(k):return newest.selection[k]==active_region[k]):
-			fallback="render-v4"
-	var cache := Lighting.option("cache",fallback)
+	var cache := Lighting.option("cache","render")
 	folder=LOCAL+cache+"/"
 	manifest_path=folder+"manifest.json"
 	var manifest = JSON.parse_string(FileAccess.get_file_as_string(manifest_path))
 	var info = JSON.parse_string(FileAccess.get_file_as_string(LOCAL+"library.json"))
-	if not manifest is Dictionary or int(manifest.version) not in [2,3,4] or not info is Dictionary or info.worlds!=manifest.selection.source:
+	if not manifest is Dictionary or not manifest.has_all(["selection","levels","instances","pose_floats"]) or not info is Dictionary or info.worlds!=manifest.selection.source:
 		return false
-	if cache in ["render","render-v3","render-v4"]:
+	if cache == "render":
 		var selection = JSON.parse_string(FileAccess.get_file_as_string(LOCAL+"region.json"))
 		if not selection is Dictionary:
 			return false
@@ -80,7 +73,7 @@ func load_region() -> bool:
 	lighting.configure(root,camera,DirectionalLight3D.new(),camera.environment,true)
 	if manifest.has("probes") and not lighting.setup_grid(folder,manifest.probes,bounds.position):
 		return false
-	var browse:=DisplayServer.get_name()!="headless" and not "--capture" in args and not "--passes" in args
+	var browse:=DisplayServer.get_name()!="headless" and not "--capture" in args
 	var expand:bool="--neighbours" in args or (browse and manifest.has("entities") and not "--selection-only" in args)
 	if expand:
 		surface.set_shader_parameter("tile_edges",Vector4(bounds.position.x,bounds.position.z,bounds.end.x,bounds.end.z))
@@ -367,7 +360,7 @@ func _process(delta:float) -> bool:
 	stream.tick()
 	if stream.active>=0 and distance<200 and mode==1:
 		lighting.local_environment(center,clampf(distance*2,12,96))
-	if neighbours and ("--capture" in args or DisplayServer.get_name()=="headless"):
+	if neighbours and output!="":
 		var complete:bool=neighbours.staging.is_empty() and not neighbours.job.is_started()
 		for cell in neighbours.wanted:
 			complete=complete and neighbours.tiles.has(cell) and neighbours.tiles[cell].lod==neighbours.wanted[cell]
@@ -378,16 +371,9 @@ func _process(delta:float) -> bool:
 			return false
 	if stream.failed:
 		quit(1)
-	elif stream.target==stream.active and stream.task<0 and stream.queue.is_empty() and stream.blending.is_empty():
+	elif output!="" and stream.target==stream.active and stream.task<0 and stream.queue.is_empty() and stream.blending.is_empty():
 		settled+=1
-		if DisplayServer.get_name()=="headless" and not watching:
-			if settled==2:
-				print("Validated pages ",stream.resident.size())
-				quit()
-		elif output!="" and settled==8 and "--buffers" in args and lighting.history:
-			DirAccess.make_dir_recursive_absolute(ProjectSettings.globalize_path(LOCAL+"preview"))
-			lighting.history.measure(LOCAL+"preview/"+output+".gbuf")
-		elif output!="" and settled==10:
+		if settled==10:
 			capture()
 	else:
 		settled=0
@@ -397,32 +383,8 @@ func _process(delta:float) -> bool:
 func capture() -> void:
 	await RenderingServer.frame_post_draw
 	DirAccess.make_dir_recursive_absolute(ProjectSettings.globalize_path(LOCAL+"preview"))
-	var name := output
-	if "--passes" in args:
-		name += "-"+["geometry","materials","layers","weights","normals","roughness","displacement","missing","distance","albedo","terrain","buildings"][pass_number]
-	var record:=FileAccess.open(LOCAL+"preview/"+name+".json",FileAccess.WRITE)
-	record.store_string(JSON.stringify({"world":source_selection.world,"source":source_selection.source,"build":27234833 if source_selection.source=="4c77a2a2b682a48d28d4979504fd829efe1bb680243e2737abe649b408a6cbc5" else 0,
-		"center":[center.x,center.y,center.z],"eye":[camera.position.x,camera.position.y,camera.position.z],
-		"yaw":yaw,"pitch":pitch,"fov":camera.fov,"distance":distance,
-		"scale":root.scaling_3d_scale,"weather":Lighting.option("weather","clear"),
-		"hour":lighting.time,"exposure":camera.environment.tonemap_exposure,
-		"width":root.size.x,"height":root.size.y,"automatic":lighting.automatic,
-		"lod":stream.active,"pages":stream.resident.size(),"near":stream.near_count,"far":stream.far_count,
-		"sun":[lighting.sun.transform.basis.z.x,lighting.sun.transform.basis.z.y,lighting.sun.transform.basis.z.z],
-		"dynamic_rays":lighting.dynamic_field.rays if lighting.dynamic_field else 0,
-		"inspection":lighting.inspection.visible,"underwater":is_instance_valid(scene.submerged) and scene.submerged.visible,
-		"neighbours":neighbours.tiles.size() if neighbours else 0,"far_clip":camera.far,"near_clip":camera.near,"snapshot":revision,"view":mode,
-		"fog":camera.environment.fog_enabled,"renderer":RenderingServer.get_current_rendering_method()}))
-	record.close()
-	var error := root.get_texture().get_image().save_png(LOCAL+"preview/"+name+".png")
-	if error or "--passes" not in args or pass_number==11:
-		quit(int(error!=OK))
-		return
-	pass_number+=1
-	mode=pass_number if pass_number<10 else 1
-	stream.filter(pass_number!=11,pass_number!=10)
-	update_view()
-	settled=0
+	var error := root.get_texture().get_image().save_png(LOCAL+"preview/"+output+".png")
+	quit(int(error!=OK))
 
 
 func input(event:InputEvent) -> void:
@@ -455,6 +417,9 @@ func input(event:InputEvent) -> void:
 
 
 func start() -> void:
+	if DisplayServer.get_name()=="headless" and not watching:
+		quit()
+		return
 	if not load_region():
 		push_error("请先用 python tools/render_region.py 为当前选区生成绘制缓存")
 		if not camera.is_inside_tree():
@@ -470,10 +435,8 @@ func start() -> void:
 	root.window_input.connect(input)
 	mode = clampi(int(Lighting.option("view","1" if "--materials" in args else "0")),0,VIEWS.size()-1)
 	fixed = int(Lighting.option("lod","-1"))
-	if "--capture" in args or "--passes" in args:
+	if "--capture" in args and DisplayServer.get_name()!="headless":
 		output=Lighting.option("name","world-materials" if mode else "world")
-		if "--passes" in args:
-			mode=0
 	if (output!="" or DisplayServer.get_name()=="headless") and "--auto-lod" not in args:
 		fixed=maxi(fixed,0)
 	stream.regional=fixed<0

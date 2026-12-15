@@ -44,21 +44,15 @@ using TileBlock = std::array<uint32_t, 256>;
 using MaterialBlock = std::array<uint16_t, 256>;
 struct SceneBlock {
     TileBlock cells{};
+    TileBlock plants{};
     MaterialBlock materials{};
     bool operator==(const SceneBlock &) const = default;
 };
 using HiddenRows = std::array<uint16_t, 16>;
 static_assert(sizeof(void *) == 8, "Build the reader for x86-64");
 
-namespace df {
-// Steam 53.17 PE, corroborated by dfcn/data/extracted/fortress-recenter-5317.
-// Non-static fields are MSVC layout offsets from dfcn/src/native_history_layouts.inc.
-constexpr char sha[] = "3436f0553d6fa17b25716f8b1f034b52e3d9dc30be7f3ddac67cd0ff731d7b16";
-constexpr Addr world = 0x23f3970, plot = 0x23b36b0, game = 0x18be234, pause = 0x18f92a6;
-constexpr Addr engravings = 0x78, units = 0x13bd8, buildings = 0x1ca20, items = 0x13f60;
-constexpr Addr dry_trees = 0x1de20, wet_trees = 0x1de38;
-constexpr Addr index = 0x116bb8, dim = 0x116bec, view = 0x134b94, save = 0x26d468;
-} // namespace df
+#include "df_5317.hpp"
+#include "stream.hpp"
 
 template <typename T> T at(const void *buf, size_t off) {
     T value;
@@ -69,12 +63,7 @@ template <typename T> void append(Bytes &out, const T &v) {
     auto p = reinterpret_cast<const uint8_t *>(&v);
     out.insert(out.end(), p, p + sizeof v);
 }
-void send(char kind, const Bytes &data) {
-    uint32_t n = uint32_t(data.size() + 1);
-    if (fwrite(&n, 4, 1, stdout) != 1 || fputc(kind, stdout) == EOF ||
-        fwrite(data.data(), 1, data.size(), stdout) != data.size() || fflush(stdout) != 0)
-        std::exit(0);
-}
+#include "transport.hpp"
 void status(std::string s) {
     send('S', Bytes(s.begin(), s.end()));
 }
@@ -283,7 +272,16 @@ struct Reader {
         if (!p || x < 16 || y < 16 || z < 1 || x % 16 || y % 16 || x > 1024 || y > 1024 || z > 2048 ||
             int64_t(x) * y * z > 160000000)
             return {};
-        return {p, x, y, z, get<uint64_t>(world + df::save + 32)};
+        auto key=get<uint64_t>(world+df::save+32);
+        auto save=get<std::array<char,32>>(world+df::save);
+        auto len=at<size_t>(save.data(),16),cap=at<size_t>(save.data(),24);
+        if(len<=64&&len<=cap){
+            std::array<char,64> bytes{};
+            if(cap<16)memcpy(bytes.data(),save.data(),len);
+            else if(len&&!copy(at<Addr>(save.data(),0),bytes.data(),len))throw Lost{};
+            for(size_t i=0;i<len;++i)key=(key^uint8_t(bytes[i]))*1099511628211ULL;
+        }
+        return {p,x,y,z,key};
     }
     std::array<int, 3> camera() const {
         auto v = get<std::array<int16_t, 7>>(world + df::view);
@@ -312,6 +310,14 @@ struct Reader {
             }
         }
         send('H', buf);
+        // A tag may have lost non-ASCII characters. Keep only a digest of
+        // the save key and the original save identifier on the wire.
+        uint64_t digest = map.key;
+        for (int n : {map.x, map.y, map.z})
+            digest = (digest ^ uint32_t(n)) * 1099511628211ULL;
+        Bytes identity;
+        append(identity, digest);
+        transport::enqueue('G', identity);
     }
     int slot(int bx, int by, int z) const {
         return (z * count_y + by) * count_x + bx;
@@ -368,6 +374,21 @@ struct Reader {
     }
     void reset(Map m) {
         map = m;
+        revisions.clear();
+        airReadings.clear();
+        sent_units.clear();
+        recent_units.clear();recent_objects.clear();recent_works.clear();profiles.clear();
+        gates.clear();
+        members={};
+        retry.clear();
+        previous_fires.clear();
+        previous_use.clear();
+        full_units = true;
+        far_cursor = 0;
+        windows = {};
+        selected_blocks.clear();
+        finishes.clear();missingFinishes.clear();
+        gate_sources.clear();
         first_objects = true;
         cache.clear();
         trees.clear();
@@ -397,6 +418,7 @@ struct Reader {
         palette.clear();
         new_materials.clear();
         geology.clear();
+        cavern_regions.clear();
         constructions.clear();
         lava_index = -1;
         try {
@@ -430,6 +452,7 @@ struct Reader {
         // Tag the visible wood itself, even if the layer below is hidden.
         enum Layer : uint16_t { unknown = 0, base = 1 << 12, upper = 1 << 13 };
         uint16_t species = 0, cap = 0;
+        uint32_t tree_id=0, cap_id=0;
         Part priority = empty;
         Layer layer = unknown;
     };
@@ -437,10 +460,6 @@ struct Reader {
     using TreeBlocks = std::unordered_map<int, std::array<TreeCell, 256>>;
     TreeBlocks trees;
     void refresh_trees() {
-        static_assert(TreeCell::body_part(0x80) == TreeCell::empty);
-        static_assert(TreeCell::body_part(0x81) > TreeCell::body_part(0x40));
-        static_assert(TreeCell::body_part(0x81) > TreeCell::body_part(0x20));
-        static_assert(TreeCell::body_part(0x81) < TreeCell::body_part(0x01));
         TreeBlocks next;
         std::array<Addr, 128> layers;
         std::array<uint16_t, 64*64> body;
@@ -457,14 +476,18 @@ struct Reader {
                 if (species < 0 || species >= 1024 - 16 || size_t(species) >= has_cap.size() ||
                     !map.inside(x, y, z)) continue;
                 auto tree = at<Addr>(&plant, 64);
+                uint32_t tree_id=uint32_t(x+y*map.x+z*map.x*map.y)+1;
+                tree_id=(tree_id^(tree_id>>16))*0x7feb352dU;
                 auto mark = [&](int a, int b, int h, TreeCell::Part priority) {
                     if (!map.inside(a, b, h)) return;
                     auto &cell = next[slot(a/16, b/16, h)][(b%16)*16 + a%16];
                     // DF reuses the branch/leaf flags for caps. A leaf and
                     // a cap can both claim one square; the visible tile wins.
-                    if (has_cap[species] && (priority == TreeCell::leaf || priority == TreeCell::branch))
+                    if (has_cap[species] && (priority == TreeCell::leaf || priority == TreeCell::branch)) {
                         cell.cap = uint16_t(species + 16);
-                    else if (priority > cell.priority) {
+                        cell.cap_id=tree_id;
+                    } else if (priority > cell.priority) {
+                        cell.tree_id=tree_id;
                         cell.species = uint16_t(species + 16);
                         cell.priority = priority;
                         cell.layer = tree && priority >= TreeCell::blocked_trunk
@@ -510,31 +533,64 @@ struct Reader {
         return (t >= 91 && t <= 116) || (t >= 131 && t <= 156) || (t >= 175 && t <= 214) ||
                (t >= 216 && t <= 225) || t == 227 || t == 388;
     }
+    // feature_global also covers the magma sea and underworld. Resolve
+    // feature_layer_type once per region, never by an absolute elevation.
+    std::unordered_map<int, bool> cavern_regions;
+    bool cavern_block(Addr block, const BlockData &raw) {
+        try {
+            auto [index, square] = get<std::array<int32_t, 2>>(block + df::global_feature);
+            if (index < 0) return false;
+            // Mining may clear feature_global on a particular floor. Use the
+            // layer square, or an exposed feature tile if the square is unset.
+            if (square < 0 && std::none_of(std::begin(raw.designation), std::end(raw.designation),
+                    [](uint32_t d) { return !(d & 512) && (d & (1u << 29)); }))
+                return false;
+            if (auto it = cavern_regions.find(index); it != cavern_regions.end()) return it->second;
+            auto data = get<Addr>(world + df::world_data);
+            auto region = entry(data + df::underground_regions, index);
+            bool cavern = get<int16_t>(region) == 0; // SUBTERRANEAN
+            cavern_regions.emplace(index, cavern);
+            return cavern;
+        } catch (const Lost &) {
+            return false;
+        }
+    }
+    static bool floor_tile(unsigned t) {
+        return t == 2 || (t >= 43 && t <= 47) || t == 89 || t == 90 ||
+               (t >= 238 && t <= 240) || (t >= 254 && t <= 258) || t == 263 ||
+               (t >= 332 && t <= 355) || (t >= 361 && t <= 380) || (t >= 383 && t <= 386) ||
+               (t >= 390 && t <= 397) || (t >= 437 && t <= 440) || (t >= 473 && t <= 476) ||
+               t == 489 || (t >= 515 && t <= 604);
+    }
+#include "interest.inc"
     void terrain(bool full) {
         if (full) {
             refresh_index();
             refresh_trees();
         }
         refresh_constructions();
-        Bytes out, masks;
-        int focus = camera()[2];
-        for (int id : order) {
-            int z = id / (count_x * count_y);
-            auto old = cache.find(id);
-            if (!full && old == cache.end() && abs(z - focus) > 1)
-                continue;
+        for(int id:select_blocks()){
+            BlockData raw{};
+            auto ptr=pointers[id];
+            auto tick=get<uint32_t>(world+df::frame);
             SceneBlock block;
             auto &cells = block.cells;
             HiddenRows hidden{};
             if (auto p = pointers[id]) {
-                BlockData raw;
-                if (!copy(p + 0xa0, &raw, sizeof raw))
+                if (!copy(p + 0xa0, &raw, sizeof raw)) {
+                    Bytes failed;
+                    append(failed,wire::Page{uint16_t(id%count_x),uint16_t(id/count_x%count_y),uint16_t(id/count_x/count_y),{},{}});
+                    transport::enqueue('D',failed,wire::Unavailable);
+                    air(id,0,hidden,tick);
                     continue;
+                }
                 const auto built = constructions.find(id);
                 const auto planted = trees.find(id);
                 const Layers *layers = nullptr;
                 std::array<int32_t,256> veins{};
                 bool have_veins = false;
+                std::array<int16_t, 256> edge;
+                bool classified = false, cavern = false, have_edge = false;
                 for (int i = 0; i < 256; i++) {
                     uint32_t d = raw.designation[i], t = raw.tile[i], o = raw.occ[i];
                     if (d & 512) {
@@ -542,11 +598,14 @@ struct Reader {
                         hidden[i % 16] |= uint16_t(1u << (i / 16));
                         continue;
                     }
-                    if ((t == 0 || t == 32 || t == 1) && !(d & 7))
+                    if ((t == 0 || t == 32 || t == 1) && !(d & 7)) {
+                        // Preserve the sky flag even on empty cells.
+                        if (d & (1 << 16)) cells[(i % 16) * 16 + i / 16] = 1 << 20;
                         continue;
+                    }
                     // DF [x][y] -> row-major [y][x]. Retain liquid AND solid.
                     int cell = (i % 16) * 16 + i / 16;
-                    // D bits 22..31: 0..15 are legacy geology, 16+ indexes
+                    // D bits 22..31: 0..15 are geology, 16+ indexes
                     // the J plant table. Keep the sapling's soil material.
                     uint32_t detail = (d >> 10) & 15;
                     if (planted != trees.end()) {
@@ -554,7 +613,11 @@ struct Reader {
                         if (owner.species && tree_tile(t)) {
                             detail = owner.species;
                             block.materials[cell] = owner.layer;
-                        } else if (owner.cap && mushroom_tile(t)) detail = owner.cap;
+                            block.plants[cell]=owner.tree_id;
+                        } else if (owner.cap && mushroom_tile(t)) {
+                            detail = owner.cap;
+                            block.plants[cell]=owner.cap_id;
+                        }
                     }
                     cells[cell] = t | ((d & 7) << 16) | ((d & (1 << 21)) >> 2) |
                                                     ((d & (1 << 16)) << 4) | ((o & 128) << 14) |
@@ -585,45 +648,27 @@ struct Reader {
                     }
                     default: break;
                     }
+                    if (floor_tile(t) && (d & (1 << 15)) && !(d & (1 << 16))) {
+                        if (!classified) {
+                            classified = true;
+                            cavern = cavern_block(p, raw);
+                            have_edge = !cavern && copy(p + df::map_edge_distance, edge.data(), sizeof edge);
+                        }
+                        // DF records zero edge distance in dug tunnels. Exclude
+                        // natural features, sunlit ground and unreadable distances.
+                        constexpr uint32_t natural = (1u << 28) | (1u << 29) | (1u << 14);
+                        if (cavern) id_out |= wire::Cavern;
+                        else if (have_edge && !edge[i] && !(d & natural)) id_out |= wire::Excavated;
+                    }
                 }
             }
-            // An opening can be revealed without changing any terrain bytes.
-            auto prev = hidden_cache.find(id);
-            if (hidden != (prev == hidden_cache.end() ? HiddenRows{} : prev->second)) {
-                if (hidden == HiddenRows{})
-                    hidden_cache.erase(prev);
-                else
-                    hidden_cache[id] = hidden;
-                append(masks, uint16_t(id % count_x));
-                append(masks, uint16_t((id / count_x) % count_y));
-                append(masks, uint16_t(z));
-                append(masks, hidden);
-            }
-            bool empty = (cells == TileBlock{});
-            if ((old == cache.end() && empty) || (old != cache.end() && old->second == block))
-                continue;
-            if (empty)
-                cache.erase(old);
-            else
-                cache[id] = block;
-            append(out, uint16_t(id % count_x));
-            append(out, uint16_t((id / count_x) % count_y));
-            append(out, uint16_t(z));
-            append(out, cells);
-            append(out, block.materials);
-            if (out.size() >= 1542 * 64) {
-                if (current() != map)
-                    throw Lost{};
-                send_scene('D', out);
-                out.clear();
+            if(ptr) air(id,delta(id,block,hidden,&raw,ptr,tick) ? ptr : 0,hidden,tick);
+            else if(revisions.erase(id)){
+                cache.erase(id);hidden_cache.erase(id);airReadings.erase(id);
+                Bytes erased;append(erased,wire::Page{uint16_t(id%count_x),uint16_t(id/count_x%count_y),uint16_t(id/count_x/count_y),{},{}});
+                transport::enqueue('D',erased,wire::Erase);
             }
         }
-        if (current() != map)
-            throw Lost{};
-        if (!masks.empty())
-            send('X', masks);
-        if (!out.empty())
-            send_scene('D', out);
     }
 
     std::string short_string(Addr p, size_t limit) const {
@@ -770,14 +815,6 @@ struct Reader {
             return 0; // A missing raw must not make a visible object disappear.
         }
     }
-    void send_scene(char tag, const Bytes &data) {
-        if (!new_materials.empty()) {
-            send('M',new_materials);
-            new_materials.clear();
-        }
-        send(tag,data);
-    }
-
     // Steam 53.17 tiletype.material runs (df.d_basics.xml). Do not report
     // the host layer as the material of a tree, feature, ice or missing vein.
     enum Substrate { Other, Built, Vein, Layer, Lava };
@@ -821,7 +858,7 @@ struct Reader {
         try {
             auto [rx,ry] = get<std::array<int16_t,2>>(p+0x8e);
             auto shifts = get<std::array<uint8_t,9>>(p+0x1fa0);
-            auto data = get<Addr>(world+0x11a668);
+            auto data = get<Addr>(world+df::world_data);
             auto [width,height] = get<std::array<int32_t,2>>(data+0xa0);
             if (rx<0 || rx>=width || ry<0 || ry>=height) return missing;
             auto regions = get<Addr>(data+0x2b0);
@@ -970,12 +1007,22 @@ struct Reader {
     // is independent of tiletype, including on player-built floors.
     void floor_engravings() {
         Bytes out;
+        decltype(recent_works) rows;
         std::unordered_set<uint64_t> requested;
         for (auto p : vector_at(world + df::engravings, 2000000)) {
             uint8_t data[36];
-            if (!copy(p, data, sizeof data)) continue;
+            if (!copy(p, data, sizeof data)) {
+                if(auto it=recent_works.find(p);it!=recent_works.end()){
+                    auto xyz=at<std::array<int16_t,3>>(it->second.data(),0);
+                    if(exposed(xyz[0],xyz[1],xyz[2])){
+                        rows.emplace(*it);
+                        append(out,it->second);
+                    }
+                }
+                continue;
+            }
             auto flags = at<uint32_t>(data, 20);
-            if (!(flags & 1) || (flags & 32)) continue; // FLOOR, !OBSCURED
+            if(!(flags & 0x3df)) continue;
             auto pos = at<std::array<int16_t, 3>>(data, 12);
             if (!exposed(pos[0], pos[1], pos[2])) continue;
             auto chunk = at<int32_t>(data, 28);
@@ -983,7 +1030,7 @@ struct Reader {
             auto key = (uint64_t(chunk) << 16) | uint16_t(sub);
             // Many floors repeat one image. Retry unloaded art on later sweeps
             // even if the positions have not changed.
-            if (!live_art.contains(key) && requested.insert(key).second) {
+            if (!(flags & 32) && !live_art.contains(key) && requested.insert(key).second) {
                 try { image_reference(chunk, sub); }
                 catch (const Lost &) {}
             }
@@ -992,7 +1039,11 @@ struct Reader {
             append(out, sub);
             append(out, data[24]); // DF display glyph when the image isn't available
             append(out, uint8_t(std::clamp<int>(at<int16_t>(data, 34), 0, 5)));
+            append(out, flags);
+            append(out, at<int32_t>(data,0)); // artist_hfid
+            memcpy(rows[p].data(),out.data()+out.size()-22,22);
         }
+        recent_works.swap(rows);
         if (out != previous_engravings && current() == map) {
             send('E', out);
             previous_engravings = std::move(out);
@@ -1036,12 +1087,17 @@ struct Reader {
     }
     void worn(Bytes &out, Addr caste, Addr inv) {
         auto mode = get<int16_t>(inv+8);
-        if (mode!=2 && mode!=3 && mode!=5 && mode!=10) return;
+        bool held=mode==0 || mode==1;
+        if (!held && mode!=2 && mode!=3 && mode!=5 && mode!=10) return;
         auto p = get<Addr>(inv);
         auto kind = type(get<Addr>(p));
+        if(held && kind!="item_goblet" && kind!="item_flask" && kind!="item_book" && kind!="item_sheet" &&
+           kind!="item_jug" && kind!="item_box" && kind!="item_bucket" && kind!="item_bag" &&
+           kind!="item_thread" && kind!="item_cloth")return;
+        auto identity=get<int32_t>(p+0x1c);
         bool suit = kind == "item_armor", legs = kind == "item_pants";
         bool limb = kind == "item_shoes" || kind == "item_gloves";
-        bool accessory = kind=="item_amulet" || kind=="item_earring" || kind=="item_crown" ||
+        bool accessory = held || kind=="item_amulet" || kind=="item_earring" || kind=="item_crown" ||
                          kind=="item_ring" || kind=="item_bracelet" || kind=="item_backpack" ||
                          kind=="item_chain" || kind=="item_flask";
         if (!accessory && !suit && !legs && !limb && kind!="item_helm") return;
@@ -1049,9 +1105,10 @@ struct Reader {
         auto name = accessory ? kind : raw_token(def+8);
         if (name.empty()) return;
         auto part = get<int16_t>(inv+10);
-        auto body = entry(caste+0x6c0,part);
-        std::string side = raw_token(body), parent;
-        auto connected = get<int16_t>(body+0x40);
+        if(part<0 && !held)return;
+        auto body = part<0?Addr(0):entry(caste+0x6c0,part);
+        std::string side = body?raw_token(body):"", parent;
+        auto connected = body?get<int16_t>(body+0x40):-1;
         if (connected>=0) parent=raw_token(entry(caste+0x6c0,connected));
         auto layer = accessory ? 4 : get<int32_t>(def+(suit ? 0x128 : legs ? 0x138 : 0xf8));
         auto upper = suit ? get<int16_t>(def+0x10e) : limb ? get<int16_t>(def+0xce) : 0;
@@ -1096,6 +1153,7 @@ struct Reader {
         }
         // Finish all reads before appending. A disappearing item cannot truncate a row.
         auto id = get<int32_t>(p+0x1c);
+        if(identity!=id || get<Addr>(inv)!=p || get<int16_t>(inv+8)!=mode || get<int16_t>(inv+10)!=part)throw Lost{};
         int q = get<int16_t>(p+0xc2), wear = get<int16_t>(p+0xa4);
         append(out,id);
         append(out,t);
@@ -1231,13 +1289,10 @@ struct Reader {
         }
         for (size_t i=10; i<indices.size(); ++i)
             trait(indices[i] < mods.size() ? mods[indices[i]] : 100);
-        for (auto inv : vector_at(p+0x408,1024)) {
-            try {
-                worn(row,caste,inv);
-            } catch (const Lost &) {
-                // An unresolved material or subtype must not hide other clothing.
-            }
-        }
+        // Publish the outfit atomically. units() retains the last complete row on a lost read.
+        auto inventory=vector_at(p+0x408,1024);
+        for (auto inv : inventory) worn(row,caste,inv);
+        if(inventory!=vector_at(p+0x408,1024))throw Lost{};
         return row;
     }
 
@@ -1248,12 +1303,29 @@ struct Reader {
                 if (chunk) loaded_chunks.emplace(get<int32_t>(chunk),chunk);
         }
         Bytes out, looks;
+        std::vector<Addr> addresses;
+        decltype(recent_units) pending;
+        auto read_tick = get<uint32_t>(world + df::frame);
         std::unordered_map<int32_t,Bytes> visible;
         int16_t race = get<int16_t>(base + df::plot + 0x244c);
         for (auto p : vector_at(world + df::units, 100000)) {
             uint8_t unit[0x134];
-            if (!copy(p, unit, sizeof unit))
+            if (!copy(p, unit, sizeof unit)) {
+                if(auto it=recent_units.find(p);it!=recent_units.end()){
+                    auto id=at<int32_t>(it->second.data(),0);
+                    auto pos=at<std::array<int16_t,3>>(it->second.data(),4);
+                    if(exposed(pos[0],pos[1],pos[2])) {
+                        append(out,it->second);
+                        addresses.push_back(p);
+                        if(auto prior=profiles.find(id);prior!=profiles.end()){
+                            append(looks,id);append(looks,uint32_t(prior->second.size()));
+                            looks.insert(looks.end(),prior->second.begin(),prior->second.end());
+                            visible.emplace(*prior);
+                        }
+                    }
+                }
                 continue;
+            }
             auto flags = at<uint32_t>(unit, 0x110);
             // Inactive, left, incoming, ambushing or caged. Tame units remain visible.
             if (flags & (2u | 1u << 8 | 1u << 10 | 1u << 18 | 1u << 21 | 1u << 25))
@@ -1261,13 +1333,16 @@ struct Reader {
             auto pos = at<std::array<int16_t, 3>>(unit, 0xa8);
             if (!exposed(pos[0], pos[1], pos[2]))
                 continue;
+            addresses.push_back(p);
             auto id = at<int32_t>(unit, 0x130);
             auto species_id = at<int32_t>(unit,0xa4);
             if (size_t(species_id) < humanoid.size() && (humanoid[species_id] || species_id == race)) {
                 auto &row = profiles[id];
                 if (update_looks || row.empty()) {
                     try {
-                        row = appearance(p,species_id,at<int16_t>(unit,0x12c),at<int8_t>(unit,0x12e));
+                        auto currentLook=appearance(p,species_id,at<int16_t>(unit,0x12c),at<int8_t>(unit,0x12e));
+                        if(get<int32_t>(p+0x130)==id && get<int32_t>(p+0xa4)==species_id)
+                            row=std::move(currentLook);
                     } catch (const Lost &) {
                         // A changing inventory must not interrupt map and position updates.
                     }
@@ -1291,7 +1366,12 @@ struct Reader {
                 previous_looks = std::move(looks);
             }
             profiles.swap(visible);
-            send('U', out);
+            moving_units(out, addresses, read_tick);
+            for(size_t i=0;i<addresses.size();i++){
+                auto id=at<int32_t>(out.data(),i*sizeof(UnitRow));
+                if(auto it=sent_units.find(id);it!=sent_units.end())pending.emplace(addresses[i],it->second);
+            }
+            recent_units.swap(pending);
         }
     }
     static unsigned item_material_offset(const std::string &name) {
@@ -1346,13 +1426,70 @@ struct Reader {
     }
     void objects() {
         Bytes out, statues;
+        Bytes gate_changes, uses, attached;
+        Inventory mounts;
+        Finishes products;
+        decltype(gate_sources) sources;
+        decltype(recent_objects) pending;
+        auto add=[](Bytes &dst,const Bytes &src){dst.insert(dst.end(),src.begin(),src.end());};
+        // Old rows are useful after a partial read only within the current
+        // disclosure mask. Filter a copy so a transient miss never widens it.
+        auto append_use=[&](const Bytes &row,int z) {
+            if(row.empty())return;
+            auto ptr=row.data();
+            int x0=at<int16_t>(ptr,12),y0=at<int16_t>(ptr,14),width=at<int16_t>(ptr,16),height=at<int16_t>(ptr,18);
+            uses.insert(uses.end(),ptr,ptr+20);
+            for(int i=0;i<width*height;++i)
+                uses.push_back(ptr[20+i] && exposed(x0+i%width,y0+i/width,z)?ptr[20+i]:0);
+            auto users=ptr+20+width*height;
+            auto count=at<uint16_t>(users,0);
+            auto start=uses.size();
+            append(uses,uint16_t(0));
+            uint16_t visible=0;
+            for(int i=0;i<count;++i) {
+                auto id=at<int32_t>(users,2+4*i);
+                if(!sent_units.contains(id))continue;
+                append(uses,id);
+                ++visible;
+            }
+            memcpy(uses.data()+start,&visible,sizeof visible);
+        };
+        decltype(gates) next_gates;
         for (bool building : {true, false}) {
-            Addr off = building ? df::buildings : df::items;
-            auto list = vector_at(world + off, 2000000);
-            for (Addr p : list) {
-                uint8_t buf[0x14a];
-                if (!copy(p, buf, building ? sizeof buf : 32))
+            auto scan=scanMembers(building);
+            for (Addr p : scan.list) {
+                auto header=scan.headers.find(p);
+                if (header==scan.headers.end()) {
+                    auto old=recent_objects.find(p);
+                    if(old==recent_objects.end())continue;
+                    auto &row=old->second;
+                    auto bytes=row.body.data();
+                    auto id=at<int32_t>(bytes,0);
+                    auto x=at<int16_t>(bytes,4),y=at<int16_t>(bytes,6),z=at<int16_t>(bytes,8);
+                    auto x2=at<int16_t>(bytes,10),y2=at<int16_t>(bytes,12);
+                    auto cx=(x+x2)/2,cy=(y+y2)/2;
+                    auto where=slot(cx/16,cy/16,z);
+                    if(auto h=hidden_cache.find(where);h!=hidden_cache.end() && (h->second[cy%16]&(1u<<(cx%16))))continue;
+                    if(scan.updated.contains(p) && !exposed(cx,cy,z))continue;
+                    if(building==std::string_view((char*)bytes+21,bytes[20]).starts_with("item_"))continue;
+                    if(!building && row.parent<0 && mounts.contains(id))continue;
+                    if(row.parent>=0) {
+                        auto parent=mounts.find(id);
+                        if(parent==mounts.end()||parent->second.building!=row.parent)continue;
+                        append(attached,id);append(attached,row.parent);
+                    }
+                    add(out,row.body);add(statues,row.statue);append_use(row.use,z);
+                    mounts.insert(row.mounted.begin(),row.mounted.end());
+                    if(building && gates.contains(id)) {
+                        next_gates[id]=gates.at(id);
+                        if(gate_sources.contains(id))sources[id]=gate_sources.at(id);
+                    }
+                    auto host=uint32_t(id)|(uint64_t(!building)<<32);
+                    if(auto f=finishes.find(host);f!=finishes.end())products.emplace(*f);
+                    pending.emplace(*old);
                     continue;
+                }
+                auto buf=header->second.data();
                 int x, y, z, x2, y2, id;
                 int16_t material = -1, stage = 1, sub = -1;
                 if (building) {
@@ -1366,6 +1503,19 @@ struct Reader {
                         continue;
                     stage = at<int16_t>(buf, 0x120);
                 } else {
+                    id = at<int>(buf, 28);
+                    auto mounted = mounts.find(id);
+                    if (mounted != mounts.end()) {
+                        if (at<uint32_t>(buf, 16) & (16u | 1024u | 2048u | (1u << 17) | (1u << 24)))
+                            continue;
+                        auto m = mounted->second;
+                        x = x2 = m.x;
+                        y = y2 = m.y;
+                        z = m.z;
+                        sub = -2;
+                        append(attached, id);
+                        append(attached, m.building);
+                    } else {
                     if ((at<uint32_t>(buf, 16) &
                          (1 | 8 | 16 | 32 | 1024 | 2048 | (1 << 17) | (1 << 24))) != 1)
                         continue;
@@ -1373,19 +1523,50 @@ struct Reader {
                     y = y2 = at<int16_t>(buf, 10);
                     z = at<int16_t>(buf, 12);
                     id = at<int>(buf, 28);
+                    }
                 }
                 if (!exposed((x + x2) / 2, (y + y2) / 2, z))
                     continue;
-                auto name = type(at<Addr>(buf, 0));
+                std::string name;
+                try {name=type(at<Addr>(buf,0));} catch(const Lost &){continue;}
                 if (!name.starts_with(building ? "building_" : "item_"))
-                    continue;
-                if (name == "building_civzone" || name == "building_stockpile")
                     continue;
                 if (name == "building_workshop" || name == "building_door" || name == "building_hatch")
                     sub = at<int16_t>(buf, 0x148);
+                auto &row=pending[p];
+                row.vptr=at<Addr>(buf,0);row.building=building;row.refreshed=transport::sequence;
+                auto old=recent_objects.find(p);
+                const ObjectRow *prior=old!=recent_objects.end()&&old->second.vptr==row.vptr&&at<int32_t>(old->second.body.data(),0)==id?&old->second:nullptr;
+                if(building) {
+                    try {
+                        building_use(row.use,row.mounted,name,p,buf,id,sub);
+                    }catch(const Lost &) {
+                        row.mounted.clear();row.use.clear();
+                        if(prior) {
+                            row.use=prior->use;
+                            row.mounted=prior->mounted;
+                            sub=at<int16_t>(prior->body.data(),18);
+                        }
+                    }
+                    append_use(row.use,z);
+                    mounts.insert(row.mounted.begin(),row.mounted.end());
+                }else if(sub==-2)row.parent=mounts.at(id).building;
+                auto begin=out.size(),art_begin=statues.size();
+                if (name == "building_door" || name == "building_hatch") {
+                    sources[id]={p,at<Addr>(buf,0),x,y,z};
+                    next_gates[id]=sub;
+                    if(!gates.contains(id)||gates.at(id)!=sub){
+                        append(gate_changes,id);
+                        for(int a:{x,y,z,int(sub)})append(gate_changes,int16_t(a));
+                    }
+                    // State travels separately from the immutable building body.
+                    sub=-1;
+                }
                 if (name == "building_statue" || name == "item_statue") {
                     try { statue(statues,p,building,id); }
-                    catch (const Lost &) {} // Construction or removal in progress.
+                    catch (const Lost &) {
+                        if(prior)add(statues,prior->statue);
+                    }
                 }
                 uint16_t finish = 0;
                 unsigned offset = building ? 0x28 : item_material_offset(name);
@@ -1393,23 +1574,48 @@ struct Reader {
                     material = at<int16_t>(buf,offset);
                     finish = finish_id(material,at<int32_t>(buf,(offset+4)&~3u));
                 }
+                else if(offset && prior) {
+                    material=at<int16_t>(prior->body.data(),14);
+                    finish=at<uint16_t>(prior->body.data(),prior->body.size()-2);
+                }
+                auto host=uint32_t(id)|(uint64_t(!building)<<32);
+                if(prior && transport::sequence-prior->refreshed<12 && prior->parent==row.parent &&
+                   at<int16_t>(prior->body.data(),4)==x && at<int16_t>(prior->body.data(),6)==y &&
+                   at<int16_t>(prior->body.data(),8)==z && finishes.contains(host)) {
+                    products.emplace(host,finishes.at(host));
+                    row.refreshed=prior->refreshed;
+                } else finished_goods(products,building,p,name,id,x,y,z,finish);
                 append(out, id);
                 for (int n : {x, y, z, x2, y2, int(material), int(stage), int(sub)})
                     append(out, int16_t(n));
                 append(out, uint8_t(name.size()));
                 out.insert(out.end(), name.begin(), name.end());
                 append(out,finish);
+                row.body.assign(out.begin()+begin,out.end());
+                row.statue.assign(statues.begin()+art_begin,statues.end());
             }
         }
+        if(current()!=map)return;
+        recent_objects.swap(pending);
+        append(uses,int32_t(-1));
+        uses.insert(uses.end(),attached.begin(),attached.end());
+        if(uses!=previous_use) {
+            transport::enqueue('Y',uses,wire::Replace);
+            previous_use=std::move(uses);
+        }
         if ((out != previous_objects || statues != previous_statues || first_objects) && current() == map) {
-            first_objects = false;
             if (statues != previous_statues) {
                 send('F',statues);
                 previous_statues = std::move(statues);
             }
-            send_scene('B', out);
+            changed_objects(out, first_objects);
+            first_objects = false;
             previous_objects = std::move(out);
         }
+        if (!gate_changes.empty()) transport::enqueue('K',gate_changes);
+        gates.swap(next_gates);
+        gate_sources.swap(sources);
+        send_finishes(std::move(products));
     }
     void run() {
         if (!accessible()) {
@@ -1435,18 +1641,24 @@ struct Reader {
                 continue;
             }
             bool fresh = map != m;
+            transport::begin(fresh,get<uint32_t>(world+df::frame));
             if (fresh) {
                 reset(m);
                 tick = 0;
             } else
                 header(false);
-            if (tick % 2 == 0)
-                terrain(tick % 10 == 0);
-            units(tick % 10 == 0);
-            if (tick % 10 == 0)
-                floor_engravings();
-            if (tick % 5 == 0)
-                objects();
+            bool slow=tick%5==0||tick%5==2;
+            if(slow){
+                terrain(tick%10==0);
+                try {fires();} catch(const Lost&){transport::enqueue('Z',{},wire::Unavailable);}
+            }
+            units(tick%10==0);
+            if(tick%10==0) floor_engravings();
+            refresh_gates();
+            if(slow) objects();
+            transport::end.lastTick=get<uint32_t>(world+df::frame);
+            if(current()!=map)throw Lost{};
+            transport::flush();
             tick++;
             std::this_thread::sleep_until(next);
         }

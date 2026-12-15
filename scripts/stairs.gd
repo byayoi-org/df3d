@@ -11,6 +11,20 @@ const HALF_FLIGHT := Vector3(1.0 - 2.0 * LANDING, .5, .48)
 # east, north, west or south after 0, 1, 2 or 3 quarter turns.
 const ENTRIES := [Vector3i.RIGHT, Vector3i(0, -1, 0), Vector3i.LEFT, Vector3i(0, 1, 0)]
 
+# The tile supplies the same finish as its floor slab. Only the slab
+# receives the floor engraving flag.
+var tread: int
+var riser: int
+var shade: float
+var style: int
+
+
+func _init(mat: int, side: int, light: float, tint: int) -> void:
+	tread = mat
+	riser = side
+	shade = light
+	style = tint
+
 
 class Layout:
 	var turn: int
@@ -147,7 +161,12 @@ static func hatch(batch, closed: bool, clearance: float) -> void:
 	for side in [-1, 1]:
 		batch.put("beam", Vector3(0, -FRAME_DEPTH, side * FRAME_OFFSET), Vector3(.99, .10, .09), M.WOOD, M.PLANK)
 		batch.put("beam", Vector3(side * FRAME_OFFSET, -FRAME_DEPTH, 0), Vector3(.09, .10, .81), M.WOOD, M.PLANK)
-	var bounds: AABB = batch.brushes.meshes.hatch.get_aabb()
+	var pose := hatch_pose(batch.brushes,closed,clearance)
+	batch.put_basis("hatch",pose.origin,pose.basis,0)
+
+
+static func hatch_pose(library, closed: bool, clearance: float) -> Transform3D:
+	var bounds: AABB = library.meshes.hatch.get_aabb()
 	var pivot := bounds.get_center()
 	pivot.z = bounds.position.z
 	var hinge := Vector3(0, .012, -LEAF_SPAN * .5)
@@ -156,7 +175,7 @@ static func hatch(batch, closed: bool, clearance: float) -> void:
 	var length := LEAF_SPAN if closed else minf(LEAF_SPAN, clearance - hinge.y)
 	var basis := Basis(Vector3.RIGHT, 0.0 if closed else -PI / 2.0).scaled_local(
 		Vector3(scale, scale, length / bounds.size.z))
-	batch.put_basis("hatch", hinge - basis * pivot, basis, 0)
+	return Transform3D(basis,hinge-basis*pivot)
 
 
 static func support_landing(terrain, batch, p: Vector3, at: Vector3i, frame: Basis, foot: float, rise: float) -> void:
@@ -169,42 +188,48 @@ static func support_landing(terrain, batch, p: Vector3, at: Vector3i, frame: Bas
 		var neighbor: Array = terrain.tile_info(at.x + d.x, at.y + d.y, at.z)
 		if neighbor[0] not in terrain.OPEN_SHAPES and neighbor[0] not in ["BRANCH", "TWIG"]:
 			return
+	var finish: int = batch.finish_id
+	batch.finish_id = 0
 	for side in [-1, 1]:
 		var base := p + frame * Vector3(foot, rise - 1.0, side * FRAME_OFFSET)
 		var height := 1.0 - rise - FRAME_DEPTH
 		batch.put("post", base, Vector3(.08, height, .08), M.WOOD)
 		for h in [0.0, height - .055]:
 			batch.put("beam", base + Vector3.UP * h, Vector3(.09, .055, .09), M.IRON)
+	batch.finish_id = finish
 
 
-static func bottom_flight(batch, p: Vector3, size: Vector3, plan: Layout) -> void:
-	batch.put("steps", p, size, M.PAVING, M.BRICK, 1.0 if batch.brushes.calibrated else 1.45, 0, plan.turn, 2)
+func steps(batch, p: Vector3, size: Vector3, turn: int) -> void:
+	batch.put("steps", p, size, tread, riser, shade, style, turn, 2)
+
+
+func bottom_flight(batch, p: Vector3, size: Vector3, plan: Layout) -> void:
+	steps(batch, p, size, plan.turn)
 	# Only the foot of the staircase rests on solid masonry.
 	var count := int(batch.brushes.sizes.steps.x)
 	var run := size.x / count
 	for i in range(1, count):
 		var x := size.x * .5 - (i + .5) * run
 		batch.put("block", p + plan.frame.x * x, Vector3(run, i * size.y / count, size.z * .94),
-			M.BRICK, -1, 1, 0, plan.turn)
+			tread, riser, shade, style, plan.turn)
 
 
-static func landing(batch, p: Vector3, turn: int, sides: int) -> void:
-	batch.put("beam", p + Vector3.DOWN * DEPTH, Vector3(LANDING, DEPTH, 1), M.PAVING, M.BRICK,
-		1.0 if batch.brushes.calibrated else 1.45, 0, turn, sides)
+func landing(batch, p: Vector3, turn: int, sides: int) -> void:
+	batch.put("beam", p + Vector3.DOWN * DEPTH, Vector3(LANDING, DEPTH, 1), tread, riser, shade, style, turn, sides)
 
 
-static func half_flight(batch, foot: Vector3, turn: int) -> void:
-	batch.put("steps", foot, HALF_FLIGHT, M.PAVING, M.BRICK, 1.0 if batch.brushes.calibrated else 1.45, 0, turn, 2)
+func half_flight(batch, foot: Vector3, turn: int) -> void:
+	steps(batch, foot, HALF_FLIGHT, turn)
 	# The brush's treads only touch at their corners. Slope a thin slab
 	# under them, keeping its ends vertical and flush with both landings.
 	var slope := Vector3(HALF_FLIGHT.x, -.5, 0)
 	var slab := Basis(slope, Vector3.UP * DEPTH, Vector3.BACK * (HALF_FLIGHT.z - .04))
 	slab = Basis(Vector3.UP, turn * PI / 2.0) * slab
 	batch.put_basis("beam", foot + Vector3.UP * (.25 - DEPTH),
-		slab.scaled_local(Vector3.ONE / batch.brushes.sizes.beam), M.BRICK)
+		slab.scaled_local(Vector3.ONE / batch.brushes.sizes.beam), tread, riser, shade, style)
 
 
-static func switchback(batch, p: Vector3, shape: String, plan: Layout, sides := 5) -> void:
+func switchback(batch, p: Vector3, shape: String, plan: Layout, sides: int) -> void:
 	# Each tile owns both halves meeting at its floor, even in a single-level
 	# cut. Only the lower tile builds the shared landing halfway up.
 	if shape != "STAIR_UP":
@@ -219,7 +244,7 @@ static func switchback(batch, p: Vector3, shape: String, plan: Layout, sides := 
 			half_flight(batch, foot, plan.turn)
 
 
-static func flight(terrain, batch, p: Vector3, at: Vector3i, shape: String, artificial: bool) -> void:
+func draw(terrain, batch, p: Vector3, at: Vector3i, shape: String, artificial: bool) -> void:
 	var plan := layout(terrain, at, shape)
 	var down := shape == "STAIR_DOWN"
 	if plan.folded:
@@ -244,7 +269,7 @@ static func flight(terrain, batch, p: Vector3, at: Vector3i, shape: String, arti
 			size.y = .10
 		bottom_flight(batch, p, size, plan)
 	elif at.z <= terrain.lower or not plan.paired:
-		batch.put("steps", p + Vector3.DOWN * .48, Vector3(plan.run, .48, 1), M.PAVING, M.BRICK, 1.0 if batch.brushes.calibrated else 1.35, 0, plan.turn, 2)
+		steps(batch, p + Vector3.DOWN * .48, Vector3(plan.run, .48, 1), plan.turn)
 	elif artificial:
 		var rise: float = 1.0 / batch.brushes.sizes.steps.x
 		support_landing(terrain, batch, p, at, plan.frame, plan.run * (.5 - rise * .5), rise)

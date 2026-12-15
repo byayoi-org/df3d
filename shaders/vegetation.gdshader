@@ -9,6 +9,7 @@ uniform sampler2D grain : filter_linear_mipmap, repeat_enable;
 varying vec3 point;
 varying flat vec4 tint;
 varying vec4 paint;
+varying float root;
 
 void vertex() {
 	point = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz;
@@ -16,6 +17,7 @@ void vertex() {
 	// their shared attachment points. The root stays below the soil.
 	float t = wind_time < 0.0 ? TIME : wind_time;
 	float h = max(0.0, point.y - MODEL_MATRIX[3].y);
+	root = 1.0-smoothstep(.0,.07,h);
 	float gust = sin(dot(point.xz, vec2(.86, .65)) + 1.85*t);
 	gust += .35*cos(point.z*3.7 - t*2.65);
 	vec3 breeze = vec3(.93, 0.0, .37) * (gust*h*.036);
@@ -85,7 +87,7 @@ void fragment() {
 	} else if (soft < .5) {
 		c *= .92 + .53*fleck + .41*stain + .46*fibre;
 	}
-	c *= tint.z;
+	c *= tint.z * (1.0-root*green*.29);
 	ALBEDO = OUTPUT_IS_SRGB ? c : pow(c, vec3(2.2));
 	SPECULAR = mix(.22, .31, green);
 	ROUGHNESS = .86 - .22*green + fleck*.15;
@@ -94,7 +96,7 @@ void fragment() {
 	vec3 n = mat3(INV_VIEW_MATRIX) * NORMAL;
 	n = normalize(n + vec3(fleck, .32*soft, fibre*.7) * vec3(.23, 1.0, .23));
 	NORMAL = mat3(VIEW_MATRIX) * n;
-	BACKLIGHT = ALBEDO * (fan ? .31 : .44*soft);
+	BACKLIGHT = ALBEDO * (fan ? .31 : .44*soft)*(1.0-.7*root);
 	float weather_sky;
 	vec4 field = sample_probes(point,n,abs(tint.w),weather_sky);
 	AO = fortress_ao(field.a);

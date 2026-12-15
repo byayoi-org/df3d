@@ -28,13 +28,13 @@ enum Mat {
 	BRICK,
 	HARDWOOD
 }
-var calibrated := true
 var bevels = preload("res://scripts/bevels.gd").new()
 var meshes := {}
 var voxels := {}
 var sizes := {}
 var tiles: Array
 var shader := ShaderMaterial.new()
+var glass := ShaderMaterial.new()
 var assets := Assets.new()
 var resident = preload("res://scripts/resident.gd").new()
 
@@ -44,14 +44,21 @@ func load_local() -> bool:
 	if not FileAccess.file_exists(path):
 		return false
 	var data = JSON.parse_string(FileAccess.get_file_as_string(path))
-	if not data is Dictionary or data.get("schema") != 5:
-		push_error("请运行 python tools/prepare.py 重建体素缓存 (schema 5)")
+	if not data is Dictionary or not data.has_all(["bytes", "models", "brushes", "tiles", "rig"]):
+		push_error("请运行 python tools/prepare.py 重建体素缓存")
 		return false
 	shader.shader = preload("res://shaders/voxel.gdshader")
 	var file := FileAccess.open("res://.local/assets.bin", FileAccess.READ)
 	if not file or file.get_length() != int(data.bytes) or not load_voxels(data, file):
 		return false
 	file.close()
+	# Place the glazing at the mid-plane of the existing voxel frame.
+	# Its opaque parts clip the pane in the scene depth buffer.
+	glass.shader = preload("res://shaders/window.gdshader")
+	var pane := QuadMesh.new()
+	pane.size = Vector2(.992,.992)
+	pane.material = glass
+	meshes["glazing"] = pane
 	tiles = data.tiles
 	return assets.load_into(data, meshes, shader) and resident.initialize(data.rig, meshes)
 
@@ -95,6 +102,7 @@ func load_voxels(data: Dictionary, file: FileAccess) -> bool:
 		if mesh.get_surface_count() != 1:
 			return false
 		mesh.surface_set_material(0, shader)
+		preload("res://scripts/ray_scene.gd").retain(mesh,arrays)
 		voxels[guid] = {"cells": raw.slice(0, count), "size": size, "density": model.density,
 			"blueprints": model.blueprints}
 		meshes[guid] = mesh

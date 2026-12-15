@@ -1,4 +1,4 @@
-"""Optional scene payloads for existing schema-5 libraries, keyed by KFC digest."""
+"""Optional scene payloads for local libraries, keyed by KFC digest."""
 from hashlib import sha256
 import json
 import os
@@ -76,7 +76,7 @@ def build(archive, source, output):
             props[guid] = assets.model(guid,d,False)
     if props.keys()!=wanted:
         raise ValueError('Missing decoration models')
-    return dict(version=2,water=water,source=source,slots=slots,volumes=volumes,props=props,
+    return dict(water=water,source=source,slots=slots,volumes=volumes,props=props,
                 surfaces=assets.materials,textures=assets.textures,bytes=output.tell(),
                 sha256=assets.digest.hexdigest())
 
@@ -86,7 +86,7 @@ def load(source, archive=None):
     binary = LOCAL/'scene.bin'
     if manifest.exists() and binary.exists():
         data = json.loads(manifest.read_text('utf-8'))
-        if data.get('version')==2 and data['source']==source and binary.stat().st_size==data['bytes']:
+        if data['source']==source and binary.stat().st_size==data['bytes']:
             return data
     if archive is None:
         from prepare import Archive, GAME

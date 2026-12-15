@@ -13,6 +13,24 @@ func draw(kind: String) -> bool:
 		"armorstand", "weaponrack": stand(kind == "armorstand")
 		"archerytarget": target()
 		"traction_bench": bench()
+		"loose_book": bound_book()
+		"loose_bottle", "loose_jar": vessel(kind == "loose_bottle")
+		"loose_bucket": pail()
+		"loose_ingot":
+			box(Y * 4, Vector3(29, 8, 12), BODY, 1.3)
+			box(Y * 8, Vector3(24, 2, 9), TRIM, .8)
+		"loose_coin":
+			rod(Vector3.ZERO, Y * 4, 8, BODY, 14)
+			rim(Y * 4, Y, 7.5, 1, .65, TRIM, 14)
+			rod(Y * 4, Y * 4.7, 4, TRIM, 6)
+		"loose_ring": rim(Y * 2, Y, 7, 1.8, 3, BODY, 16)
+		"loose_thread":
+			rod(-X * 9 + Y * 7, X * 9 + Y * 7, 6.4, BODY)
+			for side in BOTH:
+				rod(X * 9 * side + Y * 7, X * 11 * side + Y * 7, 7, OAK)
+			if not distant:
+				for i in range(-7, 9, 2):
+					rim(X * i + Y * 7, X, 6.6, .6, .9, TRIM, 12)
 		_: return false
 	return true
 
@@ -115,16 +133,10 @@ func cabinet(books: bool) -> void:
 		for row in 3:
 			var y := 10 + row*18
 			box(Y*y, Vector3(54, 2, 32), BODY, .32)
-			for i in 10:
-				if (row == 1 and i < 3) or (row == 2 and i > 6):
-					continue
-				var h := 10 + (5*i + row*3) % 6
-				var p := Vector3(-22+i*4.9, y+1, 5+(i*7)%3)
-				var cover: Color = [TEAL, RED, OAK, SLATE, DARK, RED, TEAL][(i+row*3)%7]
-				box(p+Y*h*.5, Vector3(4.65, h, 14), cover, .4)
-				box(p+Y*h, Vector3(3.5, .28, 12), IVORY, 0)
-				for k in [2, h-2]:
-					box(p+Vector3(0, k, 7), Vector3(4.3, .65, .32), BRASS, 0)
+			for end in BOTH:
+				box(Vector3(24*end,y+2.5,0),Vector3(2,4,28),TRIM,.4)
+				stud(Vector3(26*end,y,16.7),.75,BRASS)
+			box(Vector3(0,y-.4,16),Vector3(50,2.5,1.5),TRIM,.33)
 		return
 	box(Y*37, Vector3(53, 55, 27), DARK)
 	box(Vector3(0, 16, 15), Vector3(50, 10, 4), BODY)
@@ -248,3 +260,32 @@ func bench() -> void:
 		box(Vector3(0, 29, 22*s), Vector3(38, 2, 5), OAK)
 		box(Vector3(s*18, 33, -41), Vector3(4, 21, 5), DARK)
 	rod(Vector3(-23, 39, -41), Vector3(23, 39, -41), 3.5, BRASS)
+
+
+func bound_book() -> void:
+	box(Y * 3, Vector3(24, 4, 17), IVORY, .25)
+	for h in [.55, 5.45]:
+		box(Y * h, Vector3(26, 1.1, 19), BODY, .33)
+	rod(Vector3(-13, 3, 8.4), Vector3(13, 3, 8.4), 2.9, DARK, 10)
+	for x in [-9, 9]:
+		rim(Vector3(x, 3, 8.4), X, 3.1, .45, 1.2, BRASS, 10)
+
+
+func vessel(narrow: bool) -> void:
+	var neck := 3.2 if narrow else 6.1
+	rod(Vector3.ZERO, Y * 3, 6.3, DARK, 14, 8.7)
+	rod(Y * 3, Y * 12, 8.7, BODY, 14, 9.2)
+	rod(Y * 12, Y * 16, 9.2, BODY, 14, neck)
+	rod(Y * 16, Y * 19, neck, TRIM, 14)
+	rim(Y * 19.4, Y, neck + 1.1, 1.6, 1.4, TRIM, 14)
+	if not narrow:
+		rim(Vector3(8.7, 12.5, 0), Z, 4.7, 1.7, 2.3, BODY, 14)
+
+
+func pail() -> void:
+	rod(Vector3.ZERO, Y * 14, 8.3, BODY, 12, 10.5)
+	for h in [3, 12]:
+		rim(Y * h, Y, 9.4 + h * .15, .95, 1.6, IRON, 12)
+	for side in BOTH:
+		rod(Vector3(side * 10, 12, 0), Vector3(side * 7, 19, 0), .85, IRON, 6)
+	rod(Vector3(-7, 19, 0), Vector3(7, 19, 0), 1.22, DARK, 8)

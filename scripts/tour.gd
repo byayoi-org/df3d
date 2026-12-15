@@ -2,10 +2,11 @@ extends CharacterBody3D
 
 # World units are DF tiles. The player's origin is at the soles.
 const Stairs = preload("res://scripts/stairs.gd")
+const Ramps = preload("res://scripts/ramps.gd")
 const RADIUS := .105
 const HEIGHT := .48
 const WALK := 1.32
-const RUN := 2.55
+const RUN := 6.25 / 3.2
 const GRAVITY := 3.8
 const JUMP := 1.35
 const FOV := 66.0
@@ -19,6 +20,7 @@ var jump_requested := false
 var dirty := true
 var anchor: Vector3i
 var patch: StaticBody3D
+var ramp_shapes := {}
 
 
 func _init(map, objects, dimensions: Vector3i) -> void:
@@ -41,29 +43,23 @@ func _ready() -> void:
 	collider.position.y = HEIGHT * .5
 	add_child(collider)
 	position = spawn
-	set_door_fade(true)
-
-
-func _exit_tree() -> void:
-	set_door_fade(false)
-
-
-func set_door_fade(enabled: bool) -> void:
-	# The hatch mesh contains only the panel. Its frame is built separately.
-	for key in ["door", "hatch"]:
-		var door: Mesh = terrain.brushes.meshes.get(key)
-		if not door:
-			continue
-		for i in door.get_surface_count():
-			var material := door.surface_get_material(i) as ShaderMaterial
-			if material and (key == "hatch" or material.get_shader_parameter("is_leaf")):
-				material.set_shader_parameter("ghost_passage", enabled)
+	rebuild()
 
 
 func fixture(at: Vector3i) -> String:
 	if not entities.details.has(at) or entities.details[at][1] <= 0:
 		return ""
 	return entities.objects.get(at, "")
+
+
+func can_land(at: Vector3i) -> bool:
+	if not terrain.known(at) or terrain.get_cell(at.x,at.y,at.z)&(7<<16):
+		return false
+	var info: Array = terrain.tile_info(at.x,at.y,at.z)
+	if info[0] not in ["FLOOR","PEBBLES","SHRUB","SAPLING","BROOK_TOP"] or info[1] in ["TREE","ROOT","MUSHROOM"]:
+		return false
+	var kind := fixture(at)
+	return kind.is_empty() or kind in DECKS or kind in ["building_road_paved","building_road_dirt","building_farmplot"]
 
 
 # Prefer the requested storey. An overhead view can be many empty layers
@@ -92,14 +88,8 @@ func find_spawn(point: Vector3) -> Vector3:
 			var distance := center.distance_squared_to(Vector2(x + .5, y + .5))
 			if distance > 144 or distance + drop >= score:
 				continue
-			var info: Array = terrain.tile_info(x, y, key.z)
-			if info[0] not in ["FLOOR", "PEBBLES", "SHRUB", "SAPLING", "BROOK_TOP"]:
-				continue
-			if info[1] in ["TREE", "ROOT", "MUSHROOM"] or terrain.unexplored.contains(x, y, key.z):
-				continue
 			var at := Vector3i(x, y, key.z)
-			var kind := fixture(at)
-			if kind and kind not in DECKS and kind not in ["building_road_paved", "building_road_dirt", "building_farmplot"]:
+			if not can_land(at):
 				continue
 			# An occupied square can put the lens inside a resident or a stack.
 			var penalty := 9.0 if occupied.has(at) or entities.item_counts.has(at) else 0.0
@@ -165,7 +155,7 @@ func stairs(at: Vector3i, p: Vector3, shape: String) -> void:
 func tile(at: Vector3i) -> void:
 	var p := Vector3(at.x + .5, at.z, at.y + .5)
 	var depth: float = terrain.SLAB_DEPTH
-	if terrain.unexplored.contains(at.x, at.y, at.z):
+	if not terrain.known(at):
 		box(p + Vector3.UP * (.5 - depth), Vector3.ONE)
 		return
 	var info: Array = terrain.tile_info(at.x, at.y, at.z)
@@ -184,6 +174,15 @@ func tile(at: Vector3i) -> void:
 	elif shape in ["WALL", "FORTIFICATION"]:
 		box(p + Vector3.UP * ((1 - depth) * .5), Vector3(1, 1 + depth, 1))
 		return
+	elif Ramps.built(info):
+		# A convex hull would fill the inside turn. Reuse the actual ramp
+		# triangles, including the slab, on the static collision patch.
+		var profile: int = terrain.ramp_profile(at.x, at.y, at.z)
+		if not ramp_shapes.has(profile):
+			var key := Ramps.mesh_key(terrain.brushes, profile, depth)
+			ramp_shapes[profile] = terrain.brushes.meshes[key].create_trimesh_shape()
+		solid(ramp_shapes[profile], p)
+		return
 	elif shape == "RAMP":
 		var d: Vector2i = terrain.CARDINAL[terrain.climb(at.x, at.y, at.z)]
 		incline(p, Vector3(d.x, 1, d.y), 1, true)
@@ -191,9 +190,15 @@ func tile(at: Vector3i) -> void:
 		stairs(at, p, shape)
 	elif shape == "BOULDER":
 		box(p + Vector3.UP * .31, Vector3(.67, .62, .67))
-	# A hatch never adds a floor for the ghost. Keep the underlying stairs
-	# or open shaft exactly as they are, independent of the leaf state.
-	if fixture(at) in DECKS:
+	var kind := fixture(at)
+	if kind in ["building_door","building_hatch"] and entities.details[at][2] & 16:
+		if kind=="building_hatch":
+			floor_tile = true
+			depth = .06
+		else:
+			var rotated: bool = entities.wall_at(at.x,at.y-1,at.z) and entities.wall_at(at.x,at.y+1,at.z)
+			box(p+Vector3.UP*.34,Vector3(.08,.68,.82) if rotated else Vector3(.82,.68,.08))
+	if kind in DECKS:
 		floor_tile = true
 		depth = .10
 	if floor_tile:
@@ -211,9 +216,11 @@ func rebuild() -> void:
 	dirty = false
 	var area := AABB(Vector3(anchor) - Vector3.ONE * 2, Vector3.ONE * 5)
 	for z in range(maxi(0, anchor.y - 2), mini(dims.z, anchor.y + 3)):
-		for bounds: AABB in entities.obstacles.get(z, []):
-			if area.intersects(bounds):
-				box(bounds.get_center(), bounds.size)
+		for py in range((anchor.z-2)>>3,((anchor.z+2)>>3)+1):
+			for px in range((anchor.x-2)>>3,((anchor.x+2)>>3)+1):
+				for bounds: AABB in entities.obstacles.get(Vector3i(px,py,z),[]):
+					if area.intersects(bounds):
+						box(bounds.get_center(),bounds.size)
 		for y in range(maxi(0, anchor.z - 2), mini(dims.y, anchor.z + 3)):
 			for x in range(maxi(0, anchor.x - 2), mini(dims.x, anchor.x + 3)):
 				tile(Vector3i(x, y, z))

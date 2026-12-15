@@ -1,7 +1,8 @@
 """Rebuild authored animal meshes. Run pack.gd in Godot after this script."""
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
-import sys
+import argparse
+from functools import partial
 
 from sculpt import Sculpture
 from herd import equine, livestock
@@ -32,16 +33,20 @@ GROUPS = {
 MODELS = {k: (fn, length) for fn, group in GROUPS.items() for k, length in group.items()}
 
 
-def build(name):
+def build(name, output):
     model = Sculpture()
     sculpt, length = MODELS[name]
     sculpt(model, name)
-    model.export(OUT / (name+".mesh"), length)
+    model.export(output / (name+".mesh"), length)
     return name
 
 
 if __name__ == "__main__":
-    OUT.mkdir(exist_ok=True, parents=True)
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--output", type=Path, default=OUT)
+    parser.add_argument("names", nargs="*")
+    args = parser.parse_args()
+    args.output.mkdir(exist_ok=True, parents=True)
     with ProcessPoolExecutor(max_workers=5) as pool:
-        for key in pool.map(build, sys.argv[1:] or MODELS):
+        for key in pool.map(partial(build, output=args.output), args.names or MODELS):
             print(key, flush=True)

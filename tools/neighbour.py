@@ -19,7 +19,6 @@ from render_region import page
 from architecture import decorations
 from density import HALO
 
-VERSION = 4
 
 
 def catalog(table,dest,selection):
@@ -52,7 +51,7 @@ def build(cache,x,z,lod):
                           ('neighbour.py','render_region.py','placements.py','fixtures.py','radiance.py',
                            'architecture.py','medium.py','water.py','surface_field.py','visibility.py'))).hexdigest()
     token = sha256(json.dumps([codec,sel,doc['area'],doc['strict'],doc['wide'],doc['quantized'],
-                               doc['fog']['removed'],doc['fog']['resistance'],doc['detail'],doc['source_only'],VERSION],sort_keys=True).encode()).hexdigest()[:16]
+                               doc['fog']['removed'],doc['fog']['resistance'],doc['detail'],doc['source_only']],sort_keys=True).encode()).hexdigest()[:16]
     root = base/('tiles-'+token)
     root.mkdir(exist_ok=True)
     path = root/f'{x}_{z}_{lod}'

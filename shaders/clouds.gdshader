@@ -1,6 +1,8 @@
 shader_type spatial;
 render_mode cull_disabled, unshaded, depth_draw_never, fog_disabled;
 uniform float cover;
+uniform vec3 solar;
+uniform float daylight;
 varying vec3 world_point;
 
 void vertex() {
@@ -23,11 +25,11 @@ void fragment() {
 		vec3 p=world_point+ray*((t-.5)*12.*ds);
 		float cloud=density(p)*sin(PI*t);
 		float absorb=1.-exp(-.22*ds*cloud*cover);
-		float light=exp(-density(p+vec3(-3.,5.,2.))*1.55);
+		float light=exp(-density(p+solar*6.)*1.55);
 		radiance+=trans*absorb*mix(vec3(.42,.5,.63),vec3(.97,.95,.91),light);
 		trans*=1.-absorb;
 	}
-	ALBEDO=radiance/max(.0001,1.-trans);
+	ALBEDO=radiance*(.015+.985*daylight)/max(.0001,1.-trans);
 	ALPHA=(1.-trans)*smoothstep(.02,.19,abs(ray.y));
 	ALPHA_HASH_SCALE=1.;
 }

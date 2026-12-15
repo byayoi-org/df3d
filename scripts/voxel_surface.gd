@@ -19,7 +19,7 @@ func initialize(brushes) -> bool:
 		source.append_array(voxel.cells)
 	if not stones.initialize(brushes, source):
 		return false
-	child = OS.execute_with_pipe(ProjectSettings.globalize_path(worker), ["stack-v2"], true)
+	child = OS.execute_with_pipe(ProjectSettings.globalize_path(worker), ["stack"], true)
 	if child.is_empty():
 		push_error("缺少体素生成器，请运行启动脚本重新编译")
 		return false
@@ -55,9 +55,8 @@ func read_exact(length: int) -> PackedByteArray:
 	return result
 
 
-func dispatch(tiles: PackedInt32Array) -> void:
-	assert(task == -1)
-	task = WorkerThreadPool.add_task(generate.bind(tiles))
+func dispatch(tiles: PackedInt32Array, relief: PackedByteArray) -> void:
+	task = WorkerThreadPool.add_task(generate.bind(tiles,relief))
 
 
 func collect() -> bool:
@@ -68,39 +67,50 @@ func collect() -> bool:
 	return true
 
 
-func generate(tiles: PackedInt32Array) -> void:
+func generate(tiles: PackedInt32Array, relief: PackedByteArray) -> void:
 	response = []
-	if child.is_empty() or tiles.size() != 972 or not child.stdio.store_buffer(tiles.to_byte_array()):
+	var packet := tiles.to_byte_array()
+	packet.resize(packet.size()+4)
+	packet.encode_u32(packet.size()-4,relief.size()/1027)
+	packet.append_array(relief)
+	if child.is_empty() or tiles.size() != 972 or not child.stdio.store_buffer(packet):
 		return
-	var header := read_exact(8)
-	if header.is_empty():
-		return
-	var vertices := header.decode_u32(0)
-	var indices := header.decode_u32(4)
-	if not vertices:
-		return
-	var payload := read_exact(vertices * 40 + indices * 4)
-	if payload.is_empty():
-		return
-	var arrays := []
-	arrays.resize(Mesh.ARRAY_MAX)
-	arrays[Mesh.ARRAY_VERTEX] = payload.slice(0, vertices * 12).to_vector3_array()
-	arrays[Mesh.ARRAY_NORMAL] = payload.slice(vertices * 12, vertices * 24).to_vector3_array()
-	arrays[Mesh.ARRAY_CUSTOM0] = payload.slice(vertices * 24, vertices * 40).to_float32_array()
-	arrays[Mesh.ARRAY_INDEX] = payload.slice(vertices * 40).to_int32_array()
-	response = arrays
+	var pages := []
+	for quadrant in 4:
+		var header := read_exact(8)
+		if header.is_empty():
+			return
+		var vertices := header.decode_u32(0)
+		var indices := header.decode_u32(4)
+		if not vertices:
+			continue
+		var payload := read_exact(vertices * 40 + indices * 4)
+		if payload.is_empty():
+			return
+		var arrays := []
+		arrays.resize(Mesh.ARRAY_MAX)
+		arrays[Mesh.ARRAY_VERTEX] = payload.slice(0, vertices * 12).to_vector3_array()
+		arrays[Mesh.ARRAY_NORMAL] = payload.slice(vertices * 12, vertices * 24).to_vector3_array()
+		arrays[Mesh.ARRAY_CUSTOM0] = payload.slice(vertices * 24, vertices * 40).to_float32_array()
+		arrays[Mesh.ARRAY_INDEX] = payload.slice(vertices * 40).to_int32_array()
+		pages.append(arrays)
+	response = pages
 
 
-func upload(key: Vector3i) -> MeshInstance3D:
+func upload(key: Vector3i) -> Node3D:
 	if response.is_empty():
 		return null
-	var arrays := response
-	response = []
-	var mesh := ArrayMesh.new()
+	var group := Node3D.new()
+	group.position = Vector3(key.x * 16, key.z, key.y * 16)
 	var format := Mesh.ARRAY_CUSTOM_RGBA_FLOAT << Mesh.ARRAY_FORMAT_CUSTOM0_SHIFT
-	mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays, [], {}, format)
-	mesh.surface_set_material(0, material)
-	var node := MeshInstance3D.new()
-	node.mesh = mesh
-	node.position = Vector3(key.x * 16, key.z, key.y * 16)
-	return node
+	for arrays: Array in response:
+		var mesh := ArrayMesh.new()
+		mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays, [], {}, format)
+		mesh.surface_set_material(0, material)
+		const Rays = preload("res://scripts/ray_scene.gd")
+		Rays.retain(mesh,arrays,Rays.VOXEL)
+		var node := MeshInstance3D.new()
+		node.mesh = mesh
+		group.add_child(node)
+	response = []
+	return group

@@ -1,0 +1,7 @@
+[configuration]
+entry_symbol = "fortress_heap_init"
+compatibility_minimum = "4.8"
+
+[libraries]
+linux.x86_64 = "res://.local/bin/heap.so"
+windows.x86_64 = "res://.local/bin/heap.dll"

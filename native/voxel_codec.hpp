@@ -69,12 +69,8 @@ inline Brick unpack(Bytes payload) {
     return samples;
 }
 
-struct Counts {
-    uint64_t columns = 0, uniform = 0, compressed = 0;
-};
-
 template<class Visitor>
-void column(Bytes data, Counts &stats, Visitor emit) {
+void column(Bytes data, Visitor emit) {
     require(data.size() >= 4, "missing column header");
     const unsigned height = data[0] + 256 * data[1];
     const unsigned length = data[2] + 256 * data[3];
@@ -91,7 +87,6 @@ void column(Bytes data, Counts &stats, Visitor emit) {
     for (unsigned base = 0; base < height;) {
         const unsigned count = control.run(height - base);
         if (control.bit()) {
-            stats.compressed += count;
             for (unsigned index = 0; index < count; ++index) {
                 unsigned size = 0;
                 for (int shift = 0; shift < 10; ++shift) size |= control.bit() << shift;
@@ -105,18 +100,16 @@ void column(Bytes data, Counts &stats, Visitor emit) {
                 const uint8_t density = stored ? take(1)[0] : material ? 255 : 0;
                 uniform = material | (uint16_t(density) << 8);
             }
-            stats.uniform += count;
             emit(base, count, uniform, nullptr);
         }
         base += count;
     }
     control.finish();
     require(body.empty(), "unused column body");
-    ++stats.columns;
 }
 
 template<class Visitor>
-void tile(Bytes data, Counts &stats, Visitor emit) {
+void tile(Bytes data, Visitor emit) {
     require(data.size() >= 2, "missing tile dimensions");
     const unsigned width = data[0], depth = data[1], count = width * depth;
     const unsigned header = 2 + count * 3;
@@ -131,7 +124,7 @@ void tile(Bytes data, Counts &stats, Visitor emit) {
         const size_t begin = offset(index), end = offset(index + 1);
         require(begin <= end && end <= data.size(), "column outside tile");
         try {
-            column(data.subspan(begin, end - begin), stats,
+            column(data.subspan(begin, end - begin),
                 [&](unsigned base, unsigned length, uint16_t value, const Brick *brick) {
                     emit(index % width, base, index / width, length, value, brick);
                 });

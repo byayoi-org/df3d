@@ -96,7 +96,7 @@ def clearance(blocked):
 BLOCK = 16
 
 
-def changes(dest,prior,old,version,lights,arrays):
+def changes(dest,prior,old,source_digest,lights,arrays):
     """Compare geometry, effective media, reflected color and the entire vertical sky path."""
     shape = (np.array(arrays[0].shape[:3])+BLOCK-1)//BLOCK
     checks = np.zeros(tuple(shape),'V16')
@@ -107,7 +107,7 @@ def changes(dest,prior,old,version,lights,arrays):
             digest.update(array[region].tobytes())
         checks[cell] = digest.digest()[:16]
     checks.tofile(dest/'lighting.blocks')
-    if prior is None or old.get('probes',{}).get('version')!=version or not (prior/'lighting.blocks').exists():
+    if prior is None or old.get('probes',{}).get('digest')!=source_digest or not (prior/'lighting.blocks').exists():
         return None
     source = np.fromfile(prior/'lighting.blocks','V16')
     if checks.size!=source.size:

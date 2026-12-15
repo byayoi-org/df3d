@@ -150,8 +150,7 @@ func initialize(brushes, surface, foliage: ShaderMaterial) -> void:
 		brushes.meshes[key] = bud.build(key, foliage)
 
 
-# Bits 22..31 of D are an offset into J for tree cells. The original
-# geological values 0..15 on older recordings never select a species.
+# D values 16 and above index the plant table in J.
 static func species_index(code: int) -> int:
 	return ((code >> 22) & 1023) - 16
 

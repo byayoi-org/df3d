@@ -1,4 +1,4 @@
-"""Read the cached schema-5 draw blocks, including fields omitted from the summary."""
+"""Read the cached draw blocks, including fields omitted from the summary."""
 import json
 from hashlib import sha256
 from struct import unpack_from

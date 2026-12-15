@@ -1,5 +1,4 @@
-#include "voxel_wood.hpp"
-#include <fstream>
+#include "voxel_relief.hpp"
 #include <iostream>
 #include <vector>
 #ifdef _WIN32
@@ -19,27 +18,6 @@ template<class Value>
 void write_data(const Value *data, size_t count) {
     if (count && !std::cout.write(reinterpret_cast<const char *>(data), count * sizeof(Value)))
         throw std::runtime_error("write failed");
-}
-
-void validate(const char *path) {
-    std::ifstream input(path, std::ios::binary);
-    require(input.good(), "cannot open world cache");
-    Counts stats;
-    uint32_t pages;
-    read_exact(input, &pages, 1);
-    std::vector<uint8_t> data;
-    for (uint32_t page = 0; page < pages; ++page) {
-        uint32_t size;
-        read_exact(input, &size, 1);
-        data.resize(size);
-        read_exact(input, data.data(), size);
-        try {
-            tile(data, stats, [](auto...) {});
-        } catch (const std::exception &error) {
-            throw std::runtime_error("page " + std::to_string(page) + ": " + error.what());
-        }
-    }
-    std::cout << pages << ' ' << stats.columns << ' ' << stats.uniform << ' ' << stats.compressed << '\n';
 }
 
 Grid read_grid(bool pages) {
@@ -88,16 +66,17 @@ constexpr int stem = 7, branch = 9, ground = 16, down = 32, up = 64;
 // Stone forms use bits 4-5 for rotation, independent of the material tint.
 constexpr int boulder = 10, pebbles = 11;
 constexpr int cap_wall = 12, cap_ramp = 13, cap_floor = 14;
+constexpr int built_slab = 15;
 constexpr bool is_tree(int shape) { return shape >= stem && shape <= branch; }
 constexpr bool is_cap(int shape) { return shape >= cap_wall && shape <= cap_floor; }
 constexpr uint32_t grass_soil = 2 | (1 << 5);
 constexpr uint32_t bark = 15 | (15 << 5);
 
 // Tree tiles repurpose the two material bytes as a palette slot and a
-// diameter percentage. Preserve the original 15/15 bark-only stack format.
+// diameter percentage.
 static bool fungus(const Tile &tile) { return tile[2] & 128; }
 static float girth(const Tile &tile) {
-    return tile[2] == 15 ? 1.f : std::clamp(int(tile[2] & 127), 72, 127) * .01f;
+    return std::clamp(int(tile[2] & 127), 72, 127) * .01f;
 }
 
 // The cap grows out from its supporting wall. Roll the exposed lips under
@@ -333,7 +312,44 @@ struct Wood {
     }
 };
 
-void scene(bool stacked, bool with_stones) {
+// Extract once with the full halo. Only split the index stream after fitting
+// the density field, so both sides of a page boundary share identical samples.
+void send_pages(Mesh &mesh, const Stack &tiles) {
+    std::array<Mesh,4> pages;
+    std::vector<std::array<uint32_t,4>> remap(mesh.vertices.size());
+    for (size_t first=0; first<mesh.indices.size(); first+=3) {
+        const auto &a = mesh.vertices[mesh.indices[first]];
+        const auto &b = mesh.vertices[mesh.indices[first+1]];
+        const auto &c = mesh.vertices[mesh.indices[first+2]];
+        const int page = (a[0]+b[0]+c[0] >= 24) + 2*(a[2]+b[2]+c[2] >= 24);
+        auto &part = pages[page];
+        for (size_t j=first; j<first+3; ++j) {
+            const auto v = mesh.indices[j];
+            auto &local = remap[v][page];
+            if (!local) {
+                const auto &p = mesh.vertices[v];
+                const auto &n = mesh.normals[v];
+                part.vertices.push_back(p);
+                part.normals.push_back(n);
+                auto attr = mesh.styles[v];
+                // Sample slightly inside the owner. The last float carries two
+                // Q8 weights and eight independent bits of surface treatment.
+                const int x = std::clamp(int(std::floor(p[0]-.075f*n[0]))+1,0,17);
+                const int z = std::clamp(int(std::floor(p[2]-.075f*n[2]))+1,0,17);
+                const int y = std::clamp(int(std::floor(p[1]-.075f*n[1]+.25f))+1,0,2);
+                const auto &tile = tiles[x+18*z+area*y];
+                if ((tile[0]&15) <= 6)
+                    attr[3] += float((tile[0]>>4) * 65536u);
+                part.styles.push_back(attr);
+                local = uint32_t(part.vertices.size());
+            }
+            part.indices.push_back(local-1);
+        }
+    }
+    for (auto &part : pages) send(part,part.styles);
+}
+
+void scene() {
     Stack tiles{};
     std::array<uint8_t, 128> soil;
     std::array<uint8_t, 512> rock, ramp;
@@ -341,10 +357,14 @@ void scene(bool stacked, bool with_stones) {
     read_exact(std::cin, soil.data(), soil.size());
     read_exact(std::cin, rock.data(), rock.size());
     read_exact(std::cin, ramp.data(), ramp.size());
-    if (with_stones)
-        for (auto &brush : stones) read_exact(std::cin, brush.data(), brush.size());
+    for (auto &brush : stones) read_exact(std::cin, brush.data(), brush.size());
     while (std::cin.peek() != EOF) {
-        read_exact(std::cin, tiles.data() + (stacked ? 0 : area), stacked ? tiles.size() : area);
+        read_exact(std::cin, tiles.data(), tiles.size());
+        uint32_t count;
+        read_exact(std::cin, &count, 1);
+        require(count <= 5*256, "invalid carved face count");
+        std::vector<Cut> cuts(count);
+        if (count) read_exact(std::cin, cuts.data(), cuts.size());
         Grid grid({128, 10, 128});
         grid.styles.resize(grid.samples.size());
         grid.owned.resize(grid.samples.size());
@@ -352,13 +372,13 @@ void scene(bool stacked, bool with_stones) {
         bool has_details = false;
         for (int i = 0; i < 3 * area; ++i) {
             const auto &entry = tiles[i];
-            if (!entry[0]) continue;
+            if (!entry[0] || entry[0] == built_slab) continue;
             const int shape = entry[0] & 15;
             const bool tree = is_tree(shape) && entry[0] < 128;
             const bool cap = is_cap(shape) && entry[0] < 128;
-            const bool stone = with_stones && (shape == boulder || shape == pebbles) && entry[0] < 64;
+            const bool stone = (shape == boulder || shape == pebbles) && entry[0] < 64;
             require((tree || cap) ? entry[1] < 128 :
-                    (entry[0] <= 6 || stone) && (entry[1]&31) < 23 && (entry[2]&31) < 23, "invalid scene tile");
+                    ((shape <= 6 && entry[0] < 128) || stone) && (entry[1]&31) < 23 && (entry[2]&31) < 23, "invalid scene tile");
             if (tree) wood[i].prepare(tiles, i);
             has_details |= tree || stone || cap;
         }
@@ -374,24 +394,38 @@ void scene(bool stacked, bool with_stones) {
                     const int index = (level + 1) * area + east / 8 + south / 8 * 18;
                     const auto &tile = tiles[index];
                     const int shape = tile[0] & 15;
-                    if (!shape) continue;
+                    if (!shape || shape == built_slab) continue;
                     const bool tree = is_tree(shape);
                     const bool cap = is_cap(shape);
                     // The DF palette uses 12 bits, split around stone_detail (18).
                     // Keep the packed integer exactly representable by CUSTOM0 floats.
                     uint32_t style = (tile[1]&31) | ((tile[2]&31) << 5) | (tile[3] << 10);
                     if (tree || cap)
-                        style = bark | ((tile[2] == 15 ? 0 : tile[1]) << 10);
+                        style = bark | (tile[1] << 10);
                     else if (tile[1]&128)
                         style |= (1u<<23) | ((tile[1]&96)<<14) | ((tile[2]&96)<<16);
                     const int first = (tree && !(tile[0] & ground)) || (cap && shape != cap_floor) ? 2 : 0;
-                    for (int row = first; row < (shape == 1 || shape == cap_floor ? 2 : 10); ++row) {
+                    // A separate brush occupies the top .24 of this storey.
+                    // End inside it at 7/8: 8/8 fights the walking surface,
+                    // while 6/8 would leave a gap below the slab.
+                    const bool covered = level < 1 && tiles[index + area][0] == built_slab;
+                    const int end = (shape == 1 || shape == cap_floor) ? 2 : (covered ? 9 : 10);
+                    for (int row = first; row < end; ++row) {
                         const int y = row + halo + 8 * level;
                         if (y < 0 || y >= grid.size[1]) continue;
                         uint8_t density;
                         if (cap) density = cap_density(tile, local_x + .5f, row - 1.5f, local_z + .5f);
                         else if (row < 2) density = soil[local_x + 8 * row + 16 * local_z];
-                        else if (shape == 2) density = rock[local_x + 8 * (row - 2) + 64 * local_z];
+                        else if (shape == 2) {
+                            density = rock[local_x + 8 * (row - 2) + 64 * local_z];
+                            // Polished stone retains a plane. Quarry cuts keep
+                            // shoulders from the same rock brush between strokes.
+                            if (tile[0] & 32) density = 255;
+                            else if (tile[0] & 16) {
+                                int band = ((row+local_x/3+local_z/3) % 3) * 11;
+                                density = uint8_t(145 + (density * 87)/255 + band);
+                            }
+                        }
                         else if (tree) density = wood[index].density(local_x + .5f, row - 1.5f, local_z + .5f);
                         else {
                             const int turn = shape >= boulder ? tile[0] >> 4 : shape - 3;
@@ -413,7 +447,8 @@ void scene(bool stacked, bool with_stones) {
         for (auto &point : mesh.vertices) {
             point = {point[0] / 8, (point[1] - 2) / 8, point[2] / 8};
         }
-        send(mesh, mesh.styles);
+        if (count) Relief(cuts).carve(mesh);
+        send_pages(mesh, tiles);
     }
 }
 
@@ -426,9 +461,8 @@ int main(int argc, char **argv) {
     std::cin.tie(nullptr);
     try {
         const std::string mode = argc > 1 ? argv[1] : "";
-        if (mode == "validate" && argc == 3) validate(argv[2]);
-        else if (mode == "scene" || mode == "stack" || mode == "stack-v2")
-            scene(mode != "scene", mode == "stack-v2");
+        if (mode == "stack")
+            scene();
         else if (mode == "region") {
             const Grid grid = read_grid(true);
             write_data(grid.samples.data(), grid.samples.size());

@@ -9,7 +9,7 @@ var screenspace_reflections := true
 var shadows := true
 var climate := Vector3.ZERO
 var time := 13.0
-var sky := ProceduralSkyMaterial.new()
+var sky := preload("res://scripts/atmosphere.gd").new()
 var viewport: Viewport
 var camera: Camera3D
 var env: Environment
@@ -46,6 +46,7 @@ var fog_view: SubViewport
 var fog_light: ShaderMaterial
 var automatic := false
 var history:CompositorEffect
+var rays
 var distance := 0.0
 var clouds:MeshInstance3D
 var cloud_level:=0.
@@ -92,14 +93,22 @@ func configure(v:Viewport, c:Camera3D, light:DirectionalLight3D, environment:Env
 	puddles=climate.x*climate.x
 	time = clampf(float(option("hour","13")),0,24)
 	camera.fov = FOV
-	viewport.scaling_3d_scale = clampf(float(option("scale","1")),.5,1.0)
+	var target_height := 1080.0 if fortress else float(v.get_visible_rect().size.y)
+	var scale := clampf(target_height/maxf(1.0,v.get_visible_rect().size.y),.5,1.0)
+	viewport.scaling_3d_scale = clampf(float(option("scale",str(scale))),.5,1.0)
 	if high:
 		viewport.msaa_3d = Viewport.MSAA_DISABLED
 		viewport.use_taa = true
-		if "--no-history-filter" not in args and RenderingServer.get_rendering_device():
-			history=preload("res://scripts/history.gd").new()
+		if RenderingServer.get_rendering_device():
+			var effects: Array[CompositorEffect] = []
+			if fortress:
+				rays = preload("res://scripts/ray_lighting.gd").new()
+				effects.append(rays)
+			if "--no-history-filter" not in args:
+				history=preload("res://scripts/history.gd").new()
+				effects.append(history)
 			camera.compositor=Compositor.new()
-			camera.compositor.compositor_effects=[history]
+			camera.compositor.compositor_effects=effects
 	if automatic:
 		var exposure := CameraAttributesPractical.new()
 		exposure.auto_exposure_enabled = true
@@ -110,12 +119,7 @@ func configure(v:Viewport, c:Camera3D, light:DirectionalLight3D, environment:Env
 			exposure.auto_exposure_max_sensitivity = 72.0
 			exposure.auto_exposure_scale = .042
 		camera.attributes = exposure
-	sky.sky_top_color = Color("#5086c1").lerp(Color("#89929e"),climate.z)
-	sky.sky_horizon_color = Color("#dce9f1")
-	sky.ground_horizon_color = Color("#637669")
-	sky.ground_bottom_color = Color("#464b3f")
 	env.sky = Sky.new()
-	env.sky.sky_material = sky
 	env.reflected_light_source = Environment.REFLECTION_SOURCE_SKY
 	env.background_mode = Environment.BG_SKY
 	env.background_canvas_max_layer = -1
@@ -129,7 +133,7 @@ func configure(v:Viewport, c:Camera3D, light:DirectionalLight3D, environment:Env
 	env.ssao_enabled = true
 	env.ssao_radius = .55
 	env.ssao_intensity = 1.25
-	env.ssao_light_affect = .32
+	env.ssao_light_affect = .0
 	screenspace_reflections=high and "--no-ssr" not in args
 	env.ssr_enabled = screenspace_reflections
 	env.ssil_enabled = high and indirect
@@ -137,7 +141,8 @@ func configure(v:Viewport, c:Camera3D, light:DirectionalLight3D, environment:Env
 	env.sdfgi_use_occlusion = true
 	env.sdfgi_read_sky_light = true
 	env.glow_enabled = high
-	env.glow_intensity = .35
+	env.glow_intensity = .28
+	env.glow_hdr_threshold = 1.35
 	env.fog_enabled = "--no-fog" not in args
 	env.fog_density = .0006 + climate.z*.001
 	env.fog_height_density = .007
@@ -149,6 +154,8 @@ func configure(v:Viewport, c:Camera3D, light:DirectionalLight3D, environment:Env
 	env.volumetric_fog_length = 256 if world else 64
 	env.volumetric_fog_temporal_reprojection_amount = .72
 	sun.rotation_degrees = Vector3(-60*daylight,-37+(time-13)*12,0)
+	sky.prepare(sun.transform.basis.z,daylight,climate.z)
+	env.sky.sky_material = sky
 	sun.light_color = Color("#ffb975").lerp(Color("#fff1d8"),daylight)
 	sun.light_energy = 1.34 * daylight * (1.0-.59*climate.z)
 	sun.shadow_enabled = shadows
@@ -160,6 +167,12 @@ func configure(v:Viewport, c:Camera3D, light:DirectionalLight3D, environment:Env
 	sun.directional_shadow_max_distance = 340
 	if high:
 		sun.shadow_contact_shadows_allow = shadows
+		if fortress and shadows:
+			viewport.positional_shadow_atlas_size = 4096
+			viewport.positional_shadow_atlas_quad_0 = Viewport.SHADOW_ATLAS_QUADRANT_SUBDIV_4
+			viewport.positional_shadow_atlas_quad_1 = Viewport.SHADOW_ATLAS_QUADRANT_SUBDIV_16
+			viewport.positional_shadow_atlas_quad_2 = Viewport.SHADOW_ATLAS_QUADRANT_SUBDIV_64
+			viewport.positional_shadow_atlas_quad_3 = Viewport.SHADOW_ATLAS_QUADRANT_SUBDIV_64
 	if "--no-clouds" not in args:
 		clouds=MeshInstance3D.new()
 		var plane:=PlaneMesh.new()
@@ -170,6 +183,8 @@ func configure(v:Viewport, c:Camera3D, light:DirectionalLight3D, environment:Env
 		var cloud_material:=ShaderMaterial.new()
 		cloud_material.shader=preload("res://shaders/clouds.gdshader")
 		cloud_material.set_shader_parameter("cover",climate.z)
+		cloud_material.set_shader_parameter("solar",sun.transform.basis.z)
+		cloud_material.set_shader_parameter("daylight",daylight)
 		clouds.material_override=cloud_material
 		if sun.get_parent():
 			sun.get_parent().add_child(clouds)
@@ -341,6 +356,8 @@ func local_environment(center:Vector3,span:float) -> void:
 
 
 func region_changed(box:=AABB()) -> void:
+	if rays and box.has_volume():
+		rays.invalidate(box)
 	if history and box.has_volume():
 		history.reject(box.grow(.5))
 	# Geometry writes fresh depth and motion vectors. Keep unrelated screen history alive.
@@ -430,7 +447,7 @@ func advance_weather(dt:float) -> void:
 		clouds.material_override.set_shader_parameter("cover",climate.z)
 	var daylight:=clampf(sin((time-6.)*PI/12.),0,1)
 	sun.light_energy=1.34*daylight*(1.-.59*climate.z)
-	sky.sky_top_color=Color("#5086c1").lerp(Color("#89929e"),climate.z)
+	sky.prepare(sun.transform.basis.z,daylight,climate.z)
 	for id in bound.keys():
 		var mat=bound[id].get_ref()
 		if not mat:
@@ -465,7 +482,8 @@ func tick(span:float) -> void:
 		var height:=eye.origin.y+36. if fortress else cloud_level
 		clouds.position=Vector3(eye.origin.x,height,eye.origin.z)
 		clouds.visible=climate.z>.001 and env.background_mode==Environment.BG_SKY and env.fog_enabled
-	if eye.origin.distance_to(last.origin)>maxf(3,span*.4) or eye.basis.z.dot(last.basis.z)<.93:
+	var turn := eye.basis.z.dot(last.basis.z)
+	if eye.origin.distance_to(last.origin)>maxf(3,span*.4):
 		invalidate()
 	elif reset>0:
 		reset -= 1
@@ -474,8 +492,10 @@ func tick(span:float) -> void:
 			env.ssr_enabled = screenspace_reflections
 			env.volumetric_fog_temporal_reprojection_enabled = true
 	if history:
+		if turn<.93:
+			history.reject()
 		var weight:=.24 if env.background_mode==Environment.BG_SKY and camera.projection==Camera3D.PROJECTION_PERSPECTIVE and not automatic else 0.
-		history.update(camera,env.tonemap_exposure,weight)
+		history.update(camera,env.tonemap_exposure,weight*smoothstep(.93,.999,turn),fortress and not automatic and camera.projection==Camera3D.PROJECTION_PERSPECTIVE)
 	frames+=1
 	history_frames+=int(high and not viewport.use_taa)
 	last=eye

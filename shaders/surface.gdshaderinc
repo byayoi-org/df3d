@@ -11,8 +11,10 @@ const float SECTION_FILL = .36;
 uniform bool immersive = false;
 uniform bool below_cut = false;
 
+uniform sampler2D probe_surfaces : filter_nearest, repeat_disable;
 uniform sampler2D probe_links : filter_nearest, repeat_disable;
 uniform bool filtered_probes = true;
+uniform bool hardware_gloss = false;
 uniform bool smooth_samples = true;
 uniform float transition_fill = 0.0;
 
@@ -29,10 +31,26 @@ vec4 incoming(vec4 data, vec3 normal, vec4 field) {
 	return vec4(field.rgb*clamp(1.0+.68*dot(moment,normal),.4,1.6),field.a);
 }
 
+// Resolve the vertical path at each tap before filtering across a landing.
+// Only the stair column can draw light from below a neighbouring slab.
+vec4 probe_column(ivec2 at, vec3 normal, vec4 links, vec4 field, float vertical) {
+	vec4 value = incoming(links,normal,field);
+	int side = vertical > 0.0 ? 4 : 5;
+	if (vertical != 0.0 && (link_bits(links) & (1 << side)) != 0) {
+		ivec2 other = at + ivec2(0, vertical > 0.0 ? 64 : -64);
+		vec4 next_links = texelFetch(probe_links,other,0);
+		if ((link_bits(next_links) & (1 << (side^1))) != 0) {
+			vec4 next = incoming(next_links,normal,texelFetch(probes,other,0));
+			value = mix(value,next,abs(vertical));
+		}
+	}
+	return value;
+}
+
 // Coordinates are cell-centred. Test both paths to a diagonal so even
 // touching wall corners cannot exchange energy. Never clamp into another
 // storey's row of the 64 x 192 atlas.
-vec4 probe_plane(ivec2 here, ivec2 step_dir, vec2 weight, vec3 normal, vec4 links, vec4 center) {
+vec4 probe_plane(ivec2 here, ivec2 step_dir, vec2 weight, vec3 normal, vec4 links, vec4 center, float vertical) {
 	ivec2 at_x = here+ivec2(step_dir.x,0);
 	ivec2 at_z = here+ivec2(0,step_dir.y);
 	int sx = step_dir.x > 0 ? 0 : 1;
@@ -40,7 +58,7 @@ vec4 probe_plane(ivec2 here, ivec2 step_dir, vec2 weight, vec3 normal, vec4 link
 	int bits = link_bits(links);
 	vec2 remain = 1.0-weight;
 	float total = remain.x*remain.y;
-	vec4 sum = incoming(links,normal,center)*total;
+	vec4 sum = probe_column(here,normal,links,center,vertical)*total;
 	int row = here.y%64+step_dir.y;
 	bool valid_x = at_x.x >= 0 && at_x.x < 64;
 	bool valid_z = row >= 0 && row < 64;
@@ -56,19 +74,19 @@ vec4 probe_plane(ivec2 here, ivec2 step_dir, vec2 weight, vec3 normal, vec4 link
 	}
 	if (valid_x) {
 		float w = weight.x*remain.y;
-		sum += incoming(link_x,normal,texelFetch(probes,at_x,0))*w;
+		sum += probe_column(at_x,normal,link_x,texelFetch(probes,at_x,0),vertical)*w;
 		total += w;
 	}
 	if (valid_z) {
 		float w = remain.x*weight.y;
-		sum += incoming(link_z,normal,texelFetch(probes,at_z,0))*w;
+		sum += probe_column(at_z,normal,link_z,texelFetch(probes,at_z,0),vertical)*w;
 		total += w;
 	}
 	if (valid_x && valid_z) {
 		vec4 diag = texelFetch(probe_links,here+step_dir,0);
 		if (passage(link_bits(link_x),link_bits(diag),sz) && passage(link_bits(link_z),link_bits(diag),sx)) {
 			float w = weight.x*weight.y;
-			sum += incoming(diag,normal,texelFetch(probes,here+step_dir,0))*w;
+			sum += probe_column(here+step_dir,normal,diag,texelFetch(probes,here+step_dir,0),vertical)*w;
 			total += w;
 		}
 	}
@@ -102,30 +120,21 @@ vec4 sample_probes(vec3 p, vec3 normal, float plant, out float weather_sky) {
 	if (!smooth_samples) { return mix(incoming(links,normal,field),outside,fade); }
 	vec3 f = fract(point)-.5;
 	ivec2 dir = ivec2(mix(vec2(-1.0),vec2(1.0),step(vec2(0.0),f.xz)));
-	field = probe_plane(here,dir,abs(f.xz),normal,links,field);
-	// Blend vertically only through a real opening, never across a slab.
-	int up = f.y > 0.0 ? 1 : -1;
-	int side = up > 0 ? 4 : 5;
-	if ((bits & (1 << side)) != 0 && int(q.y)+up >= 0 && int(q.y)+up < 3) {
-		ivec2 other = here + ivec2(0,64*up);
-		vec4 next_links = texelFetch(probe_links,other,0);
-		if (passage(bits,link_bits(next_links),side)) {
-			vec4 next = probe_plane(other,dir,abs(f.xz),normal,next_links,texelFetch(probes,other,0));
-			field = mix(field,next,abs(f.y));
-		}
-	}
-	// Bark and leaves span cells with different canopy coverage. Use the
-	// same connected weights for skylight, keeping other surfaces local.
-	field.a = mix(weather_sky,field.a,plant);
+	float next_level = q.y + sign(f.y);
+	float vertical = next_level >= 0.0 && next_level < size.y ? f.y : 0.0;
+	field = probe_plane(here,dir,abs(f.xz),normal,links,field,vertical);
 	field = mix(field,outside,fade);
-	// Canopy shade varies gradually, but a roof still keeps rain and snow out.
-	if (weather_sky > 0.0) { weather_sky = field.a; }
+	// Diffuse sky follows connected light samples. Rain and snow still
+	// follow the local roof, with gradual coverage through a canopy.
+	if (weather_sky > 0.0) { weather_sky = mix(weather_sky,field.a,plant); }
 	return field;
 }
 
 vec4 irradiance(vec3 p, vec3 normal) {
 	float sky;
-	return sample_probes(p,normal,0.0,sky);
+	vec4 field = sample_probes(p,normal,0.0,sky);
+	// These callers also use alpha directly for weather exposure.
+	return vec4(field.rgb,sky);
 }
 
 vec4 fortress_radiance(vec4 field) {
@@ -135,6 +144,61 @@ vec4 fortress_radiance(vec4 field) {
 	float energy = max(field.r,max(field.g,field.b));
 	float shield = (1.0-field.a)*(1.0-smoothstep(.0,.18,energy));
 	return vec4(field.rgb*.36,shield);
+}
+
+// Trace the reflected direction through the same paired openings used
+// for diffuse transport. Only opaque, known hits override a room capture.
+// The slab of a descending crossing belongs to the current cell.
+vec4 room_reflection(vec3 p, vec3 n, vec3 eye, float rough, vec4 field) {
+	vec4 result = fortress_radiance(field);
+	if (hardware_gloss || !indirect || !filtered_probes || !use_probes || rough>=.55 || distance(p,eye)>15.0) {
+		return result;
+	}
+	vec3 start = p+n*.08-probe_origin;
+	vec3 ray = reflect(normalize(p-eye),n);
+	ivec3 cell = ivec3(floor(start));
+	ivec3 extent = ivec3(64,3,64);
+	if (any(lessThan(cell,ivec3(0))) || any(greaterThanEqual(cell,extent))) { return result; }
+	ivec3 delta = ivec3(sign(ray));
+	vec3 step_size = 1.0/max(abs(ray),vec3(.00001));
+	vec3 t = mix(fract(start),vec3(1.0)-fract(start),step(vec3(0.0),ray))*step_size;
+	ivec2 src = ivec2(cell.x,cell.z+cell.y*64);
+	vec4 outgoing = texelFetch(probe_links,src,0);
+	vec3 filter_color = vec3(1.0);
+	int panes = 0;
+	if ((link_bits(outgoing)&64)==0) { return result; }
+	for (int i=0;i<12;i++) {
+		int axis = t.x<t.y ? (t.x<t.z ? 0 : 2) : (t.y<t.z ? 1 : 2);
+		float travel = t[axis];
+		if (travel>8.0) { break; }
+		t[axis] += step_size[axis];
+		cell[axis] += delta[axis];
+		if (cell[axis]<0 || cell[axis]>=extent[axis]) { break; }
+		int side = (axis==0 ? 0 : (axis==2 ? 2 : 4))+int(delta[axis]<0);
+		ivec2 dst = ivec2(cell.x,cell.z+cell.y*64);
+		vec4 next_link = texelFetch(probe_links,dst,0);
+		if (!passage(link_bits(outgoing),link_bits(next_link),side)) {
+			ivec2 face = side==5 && (link_bits(outgoing)&32)==0 ? src : dst;
+			vec4 albedo = texelFetch(probe_surfaces,face,0);
+			if (albedo.a<.75) { break; }
+			vec3 normal = vec3(0.0);
+			normal[axis] = -float(delta[axis]);
+			vec4 light_sample = incoming(outgoing,normal,texelFetch(probes,src,0));
+			vec3 reflected = filter_color*albedo.rgb*(light_sample.rgb + vec3(.46,.52,.6)*light_sample.a);
+			float weight = .38*(1.0-smoothstep(.25,.55,rough))*(1.0-smoothstep(4.0,8.0,travel));
+			float alpha = weight+(1.0-weight)*result.a;
+			return vec4(mix(result.rgb,reflected,weight/max(.001,alpha)),alpha);
+		}
+		vec4 glass = texelFetch(probe_surfaces,dst,0);
+		if (glass.a>.25 && glass.a<.75) {
+			panes++;
+			if (panes>2) { break; }
+			filter_color *= mix(vec3(.82),glass.rgb,.3);
+		}
+		src = dst;
+		outgoing = next_link;
+	}
+	return result;
 }
 
 // The exposed cut receives direct sun. Below it, a roof removes skylight

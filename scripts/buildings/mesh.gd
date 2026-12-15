@@ -59,6 +59,8 @@ func finish(key: String, material: Material) -> ArrayMesh:
 	var format := Mesh.ARRAY_CUSTOM_RGBA8_UNORM << Mesh.ARRAY_FORMAT_CUSTOM0_SHIFT
 	mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays, [], lods, format)
 	mesh.surface_set_material(0, material)
+	const Rays = preload("res://scripts/ray_scene.gd")
+	Rays.retain(mesh,arrays,Rays.PAINTED)
 	mesh.resource_name = key
 	return mesh
 

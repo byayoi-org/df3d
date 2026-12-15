@@ -110,8 +110,10 @@ void vertex() {
 	vec4 style_factors = vec4(0.0, 0.0, 0.0, continuous ? 0.0 : UV.y);
 	if (continuous) {
 		face = vec4(0.0);
+		int treatment = int(CUSTOM0.w) >> 16;
+		UV = vec2(float(treatment & 3), float((treatment >> 2) & 1));
 		for (int group = 0; group < 12; group++) { layer_weights[group] = vec4(0.0); }
-		vec2 secondary = vec2(int(CUSTOM0.w) & 255, int(CUSTOM0.w) >> 8) / 256.0;
+		vec2 secondary = vec2(int(CUSTOM0.w) & 255, (int(CUSTOM0.w) >> 8) & 255) / 256.0;
 		vec3 weights = vec3(1.0 - secondary.x - secondary.y, secondary);
 		float horizontal = smoothstep(.36,.94,abs(norm.y));
 		float shift = 0.0;
@@ -182,7 +184,9 @@ void fragment() {
 		vec3 geom = cross(dFdx(displaced),dFdy(displaced));
 		if (dot(geom,geom)>1e-16) { n = normalize(n + normalize(geom)*sign(dot(n,geom))*.45*(1.0-detail)); }
 	}
-	bool top = abs(n.y) >= max(abs(n.x),abs(n.z));
+	// Quantized normals on a 45-degree ramp can land just below the tie.
+	// Keep the tread material on every orientation of the same slope.
+	bool top = abs(n.y) + (continuous ? 0.0 : .0001) >= max(abs(n.x),abs(n.z));
 	vec3 c = vec3(0.0);
 	vec3 mapped = vec3(0.0);
 	vec3 glow = vec3(0.0);
@@ -405,9 +409,10 @@ void fragment() {
 		c = mix(c, vec3(0.90,0.62,0.24),0.63);
 	}
 	// Bit 8 identifies slab brushes. Furniture uses this same shader.
-	if (engraving_columns > 0 && norm.y > .65 && abs(pos.y - round(pos.y)) < .15
-			&& (continuous || (int(round(face.w)) & 256) != 0)) {
-		engrave_floor(pos, dx.xz, dy.xz, mat3(VIEW_MATRIX), c, NORMAL, ROUGHNESS, occ);
+	bool carved_floor = norm.y>.65 && abs(pos.y-round(pos.y))<.15 && (continuous || (int(round(face.w)) & 256)!=0);
+	bool carved_wall = abs(norm.y)<.45 && (continuous || (int(round(face.w)) & 1024)!=0);
+	if (engraving_columns > 0 && (carved_floor || carved_wall)) {
+		engrave_surface(pos,n,dx,dy,mat3(VIEW_MATRIX),c,NORMAL,ROUGHNESS,occ);
 	}
 	// Preserve the primary joint phase. Broad stains are a world-space
 	// field shared by slabs, steps and walls, even around a vertical corner.
@@ -441,17 +446,57 @@ void fragment() {
 		ROUGHNESS = clamp(ROUGHNESS + dust*.09*rock_mask,.14,.985);
 		wet_patch = host*clamp(.45+.35*patina+.36*cavity+.14*foot,0.0,1.0);
 	}
+	if (continuous && detail < .5) {
+		float polished = smoothstep(1.35,1.95,UV.x);
+		float hewn = smoothstep(.2,.9,UV.x)*(1.0-polished);
+		float wall = 1.0-smoothstep(.26,.85,abs(n.y));
+		vec3 tangent = abs(n.z) > abs(n.x) ? vec3(1,0,0) : vec3(0,0,1);
+		float run = dot(pos,tangent);
+		float ledge = pos.y + .029*sin(2.4*run+.35*sin(pos.y*4.1));
+		float rock = rock_mask*wall*(1.0-hewn)*(1.0-polished);
+		float bedding = sin(ledge*38.0+.9*sin(ledge*7.0));
+		c *= 1.0+rock*(.062*bedding+.048*cos(ledge*9.4))*(1.0-far_mix);
+		float phase = run*142.0+pos.y*39.0+.81*sin(run*7.3+floor(pos.y*8.0));
+		float stroke = hewn * (1.0-smoothstep(.005,.025,footprint));
+		float score = pow(.5+.5*cos(phase),5.0);
+		c *= 1.0-stroke*.16*score;
+		NORMAL = normalize(NORMAL+mat3(VIEW_MATRIX)*tangent*(stroke*.19*score*sin(phase)));
+		float damp = UV.y * (1.0-smoothstep(.03,.38,abs(pos.y-round(pos.y))));
+		c *= 1.0-.28*damp;
+		ROUGHNESS = mix(ROUGHNESS,.32,polished*.74);
+		ROUGHNESS = mix(ROUGHNESS,.12,damp*.84);
+	}
+	vec3 dn = fwidth(NORMAL);
+	ROUGHNESS = min(.99,sqrt(ROUGHNESS*ROUGHNESS + min(.13,.12*dot(dn,dn))));
 	float weather_sky;
 	vec4 light_field = sample_probes(pos,n,clamp(wood,0.0,1.0),weather_sky);
 	float dry = ROUGHNESS;
 	weather(pos,n,weather_sky,TIME,c,ROUGHNESS);
 	if (multiscale && host > .001) {
 		float wet = climate.x*exposure_at(pos,weather_sky);
+		if (!continuous && (int(round(face.w)) & 2048)!=0 && abs(n.y)<.55) {
+			float line = abs(n.z)>abs(n.x) ? pos.x : pos.z;
+			float run = 1.0-fract(pos.y);
+			float channel = sin(line*42.3+.8*sin(line*19.3)+run*.52);
+			float drip = smoothstep(.56,1.0,channel)*(1.0-smoothstep(.08,.74,run));
+			drip *= (1.0-smoothstep(.008,.045,footprint))*weather_sky;
+			c *= 1.0-drip*(.07+.15*climate.x);
+			wet = max(wet,climate.x*drip);
+		}
 		ROUGHNESS = mix(ROUGHNESS, mix(dry,.065,.48+.52*wet_patch),wet*(1.0-climate.y));
 		c *= 1.0 + (.5-wet_patch)*.18*wet;
 	}
+	if (!continuous && (int(round(face.w)) & 512)!=0 && n.y>.8) {
+		// A cut is a fresh section, never an exposed roof.
+		vec2 plan = fract(pos.xz);
+		float inset = min(min(plan.x,plan.y),min(1.0-plan.x,1.0-plan.y));
+		float diagonal = abs(fract((pos.x+pos.z)*6.0)-.5);
+		float score = (1.0-smoothstep(.07,.11,diagonal))*(1.0-smoothstep(.008,.05,footprint));
+		c = mix(c,vec3(dot(c,vec3(.21,.72,.07))),.48)*(.79+.13*score+.15*smoothstep(.0,.022,inset));
+		ROUGHNESS = .88;
+	}
 	AO = occ * fortress_ao(light_field.a);
 	IRRADIANCE = fortress_ambient(light_field,n,ambient_scale);
-	RADIANCE = fortress_radiance(light_field);
+	RADIANCE = room_reflection(pos,normalize(mat3(INV_VIEW_MATRIX)*NORMAL),CAMERA_POSITION_WORLD,ROUGHNESS,light_field);
 	ALBEDO = c;
 }

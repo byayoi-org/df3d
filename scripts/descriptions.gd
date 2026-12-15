@@ -267,10 +267,11 @@ static func describe(viewer, p: Vector3i) -> String:
 			else:
 				ground += "（%s）" % raw.label
 		parts.append(ground)
-	if info[0] == "FLOOR" and viewer.terrain.engravings.records.has(p) and not viewer.terrain.unexplored.contains(p.x, p.y, p.z):
+	if viewer.terrain.engravings.records.has(p) and not viewer.terrain.unexplored.contains(p.x, p.y, p.z):
 		var record: Dictionary = viewer.terrain.engravings.records[p]
 		var art: Dictionary = viewer.entities.catalog.images.get(record.ref, {})
-		parts.append("地面雕刻 · " + art_subject({"image":art}))
+		var surface := "地面雕刻" if record.flags&1 else "墙面雕刻"
+		parts.append(surface + " · " + (art_subject({"image":art}) if art else "图符") + " · 作者 #%d" % record.author)
 	if viewer.entities.objects.has(p):
 		var key: String = viewer.entities.objects[p]
 		var text: String = OBJECTS.get(key, key.trim_prefix("building_").trim_prefix("item_"))
@@ -288,6 +289,9 @@ static func describe(viewer, p: Vector3i) -> String:
 			if viewer.entities.building_materials.has(p):
 				text += "（%s）" % viewer.entities.building_materials[p]
 			text += " #%d" % detail[0]
+			var craft: String = viewer.entities.products.describe(detail[0])
+			if craft:
+				text += " · "+craft
 		parts.append(text)
 	var count: int = viewer.entities.item_counts.get(p, 0)
 	var names: Array = viewer.entities.item_materials.get(p, [])
@@ -295,6 +299,18 @@ static func describe(viewer, p: Vector3i) -> String:
 		parts.append("地面物品共 %d 件" % count)
 	if not names.is_empty():
 		parts[-1] += "（%s%s）" % ["、".join(names.slice(0, 3)), "等" if names.size() > 3 else ""]
+	var selected_item: int = viewer.tracked.get("host",0)
+	for item in viewer.entities.piles.get(p,[]):
+		if selected_item<0 and selected_item!=item:
+			continue
+		var craft: String = viewer.entities.products.describe(item)
+		if item==selected_item:
+			var row: PackedByteArray = viewer.entities.object_rows[item]
+			var token := row.slice(21,21+row[20]).get_string_from_ascii()
+			parts.append("%s #%d" % [OBJECTS.get(token,token.trim_prefix("item_")),~item])
+		if craft:
+			parts.append(craft)
+			break
 	for unit_id in viewer.entities.actors:
 		var actor = viewer.entities.actors[unit_id]
 		if Vector3i(actor.target.x, actor.target.z, actor.target.y) == p:
@@ -303,4 +319,5 @@ static func describe(viewer, p: Vector3i) -> String:
 			break
 	if (code >> 16) & 7:
 		parts.append(("岩浆 " if code & (1 << 19) else "水 ") + str((code >> 16) & 7) + "/7")
+	parts.append_array(viewer.air.describe(viewer.terrain,p))
 	return "  /  ".join(parts) if not parts.is_empty() else "无可见地物"

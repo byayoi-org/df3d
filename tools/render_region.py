@@ -26,7 +26,6 @@ from region import World
 from render_tables import decode, load_atmosphere
 from worlds import LOCAL, INDEX
 
-VERSION = 4
 
 
 def irradiance(grid, buildings):
@@ -192,11 +191,11 @@ def generate(selection, dest, quantized=False, area='auto', detail=True, levels=
     size = np.array(selection['size'])
     if min(size)<1 or min(offset)<0 or np.any(offset+size>world.extent):
         raise ValueError('Invalid region bounds')
-    result = dict(version=VERSION, strict=strict, selection=selection, area=area, quantized=quantized, wide=wide, detail=detail,
+    result = dict(strict=strict, selection=selection, area=area, quantized=quantized, wide=wide, detail=detail,
                   start=(offset*world.spacing+world.record['origin']).tolist(), size=(size*world.spacing).tolist(),
                   levels=[], atmosphere={k:v for k,v in atmosphere.items() if k!='models'})
     result.update(source_only=source_only,requested_levels=levels,snapshot=snapshot,edits=list(edits),reused=0)
-    settings = json.dumps([VERSION,strict,area,wide,detail,quantized,selection],sort_keys=True).encode()
+    settings = json.dumps([strict,area,wide,detail,quantized,selection],sort_keys=True).encode()
     if publish:
         for file in ('render_region.py','bake.py','strict_bake.py','architecture.py','render_tables.py'):
             settings += sha256(Path(__file__).with_name(file).read_bytes()).digest()
@@ -318,14 +317,14 @@ def generate(selection, dest, quantized=False, area='auto', detail=True, levels=
     temp.write_text(json.dumps(result,allow_nan=False), encoding='utf-8')
     if expected is not None and json.loads(index.read_text('utf8')).get('snapshot')!=expected:
         temp.unlink()
-        raise ValueError('Concurrent publication, leaving newer version intact')
+        raise ValueError('Concurrent publication, preserving the active snapshot')
     temp.replace(index)
     return result
 
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--output', default='render-v4')
+    parser.add_argument('--output', default='render')
     parser.add_argument('--area', choices=['auto','surface','underground'],default='auto')
     parser.add_argument('--remove',type=lambda s:int(s,0),action='append',default=[],help='Fog removal ID, repeatable')
     parser.add_argument('--resistance',type=int,default=7,help='Static maximum Dangerous level, higher levels are Deadly')
@@ -351,4 +350,4 @@ if __name__ == '__main__':
     if not isinstance(changes,list):
         parser.error('Expected an array of edits')
     generate(selection, LOCAL/args.output, args.quantized, args.area, args.detail, args.levels,
-             args.wide, args.strict, args.remove, args.resistance, changes, args.publish or bool(args.edits) or args.output=="render-v4",source_only=args.source_only)
+             args.wide, args.strict, args.remove, args.resistance, changes, args.publish or bool(args.edits) or args.output=="render",source_only=args.source_only)

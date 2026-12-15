@@ -1,6 +1,6 @@
 extends RefCounted
 
-# Geometry in millimetres, in the schema 5 resident rig's model space.
+# Geometry in millimetres, in the resident rig's model space.
 const HEAD := 17
 const CHEST := 15
 const HIP := 1
@@ -30,9 +30,15 @@ func begin(bone: int) -> void:
 
 func finish(key: String, material: ShaderMaterial) -> ArrayMesh:
 	tool.generate_normals()
-	tool.set_material(material)
-	var mesh := tool.commit()
+	var arrays := tool.commit_to_arrays()
+	var mesh := ArrayMesh.new()
+	mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES,arrays)
+	mesh.surface_set_material(0,material)
 	mesh.resource_name = key
+	if key=="face" or "|" in key:
+		# Keep only the inputs needed to deform the same garment for a ray.
+		mesh.set_meta(&"ray_skin",{"id":mesh.get_instance_id(),"points":arrays[Mesh.ARRAY_VERTEX],
+			"bones":arrays[Mesh.ARRAY_BONES],"weights":arrays[Mesh.ARRAY_WEIGHTS],"faces":arrays[Mesh.ARRAY_INDEX]})
 	return mesh
 
 

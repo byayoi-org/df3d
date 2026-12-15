@@ -1,0 +1,14 @@
+[remap]
+
+importer="glsl"
+type="RDShaderFile"
+uid="uid://8ddvp1h5lvvr"
+path="res://.godot/imported/history.glsl-2583120cfad9a5e0fdb4a56434fd6317.res"
+
+[deps]
+
+source_file="res://shaders/history.glsl"
+dest_files=["res://.godot/imported/history.glsl-2583120cfad9a5e0fdb4a56434fd6317.res"]
+
+[params]
+
