@@ -1,0 +1,23 @@
+// A tile either resolves into the half-size plane or owns a dense 16x16
+// patch immediately below it. The high bits carry the one-based patch ID.
+ivec2 signal_address(ivec2 pixel, uint mask) {
+    int slot=int(mask>>10u)-1;
+    if (slot<0) return pixel/2;
+    int width=imageSize(screen_blocks).x;
+    return ivec2(slot%width,slot/width)*16+pixel%16+ivec2(0,(imageSize(signals).y+1)/2);
+}
+bool signal_writer(ivec2 p,uint bits) {
+    return (bits>>10u)!=0u || ((p.x|p.y)&1)==0;
+}
+vec4 optical_layer(sampler2D layer,ivec2 pixel) {
+    return textureSize(layer,0).x>1?texelFetch(layer,pixel,0):vec4(0.);
+}
+// Positions are in tiles. Include the world-coordinate ULP before clamping
+// the displacement against the local sheet or board thickness.
+float origin_error(vec3 p,float thickness) {
+    return min(.08*thickness,max(.00024,max(max(abs(p.x),abs(p.z)),abs(p.y))*4.77e-7));
+}
+vec3 offset_surface(vec3 p,vec3 geometric,vec3 outgoing,float thickness) {
+    vec3 n=dot(geometric,outgoing)<0.?-geometric:geometric;
+    return p+(n+outgoing*.24)*origin_error(p,thickness);
+}

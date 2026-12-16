@@ -9,10 +9,22 @@ const MUD := 4
 const WOODY := 8
 const SCATTER := 16
 const PROCESS := 32
+const FITTINGS := 64
+const SOLID := 128
+static var quad_indices := PackedInt32Array()
+static var reported_packets := {}
 
 
 static func submit(method: StringName, data := PackedByteArray()) -> PackedByteArray:
 	return ClassDB.class_call_static(&"FortressScene",method,data)
+
+
+# Both consumers report on the main thread, once per affected stream.
+static func reject_packet(kind: String, key: Vector3i, size: int) -> void:
+	if reported_packets.has(kind):
+		return
+	reported_packets[kind] = true
+	push_error("%s数据格式异常，已丢弃区块 %s 的数据（%d 字节）。请重新构建场景扩展并重启查看器。" % [kind,key,size])
 
 
 static func matrix(camera: Camera3D) -> PackedByteArray:
@@ -23,13 +35,35 @@ static func matrix(camera: Camera3D) -> PackedByteArray:
 	return values.to_byte_array()
 
 
+# Both the published terrain and the unexplored boundary use world-space
+# quads. Only their vertices change. Share the index pattern across uploads.
+static func set_occluder(parent: Node3D, vertices: PackedVector3Array) -> void:
+	var node := parent.get_node_or_null("Occluder") as OccluderInstance3D
+	if vertices.is_empty():
+		if node:
+			node.free()
+		return
+	var count := (vertices.size()>>2)*6
+	while quad_indices.size()<count:
+		var i := 0 if quad_indices.is_empty() else quad_indices[-1]+1
+		quad_indices.append_array(PackedInt32Array([i,i+1,i+2,i,i+2,i+3]))
+	if not node:
+		node = OccluderInstance3D.new()
+		node.name = "Occluder"
+		node.occluder = ArrayOccluder3D.new()
+		parent.add_child(node)
+	var resource := node.occluder as ArrayOccluder3D
+	resource.set_arrays(vertices,quad_indices.slice(0,count))
+
+
 # The catalog is shared by the wire decoder, spatial index and mesh jobs.
 # Per-position tree attachments are sparse and retain the DF plant identity.
-static func configure(tiles: Array, source: PackedByteArray) -> bool:
+static func configure(tiles: Array, source: PackedByteArray) -> int:
+	reported_packets.clear()
 	if not GDExtensionManager.is_extension_loaded(EXTENSION):
 		GDExtensionManager.load_extension(EXTENSION)
 	if not ClassDB.class_exists(&"FortressScene"):
-		return false
+		return 0
 	for i in tiles.size():
 		var info: Array = tiles[i] if i else ["","",""]
 		var shape: String = info[0]
@@ -92,15 +126,10 @@ static func configure(tiles: Array, source: PackedByteArray) -> bool:
 			cap = M.PAVING
 			side = M.BRICK
 			recipe |= SMOOTH
-		var outline := 0 if shape in OPEN else 1
-		if shape=="WALL":
-			outline = 2
-		elif shape=="FORTIFICATION":
-			outline = 3
-		elif shape.begins_with("STAIR") or shape=="RAMP":
-			outline = 4
-		if recipe&WOODY:
-			# The sparse plant list supplies the actual species and joints.
-			outline = 0
-		source.append_array(PackedByteArray([form,cap,side,tint,recipe,access,outline]))
-	return submit(&"setup",source)==PackedByteArray([1])
+		if material=="CONSTRUCTION" or shape in ["SAPLING","SHRUB","FORTIFICATION"] or shape.begins_with("STAIR") or special=="TRACK":
+			recipe |= FITTINGS
+		if shape in ["FLOOR","WALL","SHRUB","SAPLING","BOULDER","PEBBLES"] and not recipe&WOODY:
+			recipe |= SOLID
+		source.append_array(PackedByteArray([form,cap,side,tint,recipe,access]))
+	var result := submit(&"setup",source)
+	return result[0] if result.size()==1 and result[0]!=255 else 0

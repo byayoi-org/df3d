@@ -129,9 +129,10 @@ func update_map() -> void:
 				image.set_pixel(x, y, col.darkened(minf(.65, (map_z - z) * .08)))
 		# An unexplored layer can cover lower rooms even when it has no terrain.
 		for rock: AABB in v.terrain.unexplored.bounds.get(z, []):
-			image.fill_rect(Rect2i(rock.position.x, rock.position.z, rock.size.x, rock.size.z), MAP_ROCK)
-	for p in v.entities.objects:
-		if p.z == map_z and v.entities.objects[p].begins_with("building_") and not v.terrain.unexplored.contains(p.x, p.y, p.z):
+			image.fill_rect(Rect2i(Rect2(rock.position.x, rock.position.z, rock.size.x, rock.size.z)), MAP_ROCK)
+	# The footprint index already excludes loose items and stockpiles.
+	for p: Vector3i in v.entities.details:
+		if p.z == map_z and not v.terrain.unexplored.contains(p.x, p.y, p.z):
 			image.set_pixel(p.x, p.y, GOLD)
 	if v.tour:
 		# Pan the texture region as the visitor walks, without rebuilding it.
@@ -142,8 +143,8 @@ func update_map() -> void:
 		side = maxi(w, h)
 	var rx := mini(w, side)
 	var ry := mini(h, side)
-	var left := clampi((min_x + max_x - rx) / 2, 0, w - rx)
-	var top := clampi((min_y + max_y - ry) / 2, 0, h - ry)
+	var left := clampi((min_x + max_x - rx) >> 1, 0, w - rx)
+	var top := clampi((min_y + max_y - ry) >> 1, 0, h - ry)
 	if w != h and (max_x - min_x >= side or max_y - min_y >= side):
 		left = 0
 		top = 0
@@ -180,21 +181,34 @@ func _draw() -> void:
 	var x := size.x - 266
 	var bottom := size.y - 22
 	buttons.clear()
-	if v.pid == 0:
-		var mid := size / 2
+	var boot = v.startup
+	if not boot.presented:
+		draw_rect(Rect2(Vector2.ZERO,size),Color("#091620"))
+		var mid := size*.5
+		var left := mid.x-304.
+		box(Rect2(left-35,mid.y-164,678,328))
+		logo(Vector2(left+18,mid.y-125))
+		label(left+55,mid.y-110,"df3d   /   要塞透视",26,PAPER,1)
+		var preparing: String = "正在预编译着色器" if not boot.warmed else "着色器已就绪"
+		label(left,mid.y-57,preparing,19,GOLD)
+		var state: String = "正在创建设备资源" if boot.tasks.is_empty() else "自有管线 %d / %d     Forward+ 组合 %d / %d"%[boot.completed,boot.tasks.size(),boot.instances.size(),boot.layouts.size()]
+		label(left,mid.y-26,state,16,PAPER)
+		label(left,mid.y+1,boot.counters(),14,MUTE)
+		draw_line(Vector2(left,mid.y+20),Vector2(left+608,mid.y+20),HAIR)
+		label(left,mid.y+52,"载入要塞     首屏页 %d / %d"%[boot.shown,boot.known],19,TEAL)
+		var line: String = v.offline if v.pid==0 else boot.reason
+		if not boot.failure.is_empty():
+			line = boot.failure
+		label(left,mid.y+87,line,16,GOLD)
 		var hint: String = v.startup_hint
-		if v.ready_assets:
-			var platform := "Windows" if OS.get_name() == "Windows" else "Proton"
-			hint = "只读连接  ·  Steam  /  %s  ·  自动重连" % platform
-		var content := maxf(372, font.get_string_size(v.offline, HORIZONTAL_ALIGNMENT_LEFT, -1, 19).x)
-		content = maxf(content, font.get_string_size(hint, HORIZONTAL_ALIGNMENT_LEFT, -1, 15).x)
-		var left := mid.x - content * .5
-		box(Rect2(left - 44, mid.y - 94, content + 88, 188))
-		logo(Vector2(left + 17, mid.y - 58))
-		label(left + 55, mid.y - 27, "df3d   /   要塞透视", 26, PAPER, 1)
-		label(left, mid.y + 28, v.offline, 19, GOLD)
-		label(left, mid.y + 63, hint, 15, MUTE)
+		if v.acquiring and boot.failure.is_empty():
+			hint = "只读采集已启动  ·  "+boot.ray
+			if not v.ready_assets:
+				hint = "准备基材尾链和轮廓  ·  在途 %.1f MiB"%((v.frame_budget.in_flight+v.frame_budget.queued_bytes)/1048576.)
+		label(left,mid.y+124,hint,15,MUTE)
 		return
+	if Time.get_ticks_msec()<boot.summary_until:
+		label(28,121,boot.summary,14,TEAL)
 	box(Rect2(22, 22, 389, 72))
 	logo(Vector2(59, 36))
 	label(97, 53, "要塞透视", 22, PAPER, 1)
@@ -331,13 +345,13 @@ func _draw() -> void:
 		label(size.x / 2 - 142, 51, "本层没有已揭示地形     H  返回要塞", 16, GOLD)
 	if v.selected != null:
 		var p: Vector3i = v.selected
-		var name := Descriptions.describe(v, p)
-		var width := clampf(font.get_string_size(name, HORIZONTAL_ALIGNMENT_LEFT, -1, 16).x + 36, 485, size.x - 44)
-		var height := font.get_multiline_string_size(name, HORIZONTAL_ALIGNMENT_LEFT, width - 34, 16).y
+		var description := Descriptions.describe(v, p)
+		var width := clampf(font.get_string_size(description, HORIZONTAL_ALIGNMENT_LEFT, -1, 16).x + 36, 485, size.x - 44)
+		var height := font.get_multiline_string_size(description, HORIZONTAL_ALIGNMENT_LEFT, width - 34, 16).y
 		var top := bottom - 122 - height
 		box(Rect2(22, top, width, bottom - 68 - top))
 		label(39, top + 30, "X %d   Y %d   Z %d" % [p.x, p.y, p.z], 18, GOLD, 2)
-		draw_multiline_string(font, Vector2(39, top + 59), name, HORIZONTAL_ALIGNMENT_LEFT, width - 34, 16, -1, PAPER)
+		draw_multiline_string(font, Vector2(39, top + 59), description, HORIZONTAL_ALIGNMENT_LEFT, width - 34, 16, -1, PAPER)
 	if v.tour:
 		box(Rect2(22, bottom - 50, 693, 50))
 		label(40, bottom - 19, "WASD 行走    Shift 快走    空格 跳跃    鼠标 转头    左键 查看    F1 隐藏界面", 15)

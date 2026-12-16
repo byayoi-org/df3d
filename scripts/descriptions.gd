@@ -1,5 +1,7 @@
 extends RefCounted
 
+const Fixtures = preload("res://scripts/fixture_catalog.gd")
+
 const M = preload("res://scripts/brushes.gd").Mat
 const Trees = preload("res://scripts/trees.gd")
 
@@ -118,8 +120,6 @@ const OBJECTS = {
 	"building_bars_floor": "地板栅栏",
 	"building_bars_vertical": "竖栅栏",
 	"building_floodgate": "水闸",
-	"building_window_glass": "玻璃窗",
-	"building_window_gemstone": "宝石窗",
 	"building_road_dirt": "土路",
 	"building_workshop": "工坊",
 	"building_road_paved": "铺装路",
@@ -151,6 +151,8 @@ const OBJECTS = {
 	"item_rock": "小石块",
 	"item_anvil": "铁砧",
 	"item_fish_raw": "鲜鱼",
+	"item_food": "熟食", "item_plate": "餐盘", "item_fish": "处理好的鱼",
+	"item_cheese": "奶酪", "item_egg": "蛋", "item_meat": "肉",
 	"item_remains": "残骸",
 	"item_bin": "储物箱",
 	"item_tool": "工具",
@@ -159,6 +161,7 @@ const OBJECTS = {
 	"item_corpsepiece": "遗骸",
 	"item_book": "书"
 }
+const FURNACES := ["木炭炉","冶炼炉","玻璃炉","窑炉","岩浆冶炼炉","岩浆玻璃炉","岩浆窑炉","自定义熔炉"]
 const WORKSHOPS = [
 	"木工坊",
 	"农夫工坊",
@@ -274,7 +277,7 @@ static func describe(viewer, p: Vector3i) -> String:
 		parts.append(surface + " · " + (art_subject({"image":art}) if art else "图符") + " · 作者 #%d" % record.author)
 	if viewer.entities.objects.has(p):
 		var key: String = viewer.entities.objects[p]
-		var text: String = OBJECTS.get(key, key.trim_prefix("building_").trim_prefix("item_"))
+		var text: String = Fixtures.TITLES.get(key,OBJECTS.get(key,key.trim_prefix("building_").trim_prefix("item_")))
 		if key in ["building_statue","item_statue"]:
 			text += " · " + art_subject(viewer.entities.statues.get(p,{}))
 		if viewer.entities.details.has(p):
@@ -282,10 +285,16 @@ static func describe(viewer, p: Vector3i) -> String:
 			var sub: int = detail[2]
 			if key == "building_workshop" and sub >= 0 and sub < WORKSHOPS.size():
 				text = WORKSHOPS[sub]
+			elif key=="building_furnace" and sub>=0 and sub<FURNACES.size():
+				text = FURNACES[sub]
 			if detail[1] <= 0:
 				text += " · 在建"
 			elif key in ["building_door", "building_hatch"]:
 				text += " · 关闭" if sub & 16 else " · 开启"
+			elif key=="building_bridge":
+				text += (" · 升起" if sub>>8 else " · 缩回") if sub&1 else " · 放下"
+			elif key in preload("res://scripts/fixture_state.gd").SLIDING:
+				text += " · 关闭" if sub&1 else " · 开启"
 			if viewer.entities.building_materials.has(p):
 				text += "（%s）" % viewer.entities.building_materials[p]
 			text += " #%d" % detail[0]

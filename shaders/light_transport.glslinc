@@ -1,0 +1,218 @@
+// Keep extinction in m^-1 until integrating a segment. RGB holds glass
+// transmission, alpha holds optical depth. A negative alpha marks a path
+// through a subcell aperture that needs exact receiver-plane evaluation.
+layout(set=0,binding=39,rgba16f) uniform image2D sun_paths;
+layout(set=0,binding=40,rgba16f) uniform image2D radial_paths;
+layout(set=0,binding=41,rgba16f) uniform image2D sun_inputs;
+layout(set=0,binding=42,rgba32ui) uniform uimage2D main_lamps;
+layout(set=0,binding=43,rg32ui) uniform uimage2D signals;
+layout(set=0,binding=44,r32ui) uniform uimage2D screen_blocks;
+
+const ivec3 solar_size=ivec3(64,7,64);
+ivec2 solar_xy(ivec3 q) {return ivec2(q.x,q.y*64+q.z);}
+bool solar_inside(ivec3 q) {return all(greaterThanEqual(q,ivec3(0)))&&all(lessThan(q,solar_size));}
+int solar_axis() {
+    vec3 a=abs(f.sun.xyz);
+    return a.x>a.y?(a.x>a.z?0:2):(a.y>a.z?1:2);
+}
+uint outer_cell(ivec3 q) {
+    vec3 center=f.origin.xyz+vec3(q)+.5;
+    FieldPoint point=world_point(center);
+    return point.pitch>0.?cell_plane(center,point.pitch):0u;
+}
+bool cell_open(ivec3 q) {
+    if (q.y>=0&&q.y<3) return (cell_mask(q)&64)!=0;
+    return (outer_cell(q)&3u)==1u;
+}
+bool connects(ivec3 q,ivec3 other) {
+    int a=cell_mask(q);
+    for (int axis=0;axis<3;++axis) {
+        if (q[axis]==other[axis]) continue;
+        int offset=other[axis]-q[axis];
+        int side=(axis==0?0:axis==1?4:2)+int(offset<0);
+        if (q.y>=0&&q.y<3&&(a&(1<<side))==0) return false;
+        if (axis==1&&offset<0&&(q.y<0||q.y>=3)&&(outer_cell(q)&4u)!=0u) return false;
+        q[axis]+=offset;
+        a=cell_mask(q);
+        if (q.y>=0&&q.y<3) {
+            if ((a&(1<<(side^1)))==0) return false;
+        } else {
+            uint plane=outer_cell(q);
+            if ((plane&3u)!=1u||(axis==1&&offset>0&&(plane&4u)!=0u)) return false;
+        }
+    }
+    return true;
+}
+
+void sweep_sun(ivec2 id) {
+    int axis=solar_axis(),u=(axis+1)%3,v=(axis+2)%3;
+    if (id.x>=solar_size[u]||id.y>=solar_size[v]) return;
+    vec3 L=f.sun.xyz;
+    float step_length=1./max(.001,abs(L[axis]));
+    ivec3 q;
+    q[u]=id.x;q[v]=id.y;
+    q[axis]=L[axis]>0.?solar_size[axis]-1-stage.y:stage.y;
+    ivec2 address=solar_xy(q);
+    ivec3 cell=q-ivec3(0,2,0);
+    vec3 p=f.origin.xyz+vec3(cell)+.5;
+    bool open_here=cell_open(cell);
+    float sigma=density(p);
+    float cloud=cloud_path(p,L).x;
+    int mask=cell_mask(cell);
+    vec4 pane=mask!=0?texelFetch(surfaces,cell_uv(cell),0):vec4(0.);
+    bool window=panel_family(pane.a)>=0;
+    if (cell.y<0||cell.y>=3) window=(outer_cell(cell)&48u)!=0u;
+    vec4 old=imageLoad(sun_inputs,address);
+    bool modified=stage.z!=0||affected(p)||abs(old.r-sigma)>.000035||abs(old.g-cloud)>.003||old.b!=float(mask);
+    ivec3 upper=q;
+    upper[axis]+=L[axis]>0.?1:-1;
+    vec3 sample_position=vec3(q)+L*step_length;
+    ivec3 base=ivec3(floor(sample_position));
+    base[axis]=upper[axis];
+    vec4 data=vec4(0.);
+    bool narrow=window||water_level(p)>0.;
+    float total=0.;
+    if (stage.w!=0&&(q.x==0||q.x==63||q.z==0||q.z==63||q.y==6||q.y==4)) modified=true;
+    bool exterior=mask!=0&&(mask&16)!=0&&texelFetch(field,cell_uv(cell),0).a>.96;
+    if (open_here&&!exterior&&solar_inside(upper)) {
+        for (int i=0;i<4;i++) {
+            ivec3 src=base;
+            src[u]+=i&1;src[v]+=i>>1;
+            float w=(1.-abs(float(src[u])-sample_position[u]))*(1.-abs(float(src[v])-sample_position[v]));
+            if (w<=.0001) continue;
+            if (!solar_inside(src)) {
+                int face=src[u]<0||src[u]>=solar_size[u]?u:v;
+                vec4 inlet=solar_inlet(cell,face,false);
+                total+=w;
+                data+=w*vec4(inlet.rgb*cloud,inlet.a*M*.003);
+                continue;
+            }
+            modified=modified||imageLoad(sun_inputs,solar_xy(src)).a>.5;
+            total+=w;
+            ivec3 other=src-ivec3(0,2,0);
+            if (cell.y==2&&other.y==3&&(mask&16)!=0&&outer_cell(other)==0u) {
+                vec4 inlet=solar_inlet(other,1,true);
+                data+=w*vec4(inlet.rgb*cloud,inlet.a*M*.003);
+                continue;
+            }
+            if (!connects(cell,other)) continue;
+            vec4 prior=imageLoad(sun_paths,solar_xy(src));
+            narrow=narrow||prior.a<0.;
+            data+=w*vec4(prior.rgb,abs(prior.a));
+        }
+    }
+    imageStore(sun_inputs,address,vec4(sigma,cloud,float(mask),float(modified)));
+    if (!modified) return;
+    if (open_here) {
+        if (exterior) data=vec4(vec3(cloud),0.);
+        else if (total>0.) data/=total;
+        else {
+            vec4 inlet=solar_inlet(cell,axis,false);
+            data=vec4(inlet.rgb*cloud,inlet.a*M*.003);
+        }
+        data.a+=sigma*M*step_length;
+        if (narrow) data.a=-max(.00001,data.a);
+    }
+    imageStore(sun_paths,address,data);
+}
+
+vec3 solar_transmission(vec3 p,int kind) {
+    ivec3 q=ivec3(floor(p-f.origin.xyz))+ivec3(0,2,0);
+    if (solar_inside(q)) {
+        vec4 path=imageLoad(sun_paths,solar_xy(q));
+        if (path.w>=0.&&f.pending==0u) return path.rgb*exp(-path.w);
+    }
+    return transmittance(p,f.sun.xyz,64.,kind);
+}
+
+// Shadowed local lamps own eight radial prefix layers per face. The
+// transparent and opaque tests stay separate from the shadow caster map.
+void integrate_lamp(ivec2 pixel) {
+    int source=pixel.y/16,face=pixel.x/16;
+    if (source>=int(f.options.x)||face>=6) return;
+    vec4 lamp=f.lamps[2*source];
+    vec3 d=normalize(lamp_ray(face,pixel%16,16));
+    float tau=0.;
+    vec3 tr=vec3(1.);
+    for (int i=0;i<8;i++) {
+        float ds=lamp.w/8.;
+        vec3 p=lamp.xyz+d*((float(i)+.5)*ds);
+        tau+=M*ds*density(p);
+        tr*=transmittance(lamp.xyz+d*ds*float(i),d,ds,SEGMENT);
+        ivec2 address=pixel+ivec2(0,i*192);
+        imageStore(radial_paths,address,vec4(tr*exp(min(8.,tau)),tau));
+    }
+}
+vec3 lamp_transmission(vec3 p,vec3 L,float r,int source) {
+    if (source>=int(f.options.x)||f.pending!=0u) return transmittance(p,L,r,SEGMENT);
+    int face;
+    ivec2 xy=clamp(ivec2(lamp_uv(-L,face)*16.),ivec2(0),ivec2(15))+ivec2(16*face,16*source);
+    float layer=clamp(r*8./f.lamps[2*source].w,0.,8.);
+    int i=clamp(int(ceil(layer)),1,8);
+    vec4 a=i==1?vec4(1.,1.,1.,0.):imageLoad(radial_paths,xy+ivec2(0,192*(i-2)));
+    vec4 b=imageLoad(radial_paths,xy+ivec2(0,192*(i-1)));
+    if (length(a.rgb-b.rgb)>.035||min(b.r,min(b.g,b.b))<.97)
+        return transmittance(p,L,r,SEGMENT);
+    vec4 path=mix(a,b,layer-float(i-1));
+    return path.rgb*exp(-path.a);
+}
+
+layout(set=0,binding=55,rgba32ui) uniform uimage2D cell_lamps;
+layout(set=0,binding=56,rgba16f) uniform image2D lamp_remainder;
+layout(set=0,binding=57,rgba32ui) uniform uimage2D refined_lamps;
+layout(set=0,binding=58,r32ui) uniform uimage2D beam_columns;
+
+void offer_lamp(inout uvec4 major,inout vec4 score,int slot,float rank) {
+    uint candidate=uint(slot+1);
+    for (int k=0;k<4;++k) if (rank>score[k]) {
+        float prior=score[k];score[k]=rank;rank=prior;
+        uint saved=major[k];major[k]=candidate;candidate=saved;
+    }
+}
+
+uvec2 lamp_mask(uvec4 major) {
+    uvec2 mask=uvec2(0u);
+    for (int k=0;k<4;k++) if (major[k]>0u) {
+        uint i=major[k]-1u;
+        mask[i/32u]|=1u<<(i&31u);
+    }
+    return mask;
+}
+
+// The alpha of the first-leg map is the exact component of paired light
+// openings. Do this once per changed lattice, independent of camera motion.
+void light_cells(ivec2 uv) {
+    if (any(greaterThanEqual(uv,ivec2(64,192)))) return;
+    float room=texelFetch(residual,uv,0).a;
+    uvec4 main_ids=uvec4(0u);
+    vec4 score=vec4(0.);
+    uvec2 reachable=uvec2(0u);
+    vec3 center=f.origin.xyz+vec3(uv.x,uv.y/64,uv.y%64)+vec3(.5,.46,.5);
+    if (room!=0.) for (int i=0;i<int(f.quality.w);i++) {
+        vec4 lamp=f.lamps[2*i];
+        vec3 delta=lamp.xyz-center;
+        float r=length(delta);
+        if (r>=lamp.w+.9) continue;
+        ivec3 cell=ivec3(floor(lamp.xyz-f.origin.xyz));
+        if (cell_mask(cell)==0||texelFetch(residual,cell_uv(cell),0).a!=room) continue;
+        reachable[i>>5]|=1u<<uint(i&31);
+        vec4 light=f.lamps[2*i+1];
+        float rank=dot(light.rgb,vec3(.21,.72,.07))*light.a/(.03+r*r);
+        offer_lamp(main_ids,score,i,rank);
+    }
+    uvec2 dominant=lamp_mask(main_ids);
+    imageStore(cell_lamps,uv,uvec4(reachable,dominant));
+    vec3 fill=vec3(0.);
+    uvec2 rest=reachable&(~dominant);
+    while ((rest.x|rest.y)!=0u) {
+        int word=rest.x!=0u?0:1;
+        int i=word*32+findLSB(rest[word]);rest[word]&=rest[word]-1u;
+        vec4 lamp=f.lamps[2*i], color=f.lamps[2*i+1];
+        vec3 v=lamp.xyz-center;
+        float r=max(.01,length(v));
+        if (r>=lamp.w) continue;
+        vec3 path=transmittance(center,v/r,max(.001,r-.015),SEGMENT);
+        fill+=path*color.rgb*color.a*pow(1.-r/lamp.w,2.)/(r*r+lamp.w*lamp.w/144.);
+    }
+    imageStore(lamp_remainder,uv,vec4(fill,room));
+}

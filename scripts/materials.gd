@@ -108,8 +108,8 @@ func clear() -> void:
 		texture.update(image)
 
 
-func receive(data: PackedByteArray) -> void:
-	var pairs := PackedByteArray()
+static func decode(data: PackedByteArray) -> Array:
+	var rows := []
 	var off := 0
 	while off + 15 <= data.size():
 		var id := data.decode_u16(off)
@@ -121,14 +121,25 @@ func receive(data: PackedByteArray) -> void:
 			break
 		var token := data.slice(off + 14, token_end).get_string_from_ascii()
 		var source := data.slice(token_end + 1, end).get_string_from_ascii()
-		var row := resolve(id, data[off + 12], data.decode_s32(off + 8), token, source, calibrated)
+		var row := resolve(id, data[off + 12], data.decode_s32(off + 8), token, source)
 		row.type = data.decode_s16(off + 2)
 		row.index = data.decode_s32(off + 4)
+		rows.append(row)
+		off = end
+	return rows
+
+
+func receive(rows: Array) -> void:
+	var pairs := PackedByteArray()
+	for row: Dictionary in rows:
+		var id: int = row.id
+		if not calibrated:
+			row = row.duplicate()
+			row.merge(resolve(id,row.raw_family,row.rgb,row.token,row.source,false),true)
 		entries[id] = row
 		pairs.append_array(PackedByteArray([id&255,id>>8,row.natural.x,row.natural.y]))
 		paint(row)
 		revision += 1
-		off = end
 	preload("res://scripts/scene_compiler.gd").submit(&"pigments",pairs)
 	if texture:
 		texture.update(image)
@@ -183,8 +194,8 @@ static func resolve(id: int, family: int, rgb: int, token: String, source: Strin
 		Family.WOOD:
 			built = Vector2i(M.WOOD if color.v > .6 else M.HARDWOOD, M.PLANK)
 		Family.METAL:
-			var metal := M.BRONZE if color.r > color.b + .12 else M.IRON
-			built = Vector2i(metal, metal)
+			var metal_layer := M.BRONZE if color.r > color.b + .12 else M.IRON
+			built = Vector2i(metal_layer, metal_layer)
 		Family.GLASSY_ROCK:
 			built = Vector2i(M.PAVING, M.MASONRY)
 			natural = Vector2i(M.CAVE, M.CAVE)

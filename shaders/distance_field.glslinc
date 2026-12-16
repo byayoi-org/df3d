@@ -1,0 +1,141 @@
+// Clip a DDA interval against the liquid plane in this one cell.
+// x is the length in water, y is the midpoint of the remaining air.
+const vec3 water_extinction=vec3(.65625,.24375,.14375);
+vec2 split_medium(float y,float slope,float begin,float end_at,float level) {
+    float mid=(begin+end_at)*.5;
+    if (level<=0.) return vec2(0.,mid);
+    float h=floor(y+mid*slope)+level;
+    if (abs(slope)<1e-6) return vec2(y<h?end_at-begin:0.,mid);
+    float cut=clamp((h-y)/slope,begin,end_at);
+    return slope>0.?vec2(cut-begin,(cut+end_at)*.5):vec2(end_at-cut,(begin+cut)*.5);
+}
+
+vec4 solar_inlet(ivec3 cell,int face,bool local) {
+    cell=clamp(cell,ivec3(0,-2,0),ivec3(63,4,63));
+    int index=face==1?(local?4096:0)+cell.x+64*cell.z:
+        8192+64*(cell.y+2)+(face==0?cell.z:448+cell.x);
+    return sky_ray[index];
+}
+// Address absolute bricks through a toroidal table. Tags prevent an old
+// occupant of a ring slot from supplying sky or a hit after a camera jump.
+layout(set=0,binding=36,std430) readonly buffer DistancePages {ivec4 df_page[];};
+layout(set=0,binding=37,std430) readonly buffer DistanceBricks {uint df_sample[];};
+struct FieldPoint {float distance;float pitch;uint material;uint flags;};
+FieldPoint world_point(vec3 p) {
+    for (int layer=0;layer<3;++layer) {
+        float span=float(1<<(layer*2));
+        ivec3 k=ivec3(floor(p/span));
+        int i=2048*layer+(k.x&15)+16*(k.y&7)+128*(k.z&15);
+        ivec4 entry=df_page[i];
+        if (any(notEqual(k,entry.xyz))||entry.w==0) continue;
+        float pitch=span*.125;
+        if (entry.w<4) return FieldPoint(entry.w==2?-span:span,pitch,0u,entry.w==3?3u:1u);
+        ivec3 pt=clamp(ivec3(floor((p-vec3(k)*span)/pitch))+1,ivec3(0),ivec3(9));
+        uint v=df_sample[(entry.w-4)*1000+pt.x+10*pt.y+100*pt.z];
+        return FieldPoint(unpackHalf2x16(v).x,pitch,(v>>16u)&4095u,v>>28u);
+    }
+    return FieldPoint(0.,0.,0u,0u);
+}
+vec3 world_normal(vec3 p,float pitch,vec3 ray) {
+    vec3 n=vec3(0.);
+    for (int i=0;i<3;++i) {
+        vec3 v=vec3(0.);v[i]=pitch;
+        n[i]=world_point(p+v).distance-world_point(p-v).distance;
+    }
+    if (dot(n,n)<.000001) return -ray;
+    return normalize(n)*((dot(n,ray)>0.)?-1.:1.);
+}
+layout(set=0,binding=38) uniform sampler2DArray opening_map;
+int panel_family(float tag) {
+    if (tag<=.01||tag>=.99) return -1;
+    return int(round(25.*min(tag,1.-tag)))*(tag>.25&&tag<.75?0:1);
+}
+vec3 pane_filter(vec3 pigment,int kind,int axis,vec3 local,vec3 ray,float travel) {
+    float height=kind==5?1.:.68;
+    vec2 uv=axis==1?local.xz:vec2(axis==0?1.-local.z:local.x,local.y/height);
+    float cosine=abs(ray[axis]);
+    if (cosine<.0001||any(lessThan(uv,vec2(0.)))||any(greaterThan(uv,vec2(1.)))) return vec3(0.);
+    vec2 slope=(axis==1?ray.xz:vec2(axis==0?-ray.z:ray.x,ray.y/height))/ray[axis];
+    float mip=clamp(log2(max(1.,travel*.00465*256./cosine)),0.,6.);
+    float layer=float(kind);
+    float visible=textureLod(opening_map,vec3(uv,layer),mip).r;
+    float thick=kind==5?.36:(kind==0||kind==6)?.15:.04;
+    for (int side=-1;side<=1;side+=2) {
+        vec2 edge=uv+float(side)*thick*slope;
+        if (any(lessThan(edge,vec2(0.)))||any(greaterThan(edge,vec2(1.)))) return vec3(0.);
+        visible=min(visible,textureLod(opening_map,vec3(edge,layer),mip).r);
+    }
+    return (kind==0||kind==6)?visible*pow(mix(vec3(.82),pigment,.3),vec3(1./max(.3,cosine))):vec3(visible);
+}
+vec3 panel_segment(vec4 pane,vec3 local,vec3 ray,float begin,float end_at) {
+    int kind=panel_family(pane.a);
+    if (kind<0) return vec3(1.);
+    int axis=(kind==3||kind==4)?1:pane.a>.5?0:2;
+    if (abs(ray[axis])<.0001) return vec3(1.);
+    float t=((axis==1?.04:.5)-local[axis])/ray[axis];
+    if (t<begin||t>=end_at) return vec3(1.);
+    return pane_filter(pane.rgb,kind,axis,local+ray*t,ray,t);
+}
+
+// Exact DF cells travel with the same brick publication as its distances.
+// Bits 0..7 encode known, solid, slab, sky, glass, grille, normal and wood.
+// The remaining byte carries the linear transmission pigment.
+uint cell_plane(vec3 q,float pitch) {
+    int w=int(pitch*8.+.5);
+    int layer=w==16?2:w==4?1:0;
+    ivec3 k=ivec3(floor(q/float(w)));
+    int i=(k.x&15)+16*(k.y&7)+128*(k.z&15);
+    int state=df_page[2048*layer+i].w;
+    if (state<4) return state==3?9u:state==2?7u:1u;
+    ivec3 l=ivec3(floor(q))-k*w;
+    int j=l.x+w*(l.z+w*l.y);
+    int base=6144+(layer==0?i:layer==1?2048+8*i:18432+i*512);
+    return (uint(df_page[base+j/8][(j>>1)&3])>>uint(16*(j&1)))&65535u;
+}
+
+// -1 unresolved, 0 hit, 1 known sky, 2 completed finite segment.
+int world_walk(vec3 p,vec3 ray,float end_at,bool solar,inout float t,out FieldPoint sample_at,inout vec3 tint) {
+    vec3 inv=1./max(abs(ray),vec3(.000001));
+    for (int step_index=0;step_index<192;++step_index) {
+        vec3 q=p+ray*t;
+        sample_at=world_point(q);
+        if (sample_at.pitch==0.) return -1;
+        float pitch=sample_at.pitch;
+        uint c=cell_plane(q,pitch);
+        if ((c&1u)==0u) return -1;
+        bool coarse=pitch>=.5;
+        if ((c&2u)!=0u&&(coarse||sample_at.distance<=0.)) return 0;
+        if (!coarse&&sample_at.distance<=0.&&(sample_at.flags&1u)!=0u) return 0;
+        vec3 u=fract(q);
+        vec3 face=mix(u,1.-u,greaterThanEqual(ray,vec3(0.)))*inv;
+        float bound=min(face.x,min(face.y,face.z));
+        float advance=coarse?bound:min(bound,max(pitch*.25,sample_at.distance-pitch*.87));
+        if ((c&4u)!=0u&&ray.y<0.&&advance>=face.y&&t+face.y<end_at) {
+            t+=face.y;return 0;
+        }
+        if ((c&48u)!=0u) {
+            int kind=(c&16u)!=0u?((c&32u)!=0u?6:0):int(c>>8u);
+            int axis=(kind==3||kind==4)?1:(c&64u)!=0u?0:2;
+            float plane=((axis==1?.04:.5)-u[axis])/ray[axis];
+            if (abs(ray[axis])>.0001&&plane>=0.&&plane<advance+.0002&&t+plane<end_at) {
+                vec3 hit=u+plane*ray;
+                vec3 glass=vec3((c>>8u)&7u,(c>>11u)&7u,(c>>14u)&3u)/vec3(7.,7.,3.);
+                tint*=pane_filter(glass,kind,axis,hit,ray,t+plane);
+                if (max(tint.r,max(tint.g,tint.b))<.001) {t+=plane;return 0;}
+            }
+        }
+        if ((c&128u)!=0u) tint*=exp(-vec3(.56,.34,.69)*advance*(1.+.4*abs(ray.y)));
+        if (solar&&(c&8u)!=0u&&ray.y>.0&&(c&50u)==0u) return 1;
+        if (ray.y>0.&&advance>=face.y&&t+face.y<end_at) {
+            vec3 next=p+ray*(t+face.y+.0002);
+            FieldPoint other=world_point(next);
+            if (other.pitch==0.) return -1;
+            uint ceiling=cell_plane(next,other.pitch);
+            if ((ceiling&1u)==0u) return -1;
+            if ((ceiling&4u)!=0u) {t+=face.y;return 0;}
+        }
+        t+=advance+.0002;
+        if (t>=end_at) {t=end_at;return 2;}
+    }
+    return -1;
+}

@@ -4,6 +4,7 @@ extends RefCounted
 const MAGIC := 0x44334644
 const Compiler = preload("res://scripts/scene_compiler.gd")
 const AREA := 21
+const TOUR_RADIUS := 64
 const PATCH := 0
 const ERASE := 2
 const UNAVAILABLE := 3
@@ -28,16 +29,24 @@ var lead := .45
 var last_center := Vector3.INF
 var last_request := 0
 var exit_cursor := 0
-signal message(kind: int, mode: int, payload: PackedByteArray)
+signal message(kind: int, mode: int, payload: Variant)
 signal committed
 signal offline(reason: String)
 
 
+const Work = preload("res://scripts/scene_work.gd")
+
+
+var luminous := {}
+
+
 func drain(pipe: FileAccess) -> void:
+	var changes := preload("res://scripts/scene_changes.gd").new()
+	changes.luminous = luminous
 	while true:
 		lock.lock()
 		var done := stopping
-		var full := queued > 8388608
+		var full := queued > 8388608 or incoming.size()>=3
 		lock.unlock()
 		if done:
 			return
@@ -48,8 +57,10 @@ func drain(pipe: FileAccess) -> void:
 		if part.is_empty():
 			OS.delay_msec(3)
 			continue
+		Work.limit(0)
 		var packet := Compiler.submit(&"feed",part)
 		if packet.size()==1:
+			Work.limit(-1)
 			return
 		var cursor := 0
 		while cursor<packet.size():
@@ -63,12 +74,16 @@ func drain(pipe: FileAccess) -> void:
 			var rows := []
 			for i in count:
 				var n := packet.decode_u32(cursor+2)
-				rows.append([packet[cursor],packet[cursor+1],packet.slice(cursor+6,cursor+6+n)])
+				var kind := packet[cursor]
+				var mode := packet[cursor+1]
+				if mode!=UNAVAILABLE or kind in [65,83]:
+					rows.append([kind,mode,changes.prepare(session,kind,mode,packet.slice(cursor+6,cursor+6+n))])
 				cursor += 6+n
 			lock.lock()
 			incoming.append([session,rows,frame,request_id,cursor-start,token])
 			queued += cursor-start
 			lock.unlock()
+		Work.limit(-1)
 
 
 func request(data: PackedByteArray, center: Vector3, radius: int, below: int, above: int, category: int) -> void:
@@ -84,7 +99,7 @@ func request(data: PackedByteArray, center: Vector3, radius: int, below: int, ab
 	data[20] += 1
 
 
-func focus(center: Vector3, radius: int, target: Variant, rooms) -> void:
+func focus(center: Vector3, radius: int, target: Variant, rooms, tour_height: int) -> void:
 	var now := Time.get_ticks_msec()
 	if child.is_empty() or not epoch or now < next_focus:
 		return
@@ -96,17 +111,21 @@ func focus(center: Vector3, radius: int, target: Variant, rooms) -> void:
 	data.encode_u32(0, MAGIC)
 	data.encode_u64(4, epoch)
 	data.encode_u64(12, generation)
-	request(data, center, clampi(radius, 16, 512), 5, 6, 0)
+	if tour_height>0:
+		var level := clampi(floori(center.y),0,tour_height-1)
+		request(data,center,TOUR_RADIUS,level,tour_height-1-level,0)
+	else:
+		request(data,center,clampi(radius,16,512),5,6,0)
 	if last_center.is_finite():
 		var velocity := (center-last_center) * (1000.0 / maxi(now-last_request, 1))
 		if velocity.length_squared() > .01 and velocity.length_squared() < 4096:
-			var path := velocity.normalized()*clampf(velocity.length()*lead+1.,1.,32.)
+			var path := velocity.normalized()*clampf(velocity.length()*lead+2.,2.,32.)
 			var destination: Vector3 = rooms.predict(center,path)
 			if destination.distance_squared_to(center)>.01:
 				corridor = destination
-				request(data,destination,8,3,3,1)
+				request(data,destination,16,3,4,1)
 	if target != null:
-		request(data, Vector3(target.x,target.z,target.y), 5, 2, 2, 2)
+		request(data, Vector3(target.x,target.z,target.y), 16, 3, 4, 2)
 	if rooms.exits.size():
 		request(data, rooms.exits[exit_cursor % rooms.exits.size()], 6, 3, 3, 3)
 		exit_cursor += 1
@@ -127,7 +146,7 @@ func coverage(terrain) -> void:
 		var q := (page.x&1)+2*(page.y&1)
 		if not terrain.observed.has(key):
 			continue
-		if terrain.blocks.has(key) and not terrain.overview.covers(key,q):
+		if terrain.blocks.has(key):
 			if not terrain.ranges.get(key,{}).has(q) or terrain.dirty.get(key,0)&(1<<q):
 				continue
 		waiting.erase(id)
@@ -144,10 +163,10 @@ func acknowledge(id: int) -> void:
 		latencies.pop_front()
 	var ordered := latencies.duplicate()
 	ordered.sort()
-	lead = clampf(ordered[floori(.9 * ordered.size())] * .001 + .25, .35, 2.0)
+	lead = clampf(ordered[ceili(.9 * ordered.size())-1] * .001, .1, 3.0)
 
 
-func poll() -> void:
+func poll(publish := true) -> void:
 	if child.is_empty():
 		if Time.get_ticks_msec() < next_attempt:
 			return
@@ -162,6 +181,8 @@ func poll() -> void:
 			return
 		stopping = false
 		worker.start(drain.bind(child.stdio))
+	if not publish:
+		return
 	var deadline := Time.get_ticks_usec() + 800
 	while true:
 		lock.lock()
@@ -186,8 +207,7 @@ func poll() -> void:
 		if sent.has(batch[3]):
 			waiting[batch[3]] = true
 		for row in batch[1]:
-			if row[1] != UNAVAILABLE or row[0] in [65, 83]:
-				message.emit(row[0], row[1], row[2])
+			message.emit(row[0], row[1], row[2])
 		committed.emit()
 		if Time.get_ticks_usec() >= deadline:
 			break

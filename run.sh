@@ -34,13 +34,6 @@ for source in native/heap.cpp native/*.hpp native/*.inc .local/bin/gdextension_i
   fi
 done
 cp -u native/heap.gdextension.in .local/bin/heap.gdextension
-for name in fortress_rays fortress_optics fortress_depth scatter history; do
-  shader_cache=(.godot/imported/"$name".glsl-*.res)
-  if [[ "shaders/$name.glsl" -nt "${shader_cache[0]}" ]]; then
-    "${GODOT:-godot}" --headless --path "$PWD" --import --quiet
-    break
-  fi
-done
 if [[ "$world_mode" == false ]]; then
   "${PYTHON:-python3}" tools/fortress_assets.py
 fi

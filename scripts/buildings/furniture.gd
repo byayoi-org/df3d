@@ -1,8 +1,22 @@
 extends "res://scripts/buildings/mesh.gd"
 
 
+const SERVINGS := ["loose_meal","loose_cheese","loose_egg","loose_meat","loose_fish","loose_fillet","loose_plate"]
+const PERSONAL := ["loose_sheet","loose_block","loose_branch","loose_bracelet","loose_earring","loose_gem","loose_rough",
+	"loose_jug","loose_flask","loose_backpack","loose_powder","loose_gloves","loose_pants","loose_hide"]
+
+
 func draw(kind: String) -> bool:
+	if kind in SERVINGS:
+		serving(kind)
+		return true
+	if kind in PERSONAL:
+		accessories(kind)
+		return true
 	match kind:
+		"instrument": instrument()
+		"chain": restraint()
+		"weapon","siegeengine": mounted_fixture(kind=="siegeengine")
 		"nest_box": nest()
 		"box": coffer()
 		"cabinet", "bookcase": cabinet(kind == "bookcase")
@@ -99,13 +113,21 @@ func coffer() -> void:
 		box(Vector3(0, 10+i*6, 0), Vector3(60, 5.92, 36), BODY)
 	# Segmented vaulted lid with two continuous iron bindings.
 	var c := Y*14
-	for i in range(-4, 5):
+	if family==1:
+		box(Y*27,Vector3(65,7,41),BODY,1.3)
+		for side in BOTH:
+			box(Y*31+X*side*21,Vector3(5,2,42),IRON)
+	elif family==2:
+		for i in 4:
+			box(Y*(25+i*3),Vector3(63-i*3,3,39-i*5),TRIM if i==0 else BODY)
+	for i in range(-4,5) if family==0 else []:
 		var rot := Basis(X, i*.25)
 		box(c+rot.y*21, Vector3(61, 3, 5.45), BODY, .35, rot)
 		for s in BOTH:
 			box(c+rot.y*22.9+X*s*21, Vector3(5, 1.25, 5.95), IRON, .18, rot)
-	box(Y*28, Vector3(60, 6, 29), DARK)
-	box(Y*32, Vector3(60, 4, 15), BODY)
+	if family==0:
+		box(Y*28, Vector3(60, 6, 29), DARK)
+		box(Y*32, Vector3(60, 4, 15), BODY)
 	for s in BOTH:
 		for side in BOTH:
 			box(Vector3(s*21, 16, 18.45*side), Vector3(5, 23, 1.4), IRON, .23)
@@ -115,7 +137,10 @@ func coffer() -> void:
 		rod(grip-X*2, grip+X*2, 3, BRASS)
 		rim(grip-Y*4, X, 5, 1.35, 1.5, IRON, 14)
 	box(Vector3(0, 23, 19.5), Vector3(8, 12, 2), BRASS)
-	stud(Vector3(0, 23, 20.5), 1.75, IRON)
+	if fitting:
+		rim(Vector3(0,23,21),Z,4,1.2,1.4,IRON)
+	else:
+		stud(Vector3(0, 23, 20.5), 1.75, IRON)
 	box(Vector3(0, 21, 20.6), Vector3(1.6, 4, .6), IRON, .12)
 
 
@@ -138,6 +163,25 @@ func cabinet(books: bool) -> void:
 				stud(Vector3(26*end,y,16.7),.75,BRASS)
 			box(Vector3(0,y-.4,16),Vector3(50,2.5,1.5),TRIM,.33)
 		return
+	if family==1:
+		for i in 5:
+			box(Vector3(0,15+i*11,0),Vector3(52,10.6,32),BODY,.86)
+			for side in BOTH:
+				var knob := Vector3(side*12,15+i*11,16.4)
+				if fitting:
+					rim(knob,Z,3,1,2,IRON)
+				else:
+					stud(knob,2.)
+		return
+	if family==2:
+		for side in BOTH:
+			beam(Vector3(32*side,73,0),Vector3(0,87,0),6,36,TRIM)
+			box(Vector3(20*side,38,17),Vector3(4,54,4),TRIM)
+			rim(Vector3(5*side,37,19),Z,3,1,2,BRASS if fitting else IRON)
+			box(Vector3(13*side,37,0),Vector3(25.9,55,32),BODY)
+		for k in 5:
+			box(Y*(73+k*2.4),Vector3(54.-k*10,3,32),BODY)
+		return
 	box(Y*37, Vector3(53, 55, 27), DARK)
 	box(Vector3(0, 16, 15), Vector3(50, 10, 4), BODY)
 	for s in BOTH:
@@ -153,7 +197,10 @@ func cabinet(books: bool) -> void:
 		box(p+Z*2.5, Vector3(8, 8, 1.3), TRIM, .4, Basis(Z, PI*.25))
 		var pull := p + Vector3(-8*s, 0, 4)
 		stud(pull-Z*2, 1.4)
-		rim(pull-Y*2, Z, 2.4, .8, 1, BRASS, 12)
+		if fitting:
+			rod(pull-Y*4,pull+Y*4,1.,IRON)
+		else:
+			rim(pull-Y*2, Z, 2.4, .8, 1, BRASS, 12)
 
 
 func sarcophagus() -> void:
@@ -273,19 +320,248 @@ func bound_book() -> void:
 
 func vessel(narrow: bool) -> void:
 	var neck := 3.2 if narrow else 6.1
-	rod(Vector3.ZERO, Y * 3, 6.3, DARK, 14, 8.7)
-	rod(Y * 3, Y * 12, 8.7, BODY, 14, 9.2)
-	rod(Y * 12, Y * 16, 9.2, BODY, 14, neck)
-	rod(Y * 16, Y * 19, neck, TRIM, 14)
-	rim(Y * 19.4, Y, neck + 1.1, 1.6, 1.4, TRIM, 14)
+	turned([Vector2(6.3,0),Vector2(7.4,.5),Vector2(8.7,3),Vector2(9.2,10),
+		Vector2(8.6,13),Vector2(neck+.7,15),Vector2(neck,16.5),Vector2(neck,19),
+		Vector2(neck+.9,19.5),Vector2(neck+.7,20),Vector2(neck-.68,20),
+		Vector2(neck-.68,16),Vector2(7.6,12),Vector2(7.9,4),Vector2(6.2,1.4)],BODY,22)
 	if not narrow:
 		rim(Vector3(8.7, 12.5, 0), Z, 4.7, 1.7, 2.3, BODY, 14)
 
 
 func pail() -> void:
-	rod(Vector3.ZERO, Y * 14, 8.3, BODY, 12, 10.5)
+	turned([Vector2(8.3,0),Vector2(10.5,14),Vector2(9.4,14),Vector2(7.2,1.5)],BODY,14)
 	for h in [3, 12]:
 		rim(Y * h, Y, 9.4 + h * .15, .95, 1.6, IRON, 12)
 	for side in BOTH:
 		rod(Vector3(side * 10, 12, 0), Vector3(side * 7, 19, 0), .85, IRON, 6)
 	rod(Vector3(-7, 19, 0), Vector3(7, 19, 0), 1.22, DARK, 8)
+
+
+func jewel(rough: bool) -> void:
+	var ring := PackedVector3Array()
+	var facets := 7 if rough else 12
+	surface(BODY,Y)
+	for steps: Vector3 in [Vector3(0,2,0),Vector3(5,11,.13),Vector3(6,11,.13),Vector3(10,6,0)]:
+		var next := PackedVector3Array()
+		for j in facets:
+			var angle := TAU*j/facets+steps.z
+			var r := steps.y*(1.+.22*sin(7.4*j) if rough else 1.)
+			var p := Vector3(r*cos(angle),steps.x,-r*sin(angle))
+			if rough:
+				p += Vector3(steps.x*.24,.13*steps.x*cos(j*4.),r*.17)
+			next.append(p)
+		if not ring.is_empty():
+			sides(ring,next)
+		else:
+			cap(next,-Y,false)
+		ring = next
+	cap(ring,Y,true)
+
+
+func accessories(kind: String) -> void:
+	match kind:
+		"loose_bracelet":
+			for i in 3:
+				rim(Y*(1.+i*2.),Y,13.,1.8,2.,BODY,28)
+			for i in 8:
+				var a := TAU*i/8
+				box(Vector3(13*sin(a),3.,13*cos(a)),Vector3(3.,5.,2.),TRIM,.45,Basis(Y,a))
+		"loose_earring":
+			rim(Vector3(0,1.,-7.),Y,5.,1.,1.3,BODY)
+			rim(Vector3(0,1.,-.5),X,2.,.76,.84,TRIM)
+			oval(Vector3(0,2.6,6.),Vector3(3.5,2.6,5.),BODY,11)
+			rod(Vector3(0,2.,.5),Vector3(0,2.,3.),1.,TRIM)
+		"loose_gem","loose_rough":
+			jewel(kind=="loose_rough")
+		"loose_sheet":
+			for i in 3:
+				box(Y*(.4+i*.62),Vector3(29,.56,42),BODY,.13,Basis(Y,.036*i))
+		"loose_block":
+			box(Y*7.,Vector3(27,14,18),BODY,1.05)
+		"loose_branch":
+			var p := Vector3(0,3,-23)
+			for i in 5:
+				var q := p+Vector3(2*sin(i*2.2),.35,10.)
+				rod(p,q,3.-.47*i,BODY,10,2.56-.47*i)
+				if i in [2,3]:
+					rod(p,p+Vector3(-9 if i==2 else 13,2.5,11),1.74,DARK,9,.48)
+				p = q
+		"loose_jug":
+			turned([Vector2(6,0),Vector2(7,1),Vector2(10,5),Vector2(11,11),Vector2(10,15),
+				Vector2(5,20),Vector2(4,24),Vector2(5.3,25),Vector2(5.2,26),Vector2(3.6,26),
+				Vector2(3.2,22),Vector2(8,15),Vector2(9.5,10),Vector2(8,5),Vector2(5,2)],BODY)
+			var p := Vector3(4,22,0)
+			for i in 10:
+				var a := (i+1.)*PI/11.
+				var next := Vector3(4+7*a/PI+8*sin(a),17+5*cos(a),0)
+				rod(p,next,1.13,TRIM)
+				p = next
+		"loose_flask":
+			oval(Y*11,Vector3(10,11,5.5),BODY,17)
+			rod(Y*20,Y*24,3.3,TRIM,12,2.8)
+			rim(Y*24,Y,3.2,1.,1.,BODY)
+			rod(Y*24,Y*26,2.3,DARK)
+		"loose_backpack":
+			for s in BOTH:
+				var p := Vector3(s*10,36,-8)
+				for j in 12:
+					var a := PI*(j+1)/12.
+					var q := Vector3(s*(10+2*sin(a)),22+14*cos(a),-8-9*sin(a))
+					beam(p,q,3.6,1.26,DARK,.23)
+					p = q
+				box(Vector3(s*10,18,12),Vector3(3,24,2),DARK)
+				box(Vector3(s*10,20,13.3),Vector3(4.,3.3,1.2),BRASS)
+		"loose_powder":
+			rim(Y*29,Y,8,1.5,2,DARK)
+			for j in 24:
+				oval(Vector3(6*cos(2.4*j),31+j%2,6*sin(2.4*j)),Vector3(1.35,1.22,1.32),BODY,6)
+		"loose_pants":
+			for s in BOTH:
+				box(Vector3(8*s,3.3,-19),Vector3(13,5,2),TRIM)
+			box(Vector3(0,4,15.5),Vector3(32,6.7,3),DARK)
+		"loose_gloves":
+			for s in BOTH:
+				for i in 5:
+					var p := Vector3(s*(6.5+1.88*i),2,1)
+					var t := p+Vector3(s*(i-3)*.67,0,11.-absf(i-2.)*1.46)
+					rod(p,t,1.26,BODY,9,.85)
+					oval(t,Vector3.ONE*.86,BODY,8)
+				box(Vector3(s*10,2,-10),Vector3(11,4,3),TRIM)
+		"loose_hide":
+			rod(Vector3(-21,6,-9),Vector3(21,6,-9),6,BODY,22)
+			for s in BOTH:
+				rim(Vector3(21*s,6,-9),X,4,.76,1,TRIM)
+
+
+func restraint() -> void:
+	# Bolted eye, alternating interlocked links and a broad hinged cuff.
+	box(Y*1.2,Vector3(16,2.4,16),DARK,.55)
+	for x in BOTH:
+		for z in BOTH:
+			rod(Vector3(x*6,2,z*6),Vector3(x*6,3,z*6),.94,STEEL,6)
+	rim(Y*4,X,3.8,1.1,1.4,BODY,16)
+	for i in 9:
+		var t := (i+1.)/10.
+		var p := Vector3(35.*t,3.55+sin(t*PI)*.92,5.*sin(PI*t))
+		rim(p,Y if i%2 else Z,2.82,.72,.78,BODY,14)
+	rim(Vector3(40,3,0),Y,5.6,.86,5.,BODY)
+	for h in [1.,5.]:
+		rim(Vector3(40,h,0),Y,5.9,.83,.62,TRIM)
+	box(Vector3(45,3,0),Vector3(2,4,3),IRON,.22)
+
+
+func instrument() -> void:
+	# A bank of flue pipes with a stepped chest and a separate key bed.
+	for s in BOTH:
+		box(Vector3(s*22,4,0),Vector3(9,8,24),DARK)
+		box(Vector3(s*22,20,0),Vector3(5,32,19),BODY)
+		beam(Vector3(s*22,14,8),Vector3(s*22,27,16),3,3,TRIM)
+	box(Y*17,Vector3(42,24,16),BODY)
+	for y in [7,24,30]:
+		box(Y*y,Vector3(51,3,20),TRIM)
+	box(Vector3(0,26,12),Vector3(48,2,11),DARK)
+	for i in 15:
+		var x := (i-7)*2.92
+		var top := 44.+absf(x)*.86
+		rod(Vector3(x,31,-2),Vector3(x,top,-2),1.32,BODY,12)
+		rim(Vector3(x,top,-2),Y,1.48,.37,1.,BRASS,12)
+		box(Vector3(x,27.5,12),Vector3(2.8,1.4,10),IVORY,.15)
+		if not distant:
+			box(Vector3(x,35,-.72),Vector3(1.45,.65,.2),DARK,.05)
+			if i%7 not in [2,6]:
+				box(Vector3(x+1.46,28.45,10),Vector3(1.42,1.1,5.8),DARK,.12)
+
+
+func mounted_fixture(siege: bool) -> void:
+	if siege:
+		for s in BOTH:
+			box(Vector3(52*s,12,0),Vector3(18,17,174),BODY,1.25)
+			box(Vector3(52*s,40,-19),Vector3(16,64,20),TRIM)
+			for t in BOTH:
+				beam(Vector3(52*s,19,60*t),Vector3(52*s,58,-19),11,11,DARK)
+				rim(Vector3(64*s,18,59*t),X,18,5,8,IRON)
+				for i in 4:
+					box(Vector3(64*s,18,59*t),Vector3(6,31,3),BODY,.45,Basis(X,i*PI*.25))
+				if s>0:
+					box(Vector3(0,14,69*t),Vector3(92,12,14),BODY)
+			rim(Vector3(61*s,61,-19),X,10,3,4,BRASS)
+		rod(Vector3(-65,61,-19),Vector3(65,61,-19),6,IRON)
+		beam(Vector3(0,34,69),Vector3(0,90,-103),12,13,BODY)
+		oval(Vector3(0,92,-101),Vector3(16,6,20),DARK)
+		rim(Vector3(0,94,-101),Y,15,2,6,IRON)
+	else:
+		rod(Vector3.ZERO,Y*3,13,BODY,8,12)
+		rim(Y*2,Y,13.2,1.3,2,IRON,8)
+		rod(Y*3,Y*27,3.8,DARK,10,2.1)
+		for s in BOTH:
+			beam(Y*24,Y*29+X*s*9,3,3,TRIM)
+			beam(Y*29+X*s*9,Y*42+X*s*6,3,2,STEEL)
+		oval(Y*34,Vector3(3,14,1.8),BODY)
+		lozenge_face()
+
+
+func lozenge_face() -> void:
+	box(Vector3(0,30,3),Vector3(5,5,2),BRASS,.45,Basis(Z,PI*.25))
+
+# A prepared serving has a shallow turned trencher. Nothing is placed on
+# a table unless the reader supplies the corresponding item and its host.
+func serving(kind: String) -> void:
+	const CRUST := Color(.52,.23,.064,.34)
+	const CURD := Color(.84,.59,.204,.34)
+	const PITH := Color(.96,.83,.587,.34)
+	const SKIN := Color(.209,.334,.331,.34)
+	const SILVER := Color(.532,.633,.58,.34)
+	const ROSE := Color(.68,.23,.151,.34)
+	match kind:
+		"loose_plate","loose_meal":
+			var plate := kind=="loose_plate"
+			turned([Vector2(8,0),Vector2(8.5,.25),Vector2(8.5,.69),Vector2(11.,1.),
+				Vector2(13.6,2.17),Vector2(14.,2.9),Vector2(13.7,3.13),Vector2(12.86,3.15),
+				Vector2(12.34,2.7),Vector2(10.5,1.87),Vector2(8.,1.6)],BODY if plate else OAK,36)
+			rim(Y*3.14,Y,13.52,.26,.13,TRIM if plate else CRUST,36)
+			if plate:
+				return
+			oval(Y*2.86,Vector3(9.65,2.,9.43),CRUST,28)
+			var rng := RandomNumberGenerator.new()
+			rng.seed = hash(kind)
+			for i in (6 if distant else 28):
+				var a := i*2.39996
+				var r := sqrt(float(i)/28.)*8.38
+				var pos := Vector3(cos(a)*r,4.6-.023*r*r,sin(a)*r)
+				var paint: Color = [BODY,CRUST,CURD,ROSE][rng.randi_range(0,3)]
+				oval(pos,Vector3(2.4,1.48,1.68)*rng.randf_range(.72,1.21),paint,10,Basis(Y,a)*Basis(X,.24*cos(a)))
+		"loose_egg":
+			oval(Y*4.,Vector3(4,4,5.39),PITH,28)
+			oval(Vector3(0,4,1.4),Vector3(3.64,3.64,4.52),PITH,24)
+		"loose_cheese":
+			turned([Vector2(9.,0),Vector2(10.,.5),Vector2(10.4,1.4),Vector2(10.6,5.2),
+				Vector2(10.2,7.5),Vector2(9.4,8.),Vector2(8.2,8.1)],CURD,32)
+			for h in [.66,6.94]:
+				rim(Y*h,Y,10.36,.54,.41,CRUST,32)
+			if not distant:
+				for j in 13:
+					var a := j*TAU/13.
+					oval(Vector3(6.6*cos(a),8.04,6.6*sin(a)),Vector3(.29,.18,.59),BODY,9,Basis(Y,-a))
+		"loose_fish":
+			oval(Vector3(1.7,4.4,0),Vector3(17,4.4,6.8),SILVER,28)
+			oval(Vector3(.6,4.12,-2.4),Vector3(14.1,3.98,4.94),SKIN,24)
+			for side in BOTH:
+				oval(Vector3(-15.8,4.,2.04*side),Vector3(6.6,1.,2.4),SKIN,18,Basis(Y,side*.44))
+				oval(Vector3(5.,7.02,side*3.4),Vector3(5.,.49,2.1),SKIN,14,Basis(Y,side*.27))
+			oval(Vector3(13.7,7.22,-.75),Vector3(1.1,.58,1.14),PITH)
+			oval(Vector3(13.82,7.64,-.75),Vector3(.67,.37,.68),Color(.038,.052,.04,.34))
+			if not distant:
+				for j in range(-8,8):
+					var x := j*1.43
+					var h := 4.29*sqrt(1.-pow((x-1.7)/17.,2.))
+					oval(Vector3(x,4.49+h,.31),Vector3(1.18,.21,1.08),SILVER,9,Basis(Y,.52))
+		"loose_fillet","loose_meat":
+			var cut := kind=="loose_fillet"
+			var width := 5.4 if cut else 9.8
+			oval(Vector3(0,2.48,0),Vector3(12.,2.48,width),ROSE,24)
+			oval(Vector3(5.43,2.3,1.2),Vector3(9.1,2.23,width*.75),BODY,22)
+			if not distant:
+				for j in range(-4,5):
+					var x := j*2.
+					var y := 2.5+2.42*sqrt(1.-pow(x/12.,2.))
+					oval(Vector3(x,y,0),Vector3(.19,.16,width*.43),PITH,9,Basis(Y,.37*sin(j)))

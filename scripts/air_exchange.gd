@@ -1,8 +1,7 @@
 extends RefCounted
 
-# One equal-volume control cell per ventilated DF tile. The six open
+# One control cell with variable free volume per ventilated DF tile. The six open
 # faces determine the exchange, independent of the selected view.
-const TILE := 3.2
 const BASE := .001
 const STEP := .08
 const SIZE := Vector3i(32,7,32)
@@ -46,7 +45,7 @@ func rebuild(viewer) -> void:
 	var map = viewer.terrain
 	var rooms = map.rooms
 	var center: Vector3i = rooms.center
-	origin = Vector3i(center.x,center.z,center.y)-SIZE/2
+	origin = Vector3i(center.x,center.z,center.y)-Vector3i(Vector3(SIZE)*.5)
 	var old := cells
 	var previous := state.level
 	var warmth := state.heat
@@ -63,13 +62,10 @@ func rebuild(viewer) -> void:
 		if q.x<0 or q.y<0 or q.z<0 or q.x>=SIZE.x or q.y>=SIZE.y or q.z>=SIZE.z:
 			continue
 		var index := 4*(q.x+SIZE.x*(q.z+SIZE.z*q.y))
-		var fixture: String = viewer.entities.objects.get(at,"")
 		var dug := bool(map.material_word(at.x,at.y,at.z)&32768)
-		var density := .0049 if dug else .0028
+		var density := .0030 if dug else .0021
 		if flags&rooms.SKY:
 			density = .0011+.001*viewer.lighting.climate.z
-		elif fixture in ["building_workshop","building_furnace"]:
-			density += .0008
 		var old_i: int = old.get(at,-1)
 		var value := previous[old_i] if old_i>=0 else density
 		var temp := warmth[old_i] if old_i>=0 else 0.
@@ -80,7 +76,7 @@ func rebuild(viewer) -> void:
 		state.humidity.append(humidity[old_i] if old_i>=0 else 0.)
 		state.field[VECTORS+index+3] = state.humidity[-1]
 		state.offsets.append(index)
-		state.field[index] = (value+.0012*state.humidity[-1])*TILE
+		state.field[index] = (value+.0087*state.humidity[-1])
 		state.field[index+1] = state.field[index]
 		state.field[index+2] = temp
 	update_sources(viewer,old)
@@ -93,7 +89,14 @@ func rebuild(viewer) -> void:
 			var b: int = rooms.ventilated[other]
 			if axis==2 and not b&rooms.SHAFT:
 				continue
-			var opening := .45 if (a|b)&rooms.GRILLE else (.68 if (a|b)&rooms.LEAF else 1.)
+			var opening := .68 if (a|b)&rooms.LEAF else 1.
+			if (a|b)&rooms.GRILLE:
+				for cell: Vector3i in [at,other]:
+					var panel: String = viewer.entities.objects.get(cell,"stone_embrasure")
+					if panel.ends_with("_floor") and (axis!=2 or cell!=other):
+						continue
+					if rooms.ventilated[cell]&rooms.GRILLE:
+						opening = minf(opening,viewer.brushes.open_area.get(panel,viewer.brushes.open_area.stone_embrasure))
 			state.edges.append(cells[at])
 			state.edges.append(cells[other])
 			state.edges.append(axis)
@@ -111,6 +114,8 @@ func update_sources(viewer, previous: Variant = null) -> void:
 		fires[Vector3i(floori(p.x),floori(p.z),floori(p.y))] = true
 	var water := PackedFloat32Array()
 	var source := PackedFloat32Array()
+	var volume := PackedFloat32Array()
+	volume.resize(cells.size())
 	water.resize(cells.size())
 	source.resize(cells.size())
 	for at: Vector3i in cells:
@@ -122,15 +127,17 @@ func update_sources(viewer, previous: Variant = null) -> void:
 		var temperature := 1. if hot or fires.has(at) else 0.
 		var i: int = cells[at]
 		water[i] = moisture
+		volume[i] = 1.-wet
 		source[i] = temperature
 		if previous!=null and not previous.has(at):
 			state.heat[i] = temperature
 			state.humidity[i] = moisture
 			var offset := state.offsets[i]
 			state.field[offset+2] = temperature
-			state.field[offset] = (state.level[i]+.0012*moisture)*TILE
+			state.field[offset] = (state.level[i]+.0087*moisture)
 			state.field[offset+1] = state.field[offset]
 			state.field[VECTORS+offset+3] = moisture
+	state.volume = volume
 	state.water = water
 	state.source = source
 
@@ -171,6 +178,7 @@ class Simulation:
 	var source := PackedFloat32Array()
 	var humidity := PackedFloat32Array()
 	var water := PackedFloat32Array()
+	var volume := PackedFloat32Array()
 
 	func integrate(climate: Vector3, count: int) -> void:
 		for i in count:
@@ -194,14 +202,15 @@ class Simulation:
 			wind[k] = lerpf(wind[k],draft+(heat[i]-heat[j])*.056,.17)
 			# Limit advection to a fraction of a brick voxel per substep.
 			var velocity := clampf(wind[k],-.2,.2)
-			var amount := STEP*area[k]
+			var gap := area[k]*minf(volume[i],volume[j])
+			var amount := STEP*gap
 			var flux := amount*(.11*(level[i]-level[j])+velocity*level[i if velocity>0 else j])
 			var warmth := amount*(.18*(heat[i]-heat[j])+velocity*heat[i if velocity>0 else j])
 			var vapour := amount*(.14*(humidity[i]-humidity[j])+velocity*humidity[i if velocity>0 else j])
 			moisture[i] -= vapour
 			moisture[j] += vapour
 			var coordinate := 0 if axis==0 else (2 if axis==1 else 1)
-			var flow := velocity*area[k]*(.5 if axis!=1 else -.5)
+			var flow := velocity*gap*(.5 if axis!=1 else -.5)
 			field[VECTORS+offsets[i]+coordinate] += flow
 			field[VECTORS+offsets[j]+coordinate] += flow
 			mass[i] -= flux
@@ -210,12 +219,13 @@ class Simulation:
 			energy[j] += warmth
 		for i in level.size():
 			var offset := offsets[i]
-			level[i] = lerpf(level[i]+mass[i],rest[i],.023)
-			heat[i] = lerpf(heat[i]+energy[i],source[i],.052)
+			var inv := 1./maxf(1./7.,volume[i])
+			level[i] = lerpf(level[i]+mass[i]*inv,rest[i],.023)
+			heat[i] = lerpf(heat[i]+energy[i]*inv,source[i],.052)
 			field[offset] = field[offset+1]
-			humidity[i] = clampf(lerpf(humidity[i]+moisture[i],water[i],.04),0.,1.)
+			humidity[i] = clampf(lerpf(humidity[i]+moisture[i]*inv,water[i],.04),0.,1.)
 			field[VECTORS+offset+3] = humidity[i]
-			field[offset+1] = (level[i]+.0012*humidity[i])*TILE
+			field[offset+1] = (level[i]+.0087*humidity[i])
 			field[offset+2] = heat[i]
 
 
@@ -224,6 +234,7 @@ func tick(dt: float, climate: Vector3) -> void:
 	if task>=0 and WorkerThreadPool.is_task_completed(task):
 		close()
 		if not discard:
+			pending.volume = state.volume
 			pending.water = state.water
 			pending.source = state.source
 			state = pending
@@ -242,11 +253,12 @@ func tick(dt: float, climate: Vector3) -> void:
 		pending.area = state.area
 		pending.rest = state.rest
 		pending.source = state.source
+		pending.volume = state.volume
 		pending.water = state.water
 		pending.humidity = state.humidity.duplicate()
 		discard = false
 		elapsed -= STEP*count
-		task = WorkerThreadPool.add_task(pending.integrate.bind(climate,count),false,"Room ventilation")
+		task = preload("res://scripts/scene_work.gd").add(pending.integrate.bind(climate,count),false,"Room ventilation")
 
 
 func close() -> void:

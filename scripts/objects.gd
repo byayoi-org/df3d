@@ -1,27 +1,40 @@
 extends RefCounted
 
+const Fixtures = preload("res://scripts/fixture_catalog.gd")
+
+const Fixture = preload("res://scripts/fixture_state.gd")
+
+const Workstations = preload("res://scripts/buildings/workstations.gd")
+const Stockpile = preload("res://scripts/stockpile.gd")
 const Products = preload("res://scripts/products.gd")
 const Inlay = preload("res://scripts/buildings/inlay.gd")
 var products := Products.new()
 var pages := {}
+var domains := {}
+var owner_index := {}
+var contacts := {}
+var contact_index := {}
+var selection_boxes := {}
+var resting := {}
+var mounted_at := {}
 var updated := {}
 var queued := {}
 var schedule: Array[Vector3i] = []
 var reschedule := false
 var schedule_center := Vector3.INF
 var urgent := {}
+var staged := {}
 var structures := {}
 var indexed := false
 var geometry_revision := 0
 var fixtures_changed := false
-var anchors := {}
-var scores := {}
+var pending_index := {}
 var drives := {}
 var contents := {}
 var piles := {}
-var emitter_pages := {}
 var page_statues := {}
 var inlays := {}
+var pending_inlays := {}
 var assembled := {}
 const Batch = preload("res://scripts/batch.gd")
 const Buildings = preload("res://scripts/buildings.gd")
@@ -34,13 +47,16 @@ const ArtCatalog = preload("res://scripts/art_catalog.gd")
 var catalog := ArtCatalog.new()
 const HUMANOIDS := ["DWARF", "HUMAN", "ELF", "GOBLIN", "KOBOLD"]
 const M = preload("res://scripts/brushes.gd").Mat
-# Leave room for the .24-thick floor above: at most 4 rows of 2 or 2 layers of 4.
-const MAX_VISIBLE_ITEMS_PER_TILE := 8
 const GOODS := {
-	"book": "loose_book", "sheet": "loose_book", "jug": "loose_jar", "drink": "loose_jar",
-	"vessel": "loose_jar", "liquid_misc": "loose_jar", "flask": "loose_bottle", "bottle": "loose_bottle",
-	"bucket": "loose_bucket", "bar": "loose_ingot", "blocks": "loose_ingot", "coin": "loose_coin",
-	"thread": "loose_thread", "ring": "loose_ring", "earring": "loose_ring", "bracelet": "loose_ring",
+	"food":"loose_meal","cheese":"loose_cheese","egg":"loose_egg","meat":"loose_meat",
+	"fish_raw":"loose_fish","fish":"loose_fillet","plate":"loose_plate",
+	"book": "loose_book", "sheet": "loose_sheet", "jug": "loose_jug", "drink": "loose_jar",
+	"vessel": "loose_jar", "liquid_misc": "loose_jar", "flask": "loose_flask", "bottle": "loose_bottle",
+	"bucket": "loose_bucket", "bar": "loose_ingot", "blocks": "loose_block", "coin": "loose_coin",
+	"thread": "loose_thread", "ring": "loose_ring", "earring": "loose_earring", "bracelet": "loose_bracelet",
+	"gem":"loose_gem", "smallgem":"loose_gem", "rough":"loose_rough", "branch":"loose_branch",
+	"backpack":"loose_backpack","powder_misc":"loose_powder","pants":"loose_pants",
+	"skin_tanned":"loose_hide","gloves":"loose_gloves","floodgate":"floodgate",
 	"coffin": "coffin", "cabinet": "cabinet", "slab": "slab", "cage": "cage"
 }
 var brushes
@@ -60,7 +76,6 @@ var object_rows := {}
 var gates := {}
 var joints := {}
 var page_joints := {}
-const DOOR_PIVOT := Vector3(-.5,0,0)
 var objects_dirty := false
 var animals := preload("res://scripts/animals.gd").new()
 var fixtures := Buildings.new()
@@ -76,7 +91,6 @@ var building_materials := {}
 var statues := {}
 var statue_meshes := {}
 var item_materials := {}
-var emitters := []
 var building_count := 0
 var item_count := 0
 var home := Vector3.ZERO
@@ -85,26 +99,41 @@ var high := 0
 
 
 func clear() -> void:
+	for page: Vector3i in staged.keys():
+		cancel_page(page)
+	if brushes:
+		brushes.resident.jobs.cancel_all()
+		brushes.bevels.pending.clear()
+		brushes.resident.pending.clear()
+	fixtures.awaiting.clear()
 	for n in root.get_children():
 		n.visible = false
 		n.queue_free()
 	actors.clear()
-	object_rows.clear()
+	object_rows = {}
+	pending_index = {}
 	assembled.clear()
 	products = Products.new()
-	pages.clear()
+	pages = {}
+	domains = {}
+	owner_index = {}
+	contacts.clear()
+	contact_index.clear()
+	selection_boxes.clear()
+	resting.clear()
+	mounted_at.clear()
 	updated.clear()
 	queued.clear()
 	schedule.clear()
 	urgent.clear()
-	structures.clear()
+	structures = {}
 	contents.clear()
 	piles.clear()
-	emitter_pages.clear()
 	page_statues.clear()
 	for key in inlays:
 		brushes.meshes.erase(key)
 	inlays.clear()
+	pending_inlays.clear()
 	indexed = false
 	geometry_revision += 1
 	gates.clear()
@@ -133,10 +162,46 @@ func clear() -> void:
 	statues.clear()
 	discard_unused_statues({})
 	item_materials.clear()
-	emitters.clear()
 	home = Vector3.ZERO
 	building_count = 0
 	item_count = 0
+
+
+func owners(page: Vector3i) -> Array:
+	var affected := [page]
+	if owner_index.has(page):
+		affected.append_array(owner_index[page].keys())
+	return affected
+
+
+func page_visible(page: Vector3i) -> bool:
+	if page.z<low or page.z>high:
+		return false
+	if terrain.published(page) and terrain.rooms.portals.admits(page):
+		return true
+	for area in domains.get(page,{}):
+		if terrain.published(area) and terrain.rooms.portals.admits(area):
+			return true
+	return false
+
+
+func revise_domain(cell: Vector3i) -> void:
+	for page in owners(cell):
+		if stationary.has(page):
+			stationary[page].visible = page_visible(page)
+
+
+func coverage_changed(block: Vector3i) -> void:
+	for q in 4:
+		revise_domain(Vector3i(2*block.x+(q&1),2*block.y+(q>>1),block.z))
+
+
+func revealed(at: Vector3i, span: Vector2) -> bool:
+	for y in int(span.y):
+		for x in int(span.x):
+			if not terrain.known(at+Vector3i(x,y,0)):
+				return false
+	return true
 
 
 # A pile keeps its leading shapes resident. The outer layer belongs to
@@ -149,15 +214,24 @@ func focus_piles(point: Vector3, walking: bool, selected: Variant, tracked: Dict
 		selected_item = id
 		if id<0 and object_rows.has(id):
 			var page := page_for(object_rows[id])
-			queued[page] = true
-			reschedule = true
+			var placed := false
+			for layer: Array in selection_boxes.get(page,[]):
+				if layer[1].has(id):
+					placed = true
+					break
+			if not placed:
+				enqueue_page(page)
 	var moving: bool = generation!=room_generation or pile_anchor.distance_squared_to(point)>=.25 or selected!=pile_selection
 	if not moving and portal_revision==rooms.portals.revision:
 		return
 	if portal_revision!=rooms.portals.revision:
+		if rooms.portals.all_changed:
+			for page: Vector3i in stationary:
+				stationary[page].visible = page_visible(page)
+		else:
+			for page: Vector3i in rooms.portals.changed:
+				revise_domain(page)
 		portal_revision = rooms.portals.revision
-		for page: Vector3i in stationary:
-			stationary[page].visible = page.z>=low and page.z<=high and rooms.portals.admits(page)
 	var recent := visible_pages
 	visible_pages = rooms.portals.visible if walking and rooms.enclosed else {}
 	if not moving:
@@ -192,7 +266,7 @@ func visibility(lo: int, hi: int) -> void:
 	low = lo
 	high = hi
 	for page: Vector3i in stationary:
-		stationary[page].visible = page.z >= lo and page.z <= hi and terrain.rooms.portals.admits(page)
+		stationary[page].visible = page_visible(page)
 	for actor in actors.values():
 		actor.node.visible = actor.target.y >= lo and actor.target.y <= hi
 
@@ -201,8 +275,8 @@ func receive_profiles(data: PackedByteArray) -> void:
 	looks = Appearance.snapshot(data, looks, catalog)
 	carried.clear()
 	for id in looks:
-		for item in looks[id].get("worn",[]):
-			carried[item.id] = id
+		for garment in looks[id].get("worn",[]):
+			carried[garment.id] = id
 	for id in actors.keys():
 		var actor: Dictionary = actors[id]
 		if actor.look != looks.get(id, {}):
@@ -251,7 +325,7 @@ func update_unit(data: PackedByteArray, off: int) -> void:
 			a.node.visible = false
 			a.node.queue_free()
 		root.add_child(figure)
-		a = {"node": figure, "dwarf": native_race, "race": token, "profession": profession, "look": look}
+		a = {"gait":preload("res://scripts/gait.gd").new(),"node": figure, "dwarf": native_race, "race": token, "profession": profession, "look": look}
 		actors[id] = a
 	a.profession = profession
 	a.target = pos
@@ -259,7 +333,10 @@ func update_unit(data: PackedByteArray, off: int) -> void:
 	a.row = data.slice(off, off + 16)
 
 
-func move(dt: float, eye: Vector3, walking: bool, eye_height: float) -> void:
+func move(dt: float, eye: Vector3, walking: bool, eye_height: float, viewer) -> void:
+	var camera: Camera3D = viewer.camera
+	var pixels := camera.get_viewport().get_visible_rect().size.y*camera.get_viewport().scaling_3d_scale
+	var focal := pixels/(2.*tan(deg_to_rad(camera.fov)*.5))
 	for actor in actors.values():
 		var node: Node3D = actor.node
 		var previous := node.position
@@ -275,11 +352,34 @@ func move(dt: float, eye: Vector3, walking: bool, eye_height: float) -> void:
 		# the lens until it moves clear. visibility() restores the section cut.
 		var distance := (node.position+Vector3.UP*eye_height).distance_to(eye)
 		var at := Vector3i(floori(actor.target.x),floori(actor.target.z),roundi(actor.target.y))
-		node.visible = actor.target.y>=low and actor.target.y<=high and terrain.known(at) and (
+		actor.casting = actor.target.y>=low and actor.target.y<=high and terrain.known(at) and terrain.published(terrain.rooms.page_key(at))
+		node.visible = actor.casting and (
 			not walking or (distance>.22 and (not terrain.rooms.enclosed or terrain.rooms.reached.has(at))))
-		if node.visible and (actor.dwarf or actor.race in HUMANOIDS):
-			var travelled := Vector2(node.position.x-previous.x,node.position.z-previous.z).length()
-			brushes.resident.stride(actor,travelled if delta.length_squared()<=9 else 0.0,dt,distance)
+		var locked: bool = viewer.tracked.get("unit",-1)==actor.row.decode_s32(0) or viewer.selected==at
+		var near: bool = locked or distance<7.
+		if actor.get("locked",false)!=locked:
+			actor.locked = locked
+			if node.get_child_count():
+				for instance in node.get_child(0).get_children():
+					if instance is GeometryInstance3D:
+						instance.lod_bias = 128. if locked else 1.
+		if actor.dwarf or actor.race in HUMANOIDS:
+			var occupant: int = actor.row.decode_s32(0)
+			var furniture: Array = resting.get(terrain.rooms.page_key(at),{}).get(occupant,[])
+			if not furniture.is_empty() and (details.get(at,[-1])[0]!=furniture[0] or occupant not in products.uses.get(furniture[0],{}).get("users",[])):
+				furniture = []
+			if brushes.resident.supported_pose(actor,furniture):
+				continue
+		if not actor.casting or (not near and distance>12. and (not node.visible or not viewer.camera.is_position_in_frustum(node.position+Vector3.UP*.29))):
+			continue
+		if actor.race=="EQUIPMENT_WAGON":
+			continue
+		var travelled := Vector2(node.position.x-previous.x,node.position.z-previous.z).length() if delta.length_squared()<=9 else 0.
+		var person: bool = actor.dwarf or actor.race in HUMANOIDS
+		var density := focal/maxf(.1,distance) if camera.projection==Camera3D.PROJECTION_PERSPECTIVE else pixels/maxf(.01,camera.size)
+		var rate := density*travelled/maxf(dt,.001)
+		var interval := 0. if near or density>155. else clampf(2.5/maxf(1.,rate),.028,.125)
+		actor.gait.advance(actor,terrain,travelled,dt,interval,person,brushes.resident if person else animals)
 
 
 func make_figure(native_race: bool, id: int, token: String, profession := -1, look := {}) -> Node3D:
@@ -297,6 +397,7 @@ func discard_unused_statues(used: Dictionary) -> void:
 	for key in statue_meshes:
 		if not used.has(key):
 			brushes.meshes.erase(key)
+			brushes.prototypes.retire_model(key)
 	statue_meshes = used
 
 
@@ -305,6 +406,7 @@ func page_for(data: PackedByteArray) -> Vector3i:
 
 
 func mark(page: Vector3i) -> void:
+	terrain.affect(page,terrain.Effect.INSTANCE)
 	updated[page] = true
 	objects_dirty = true
 
@@ -312,12 +414,16 @@ func mark(page: Vector3i) -> void:
 func terrain_changed(block: Vector3i, withdraw: bool) -> void:
 	for i in 4:
 		var page := Vector3i(block.x*2+(i&1),block.y*2+(i>>1),block.z)
-		if pages.has(page):
-			for key in pages[page]:
-				assembled.erase(key)
-			if withdraw:
-				urgent[page] = true
-			mark(page)
+		var effect: int = terrain.effects.get(page,0)
+		if not (effect&(terrain.Effect.OCCUPANCY|terrain.Effect.REVEAL|terrain.Effect.INSTANCE)):
+			continue
+		for owner in owners(page):
+			if pages.has(owner):
+				for key in pages[owner]:
+					assembled.erase(key)
+				if withdraw:
+					urgent[owner] = true
+				mark(owner)
 
 
 func art_changed(chunk: int, sub: int) -> void:
@@ -336,66 +442,51 @@ func mark_hosts(keys: Array) -> void:
 	for id in keys:
 		if id>=0 and object_rows.has(id):
 			geometry_revision += 1
+		if id<0 and object_rows.has(id):
+			urgent[page_for(object_rows[id])] = true
 		assembled.erase(id)
 		if object_rows.has(id):
 			mark(page_for(object_rows[id]))
 
 
-func detach(id: int) -> void:
-	if not object_rows.has(id):
-		return
-	var page := page_for(object_rows[id])
-	pages[page].erase(id)
-	if pages[page].is_empty():
-		pages.erase(page)
-	object_rows.erase(id)
-	assembled.erase(id)
-	urgent[page] = true
-	if id>=0:
-		structures.erase(id)
-		indexed = false
-	mark(page)
-
-
-func receive_objects(data: PackedByteArray, patch: bool) -> void:
-	if not patch:
-		for page in pages:
-			mark(page)
-		pages.clear()
-		structures.clear()
-		object_rows.clear()
+func receive_objects(change: Dictionary) -> void:
+	if change.replace:
 		assembled.clear()
-		indexed = false
-	var off := 0
-	while off+23 <= data.size():
-		var length := 23+data[off+20]
-		if off+length > data.size():
-			return
-		var row := data.slice(off,off+length)
-		var id := row.decode_s32(0)
-		var kind := row.slice(21,length-2).get_string_from_ascii()
-		var key := ~id if kind.begins_with("item_") else id
-		if object_rows.get(key)==row:
-			off += length
-			continue
-		detach(key)
-		var page := page_for(row)
-		object_rows[key] = row
-		pages.get_or_add(page,{})[key] = true
-		if key>=0:
-			structures[key] = kind
-			indexed = false
+	for id in change.removed:
+		gates.erase(id)
+	for id in change.altered:
+		assembled.erase(id)
+	for page in change.retired:
+		urgent[page] = true
 		mark(page)
-		off += length
+	for page in change.touched:
+		mark(page)
+	object_rows = change.rows
+	pages = change.pages
+	structures = change.structures
+	if not change.index.is_empty():
+		pending_index = change.index
+		indexed = false
 	objects_dirty = true
 
 
-func remove_objects(data: PackedByteArray) -> void:
-	for off in range(0,data.size(),15):
-		var id := data.decode_s32(off+1)
-		if not data[off]:
-			gates.erase(id)
-		detach(~id if data[off] else id)
+func fixture_at(at: Vector3i) -> String:
+	if not details.has(at) or details[at][1]<=0:
+		return ""
+	var kind: String = objects[at]
+	if kind!="building_bridge" and kind not in Fixture.SLIDING:
+		return kind
+	var row: PackedByteArray = object_rows[details[at][0]]
+	var cell := Vector2i(at.x-row.decode_s16(4),at.y-row.decode_s16(6))
+	var size := Vector2i(row.decode_s16(10)-row.decode_s16(4)+1,row.decode_s16(12)-row.decode_s16(6)+1)
+	return kind if Fixture.occupies(kind,details[at][2],cell,size) else ""
+
+
+func gate_span(id: int, at: Vector3i) -> Vector2i:
+	if not object_rows.has(id):
+		return Vector2i.ONE
+	var row: PackedByteArray = object_rows[id]
+	return Vector2i(row.decode_s16(10)-at.x+1,row.decode_s16(12)-at.y+1).max(Vector2i.ONE)
 
 
 func receive_gates(data: PackedByteArray) -> void:
@@ -403,31 +494,51 @@ func receive_gates(data: PackedByteArray) -> void:
 		var id := data.decode_s32(off)
 		var at := Vector3i(data.decode_s16(off+4),data.decode_s16(off+6),data.decode_s16(off+8))
 		var state := data.decode_s16(off+10)
+		var was: int = gates.get(id,-1)
 		gates[id] = state
-		if details.has(at) and details[at][0]==id:
-			details[at][2] = state
-		if joints.has(id):
+		var kind: String = structures.get(id,"")
+		var leaves := kind in ["building_door","building_hatch"]
+		var mask := 16 if leaves else (0x701 if kind=="building_bridge" else 1)
+		var moved := was<0 or ((was^state)&mask)!=0
+		var span := gate_span(id,at)
+		for y in span.y:
+			for x in span.x:
+				var p := at+Vector3i(x,y,0)
+				if not details.has(p) or details[p][0]!=id:
+					continue
+				details[p][2] = state
+				if moved:
+					terrain.rooms.fixture_changed(p,self)
+					terrain.affect(Vector3i(p.x>>3,p.y>>3,p.z),terrain.Effect.JOINT|terrain.Effect.MEDIUM|terrain.Effect.LAMP)
+		if not moved:
+			continue
+		if staged.has(Vector3i(at.x>>3,at.y>>3,at.z)):
+			cancel_page(Vector3i(at.x>>3,at.y>>3,at.z))
+		if leaves and joints.has(id):
 			move_joint(joints[id],bool(state&16))
 		else:
+			assembled.erase(id)
 			var gate_page := Vector3i(at.x>>3,at.y>>3,at.z)
 			urgent[gate_page] = true
 			mark(gate_page)
-		terrain.rooms.fixture_changed(at,self)
 		geometry_revision += 1
 
 
 # Positions are recorded as assembled. No transform or custom data ever
 # needs to be downloaded from the renderer when a gate changes state.
-func bind_joint(b, handles: Dictionary, page: Vector3i, id: int, kind: String, shut: bool) -> Dictionary:
-	var values: PackedFloat32Array = b.buffers[kind]
+func bind_joint(b, handles: Dictionary, page: Vector3i, kind: String, shut: bool) -> Dictionary:
+	var leaf_key: String = b.variant_key if kind=="door" else kind
+	var values: PackedFloat32Array = b.buffers[leaf_key]
 	var n := values.size()
-	var part := {"page":page,"kind":kind,"buffers":handles,"index":n/16-1,"trim":[],"shut":shut,
+	var part := {"page":page,"kind":kind,"mesh":leaf_key,"buffers":handles,"index":(n>>4)-1,"trim":[],"shut":shut,
 		"data":Color(values[n-4],values[n-3],values[n-2],values[n-1]),"origin":b.offset}
 	if kind=="door":
 		var frame: Transform3D = b.fitted
 		frame.origin += b.offset
 		var rot := Basis(Vector3.UP,-PI*.5)
-		var swing := Transform3D(rot,DOOR_PIVOT-rot*DOOR_PIVOT)
+		var door_anchors: Dictionary = brushes.prototypes.directory[leaf_key].anchors
+		var pivot := Vector3(door_anchors.mount[0],door_anchors.mount[1],door_anchors.mount[2])/3.2
+		var swing := Transform3D(rot,pivot-rot*pivot)
 		part.swing = frame*swing*frame.affine_inverse()
 		part.frame = frame
 	else:
@@ -435,34 +546,29 @@ func bind_joint(b, handles: Dictionary, page: Vector3i, id: int, kind: String, s
 		part.up = base*Stairs.hatch_pose(brushes,false,MAX_HEIGHT)
 		part.down = base*Stairs.hatch_pose(brushes,true,MAX_HEIGHT)
 		part.swing = part.up*part.down.affine_inverse()
-	joints[id] = part
-	page_joints.get_or_add(page,[]).append(id)
 	return part
 
 
 func move_joint(part: Dictionary, closed: bool) -> void:
-	const Rays = preload("res://scripts/ray_scene.gd")
 	if stationary.has(part.page):
 		var host: Node3D = stationary[part.page]
 		host.set_meta(&"joint_revision",int(host.get_meta(&"joint_revision",0))+1)
-	var mesh: MultiMesh = part.buffers[part.kind]
+	var mesh: MultiMesh = part.buffers[part.mesh]
 	part.shut = closed
 	var pose: Transform3D = part.frame if part.kind=="door" else part.down
 	if not closed:
 		pose = part.swing*pose
-	mesh.set_instance_transform(part.index,pose)
-	Rays.hinge(mesh,part.index,pose)
+	brushes.prototypes.articulate(mesh,part.index,pose)
 	for mount in part.trim:
 		var attached: MultiMesh = part.buffers[mount.key]
 		var transform: Transform3D = mount.fixed if closed else part.swing*mount.fixed
-		attached.set_instance_transform(mount.slot,transform)
-		Rays.hinge(attached,mount.slot,transform)
+		brushes.prototypes.articulate(attached,mount.slot,transform)
 	if part.has("occluder"):
 		part.occluder.visible = closed
 
 
-func leaf_bounds() -> AABB:
-	return brushes.meshes.door.get_aabb()
+func leaf_bounds(part: Dictionary) -> AABB:
+	return brushes.prototypes.bounds(part.mesh)
 
 
 func gate_hit(at: Vector3i, origin: Vector3, ray: Vector3) -> float:
@@ -483,10 +589,10 @@ func gate_hit(at: Vector3i, origin: Vector3, ray: Vector3) -> float:
 		var part: Dictionary = joints[id]
 		if kind=="building_door":
 			var pose: Transform3D = part.frame if part.shut else part.swing*part.frame
-			bounds.append(pose*leaf_bounds())
+			bounds.append(pose*leaf_bounds(part))
 		else:
 			var pose: Transform3D = part.down if part.shut else part.up
-			bounds.append(pose*brushes.meshes.hatch.get_aabb())
+			bounds.append(pose*brushes.prototypes.bounds("hatch"))
 	elif details[at][2]&16:
 		bounds.append(AABB(p-Vector3(.5,.04,.5),Vector3(1,.08 if kind=="building_hatch" else .72,1)))
 	var nearest := INF
@@ -503,7 +609,7 @@ func add_gate_occluders(page: Vector3i, node: Node3D) -> void:
 		var screen := OccluderInstance3D.new()
 		var panel := QuadOccluder3D.new()
 		if part.kind=="door":
-			var leaf := leaf_bounds()
+			var leaf := leaf_bounds(part)
 			if not leaf.has_surface():
 				screen.free()
 				continue
@@ -522,33 +628,24 @@ func index_structures() -> void:
 	var previous := details
 	details = {}
 	building_materials.clear()
-	anchors.clear()
-	scores.clear()
-	drives.clear()
 	for at in previous:
 		objects.erase(at)
-	for id in structures:
-		var data: PackedByteArray = object_rows[id]
-		var kind: String = structures[id]
-		if kind in ["building_civzone","building_stockpile"]:
-			continue
-		var at := Vector3i(data.decode_s16(4),data.decode_s16(6),data.decode_s16(8))
-		var span := Vector2i(data.decode_s16(10)-at.x+1,data.decode_s16(12)-at.y+1)
-		var stage := data.decode_s16(16)
-		var sub: int = gates.get(id,data.decode_s16(18))
-		var material: Dictionary = terrain.materials.entries.get(data.decode_u16(data.size()-2),{})
-		fixtures.index_drive(drives,kind,at,span)
-		var weight := 3 if kind in ["building_workshop","building_table"] else 1
-		var pos := Vector3(at.x+span.x*.5,at.z,at.y+span.y*.5)
-		anchors[at.z] = anchors.get(at.z,Vector3.ZERO)+pos*weight
-		scores[at.z] = scores.get(at.z,0)+weight
-		for y in span.y:
-			for x in span.x:
-				var p := at+Vector3i(x,y,0)
-				objects[p] = kind
-				details[p] = [id,stage,sub]
-				if material:
-					building_materials[p] = material.label
+	if not pending_index.is_empty():
+		domains = pending_index.domains
+		owner_index = pending_index.references
+		drives = pending_index.drives
+		home = pending_index.home
+		for at in pending_index.cells:
+			var info: Array = pending_index.cells[at]
+			var id: int = info[0]
+			objects[at] = structures[id]
+			details[at] = [id,info[1],gates.get(id,info[2])]
+			var material: Dictionary = terrain.materials.entries.get(info[3],{})
+			if material:
+				building_materials[at] = material.label
+			if objects[at] in Fixtures.GLASS:
+				terrain.rooms.fixture_changed(at,self)
+	terrain.venues.replace(objects,details,terrain)
 	var changed := {}
 	for p in previous:
 		if previous[p]!=details.get(p):
@@ -565,12 +662,6 @@ func index_structures() -> void:
 				assembled.erase(details[q][0])
 			if pages.has(page):
 				mark(page)
-	home = Vector3.ZERO
-	var best := 0
-	for z in scores:
-		if scores[z]>best:
-			home = anchors[z]/scores[z]
-			best = scores[z]
 	indexed = true
 	geometry_revision += 1
 
@@ -583,25 +674,28 @@ func rebuild_objects() -> void:
 	building_count = structures.size()
 	item_count = maxi(0,object_rows.size()-building_count-products.mounted.size())
 	for page: Vector3i in updated:
-		if not pages.has(page) or urgent.has(page):
+		cancel_page(page)
+		if not pages.has(page):
 			queued.erase(page)
-			build_page(page)
-		else:
-			if not queued.has(page):
-				queued[page] = true
-				reschedule = true
+			withdraw_page(page)
+			continue
+		if urgent.has(page):
+			# Remove stale render, collision, selection and projection ownership
+			# now. The new instances are scheduled outside the batch callback.
+			withdraw_page(page)
+		queued[page] = true
+		reschedule = true
 	updated.clear()
 	urgent.clear()
 	update_indices()
 
 
 func update_indices() -> void:
-	emitters.clear()
-	for values in emitter_pages.values():
-		emitters.append_array(values)
 	var used := {}
 	for keys in page_statues.values():
 		used.merge(keys)
+	for draft in staged.values():
+		used.merge(draft.used)
 	discard_unused_statues(used)
 
 
@@ -626,13 +720,11 @@ func publish_pages(focus: Vector3, deadline: int, capacity: int) -> int:
 		var page: Vector3i = schedule.pop_back()
 		if not queued.has(page):
 			continue
-		var amount := clampi(pages.get(page,{}).size()*768,1024,256*1024)
 		var primary: bool = page_distance(page)<16. or terrain.landing_pages.has(Vector3i(page.x>>1,page.y>>1,page.z))
-		if not terrain.budget.reserve(amount,amount if not stationary.has(page) else 0,0 if primary else 1,primary):
+		if not build_page(page,primary,deadline):
 			schedule.append(page)
 			break
 		queued.erase(page)
-		build_page(page)
 		count += 1
 		if Time.get_ticks_usec()>=deadline:
 			break
@@ -641,106 +733,211 @@ func publish_pages(focus: Vector3, deadline: int, capacity: int) -> int:
 	return count
 
 
-func build_page(page: Vector3i) -> void:
-	# Item and material updates also rebuild this batch. Only a change to
-	# fitted bounds invalidates the surrounding masonry and room lighting.
-	var prior_bounds: Array = obstacles.get(page,[])
+func occupancy(page: Vector3i) -> void:
+	obstacles_changed[page] = true
+	var bytes := PackedInt32Array([page.x,page.y,page.z]).to_byte_array()
+	var values := PackedVector3Array()
+	for bounds: AABB in obstacles.get(page,[]):
+		values.append(bounds.position)
+		values.append(bounds.end)
+	bytes.append_array(values.to_byte_array())
+	preload("res://scripts/scene_compiler.gd").submit(&"occupy",bytes)
+
+
+func place_contacts(owner: Vector3i, boxes: Array) -> void:
+	var affected := {}
+	for cell in contacts.get(owner,{}):
+		contact_index[cell].erase(owner)
+		affected[cell] = true
+	contacts.erase(owner)
+	for bounds: AABB in boxes:
+		for y in range(floori(bounds.position.z)>>3,(floori(bounds.end.z)>>3)+1):
+			for x in range(floori(bounds.position.x)>>3,(floori(bounds.end.x)>>3)+1):
+				var cell := Vector3i(x,y,owner.z)
+				affected[cell] = true
+				contacts.get_or_add(owner,{})[cell] = true
+				contact_index.get_or_add(cell,{}).get_or_add(owner,[]).append(bounds)
+	for cell: Vector3i in affected:
+		var pending := []
+		for group in contact_index[cell].values():
+			pending.append_array(group)
+		if pending==obstacles.get(cell,[]):
+			continue
+		if pending.is_empty():
+			obstacles.erase(cell)
+			contact_index.erase(cell)
+		else:
+			obstacles[cell] = pending
+		occupancy(cell)
+		if cell!=owner and pages.has(cell):
+			enqueue_page(cell)
+
+
+func select_bounds(cell: Vector3i, origin: Vector3, ray: Vector3, result: Dictionary) -> void:
+	for page in owners(cell):
+		if not selection_boxes.has(page) or not stationary.has(page) or not stationary[page].visible:
+			continue
+		for layer: Array in selection_boxes[page]:
+			if not layer[0].is_visible_in_tree():
+				continue
+			for host in layer[1]:
+				if joints.has(host) or not object_rows.has(host):
+					continue
+				for box: AABB in layer[1][host]:
+					var point = box.intersects_ray(origin,ray)
+					if point==null:
+						continue
+					var gap := origin.distance_squared_to(point)
+					if gap>=result.distance:
+						continue
+					var row: PackedByteArray = object_rows[host]
+					var at := Vector3i(clampi(floori(point.x),row.decode_s16(4),row.decode_s16(10)),
+						clampi(floori(point.z),row.decode_s16(6),row.decode_s16(12)),row.decode_s16(8))
+					if not terrain.known(at):
+						continue
+					result.distance = gap
+					result.host = host
+					result.cell = at
+
+
+func enqueue_page(page: Vector3i) -> void:
+	cancel_page(page)
+	queued[page] = true
+	reschedule = true
+
+
+func cancel_page(page: Vector3i) -> void:
+	if staged.has(page):
+		for batch: Batch in staged[page].batches:
+			batch.abort_upload()
+		staged.erase(page)
+
+
+func clear_page(page: Vector3i) -> void:
+	resting.erase(page)
+	selection_boxes.erase(page)
 	for id in page_joints.get(page,[]):
+		if not joints.has(id) or joints[id].page!=page:
+			continue
 		if joints[id].has("occluder"):
 			Batch.retire(joints[id].occluder)
 		joints.erase(id)
 	page_joints.erase(page)
-	var handles := {}
 	for at in contents.get(page,[]):
 		if not details.has(at):
 			objects.erase(at)
+		mounted_at.erase(at)
 		item_counts.erase(at)
 		item_materials.erase(at)
 		statues.erase(at)
 		piles.erase(at)
 	contents.erase(page)
-	obstacles.erase(page)
-	emitter_pages.erase(page)
 	page_statues.erase(page)
-	var prior: Node3D = stationary.get(page)
-	var old_base: Node3D = loose.get(page)
-	var old_outer: Node3D = expanded.get(page)
 	loose.erase(page)
 	expanded.erase(page)
-	if not pages.has(page):
-		if not prior_bounds.is_empty():
-			obstacles_changed[page] = true
-		Batch.retire(prior)
-		stationary.erase(page)
-		return
-	var structure := Batch.new(brushes)
-	var base := Batch.new(brushes)
-	var outer := Batch.new(brushes)
-	var locations := {}
-	var used := {}
-	var mounts := {}
+
+
+func withdraw_page(page: Vector3i) -> void:
+	clear_page(page)
+	place_contacts(page,[])
+	geometry_revision += 1
+	Batch.retire(stationary.get(page))
+	stationary.erase(page)
+
+
+func begin_page(page: Vector3i) -> Dictionary:
+	var draft := {"items":{},"mounted_at":{},"item_counts":{},"item_materials":{},"statues":{},"piles":{},
+		"handles":{},"joints":{}}
+	draft.batches = [Batch.new(brushes),Batch.new(brushes),Batch.new(brushes)]
+	draft.footprints = []
+	draft.locations = {}
+	draft.used = {}
+	draft.mounts = {}
+	draft.supports = {}
+	draft.surfaces = {}
+	draft.cursor = 0
 	var keys: Array = pages[page].keys()
 	keys.sort()
+	var structures := []
+	var mounted := []
+	var primary := []
+	var extra := []
 	var groups := {}
-	var display := {}
-	for key in keys:
-		if key>=0 or products.mounted.has(key):
-			continue
-		var data: PackedByteArray = object_rows[key]
-		var cell := Vector2i(data.decode_s16(4),data.decode_s16(6))
-		var group := Vector2i(hash(data.slice(21,21+data[20])),data.decode_u16(data.size()-2))
-		var types: Dictionary = groups.get_or_add(cell,{})
-		types.get_or_add(group,[]).append(key)
-	for types: Dictionary in groups.values():
-		var representatives := []
-		var extra := []
-		for members: Array in types.values():
-			representatives.append(members[0])
-			extra.append_array(members.slice(1,MAX_VISIBLE_ITEMS_PER_TILE))
-		representatives.append_array(extra)
-		if selected_item in representatives:
-			representatives.erase(selected_item)
-			representatives.push_front(selected_item)
-		elif selected_item<0 and pages[page].has(selected_item):
-			for members: Array in types.values():
-				if selected_item in members:
-					representatives.push_front(selected_item)
-					break
-		for i in mini(MAX_VISIBLE_ITEMS_PER_TILE,representatives.size()):
-			display[representatives[i]] = i
-	for key in keys:
+	for key: int in keys:
+		if key>=0:
+			structures.append(key)
+		elif products.mounted.has(key):
+			mounted.append(key)
+		elif key!=selected_item:
+			var data: PackedByteArray = object_rows[key]
+			var cell := Vector2i(data.decode_s16(4),data.decode_s16(6))
+			var group := [cell,data.slice(21,21+data[20]).get_string_from_ascii(),data.decode_u16(data.size()-2)]
+			if groups.has(group):
+				extra.append(key)
+			else:
+				primary.append(key)
+				groups[group] = true
+	if selected_item<0 and pages[page].has(selected_item) and not products.mounted.has(selected_item):
+		primary.push_front(selected_item)
+	draft.order = structures+mounted+primary+extra
+	draft.extents = {}
+	draft.exclusions = []
+	draft.floor_ready = false
+	return draft
+
+
+func assemble_page(page: Vector3i, draft: Dictionary, deadline: int) -> bool:
+	var structure: Batch = draft.batches[0]
+	var base: Batch = draft.batches[1]
+	var outer: Batch = draft.batches[2]
+	var footprints: Array = draft.footprints
+	var locations: Dictionary = draft.locations
+	var mounts: Dictionary = draft.mounts
+	var supports: Dictionary = draft.supports
+	var surfaces: Dictionary = draft.surfaces
+	var used: Dictionary = draft.used
+	var started: int = draft.cursor
+	while draft.cursor<draft.order.size():
+		if draft.cursor>started and (draft.cursor-started>=32 or Time.get_ticks_usec()>=deadline):
+			return false
+		var key: int = draft.order[draft.cursor]
+		draft.cursor += 1
 		var row: PackedByteArray = object_rows[key]
 		var id := row.decode_s32(0)
 		var at := Vector3i(row.decode_s16(4),row.decode_s16(6),page.z)
 		var span := Vector2(row.decode_s16(10)-at.x+1,row.decode_s16(12)-at.y+1)
 		var kind := row.slice(21,21+row[20]).get_string_from_ascii()
-		if kind in ["building_civzone","building_stockpile"] or not terrain.known(at):
+		if kind in ["building_civzone","building_stockpile"] or not revealed(at,span):
 			continue
 		var stage := row.decode_s16(16)
-		var sub: int = gates.get(id,row.decode_s16(18)) if key>=0 else row.decode_s16(18)
+		var sub: int = gates.get(id,0 if kind=="building_bridge" else row.decode_s16(18)) if key>=0 else row.decode_s16(18)
+		if key>=0 and stage>0 and ((kind in Fixture.SLIDING and not sub&1) or (kind=="building_bridge" and sub&1 and sub>>8==0)):
+			continue
 		var parts: Array = products.parts.get(key,[])
 		var finish := resolve_parts(row,parts,kind)
 		var raw: Dictionary = terrain.materials.entries.get(finish.host,{})
-		var slot_index: int = display.get(key,MAX_VISIBLE_ITEMS_PER_TILE)
 		locations[at] = true
 		var reusable: bool = key>=0 and kind not in ["building_door","building_hatch","building_statue","building_gear_assembly",
 			"building_axle_horizontal","building_axle_vertical","building_windmill","building_workshop","building_furnace"]
 		if reusable and assembled.has(key):
 			var host: Array = assembled[key]
 			structure.append_host(host[0],key)
+			structure.bearings.merge(host[0].bearings,true)
 			if not host[1].is_empty():
-				obstacles.get_or_add(page,[]).append_array(host[1])
+				footprints.append_array(host[1])
 			continue
-		var b := structure if key>=0 or products.mounted.has(key) else (base if slot_index<2 else outer)
+		var b := structure if key>=0 or products.mounted.has(key) else base
 		if reusable:
 			b = Batch.new(brushes)
-		else:
-			b.host_key = key
+		b.host_key = key
+		b.suite = terrain.venues.suite(at) if key>=0 else null
 		var pos := Vector3(at.x+span.x*.5,at.z,at.y+span.y*.5)
 		b.offset = pos
 		b.factor = .59 if stage<=0 else 1.0
 		b.use_material(raw)
 		b.craftsmanship = finish.craft
+		b.occupied = products.uses.has(key) and not products.uses[key].users.is_empty()
+		b.motif = hash(parts)
 		b.textile = finish.textile
 		b.textile_craft = finish.textile_craft
 		b.textile_dye = finish.dye
@@ -749,69 +946,146 @@ func build_page(page: Vector3i) -> void:
 			var parent: int = products.mounted[key]
 			var slot: int = mounts.get(parent,0)
 			mounts[parent] = slot+1
-			mount_item(b,kind.trim_prefix("item_"),parent,slot,at)
+			draft.mounted_at.get_or_add(at,[]).append(key)
+			mount_item(b,kind.trim_prefix("item_"),parent,slot,at,supports)
 			continue
-		var count: int = item_counts.get(at,0)
+		var count: int = draft.item_counts.get(at,0)
 		var sculpture := ""
-		if kind=="building_statue" or (kind=="item_statue" and slot_index<MAX_VISIBLE_ITEMS_PER_TILE):
+		if kind in ["building_statue","item_statue"]:
 			var design := catalog.statue(key)
-			if key>=0 or not statues.has(at):
-				statues[at] = design
-			sculpture = fixtures.mesh_key("statue",brushes.meshes,design)
+			if key>=0 or not draft.statues.has(at):
+				draft.statues[at] = design
+			sculpture = fixtures.mesh_key("statue",brushes.prototypes.directory,design)
 			used[sculpture] = true
+			if not brushes.prototypes.directory.has(sculpture):
+				fixtures.request_statue(sculpture,design,page,self)
+				if key<0:
+					draft.piles.get_or_add(at,[]).append(key)
+					draft.item_counts[at] = count+1
+				continue
 		if key<0:
-			piles.get_or_add(at,[]).append(key)
-			item_counts[at] = count+1
+			draft.piles.get_or_add(at,[]).append(key)
+			draft.item_counts[at] = count+1
 			if not details.has(at) and not count:
-				objects[at] = kind
+				draft.items[at] = kind
 			if raw:
-				var labels: Array = item_materials.get_or_add(at,[])
+				var labels: Array = draft.item_materials.get_or_add(at,[])
 				if raw.label not in labels:
 					labels.append(raw.label)
 			if raw and kind in ["item_boulder","item_rock"]:
 				b.layers = raw.natural
-			item(b,kind.trim_prefix("item_"),slot_index,id,sculpture)
+			if not draft.floor_ready:
+				draft.exclusions.append_array(footprints)
+				var neighbors: Dictionary = contact_index.get(page,{})
+				for owner in neighbors:
+					if owner!=page:
+						draft.exclusions.append_array(neighbors[owner])
+				for fixture in supports.values():
+					for placed in fixture.occupied:
+						draft.exclusions.append(AABB(fixture.origin+placed[0].position,placed[0].size))
+				draft.floor_ready = true
+			if not surfaces.has(at):
+				surfaces[at] = Stockpile.new()
+				surfaces[at].bind(terrain,at,at,pos,[],draft.exclusions)
+			item(base,outer,kind.trim_prefix("item_"),surfaces[at],id,sculpture,draft.extents)
 			continue
 		kind = kind.trim_prefix("building_")
 		var fitted_boxes := []
 		if stage>0 and kind not in ["hatch","bridge","grate_floor","bars_floor","tradedepot","windmill"]:
-			b.obstacles = fitted_boxes if reusable else obstacles.get_or_add(page,[])
-		if stage>0 and (kind=="furnace" or (kind=="workshop" and sub in [5,6,19])):
-			emitter_pages.get_or_add(page,[]).append(pos+Vector3(0,.45,-.30 if kind=="workshop" else 0))
+			b.obstacles = fitted_boxes if reusable else footprints
 		if kind in ["gear_assembly","axle_vertical","windmill"]:
-			var hub := fixtures.mill_hub(at,Vector2i(span)) if kind=="windmill" else at
+			var hub := Buildings.mill_hub(at,Vector2i(span)) if kind=="windmill" else at
 			fixtures.vertical_fittings(b,hub,drives,[])
 		if sculpture:
-			b.put(sculpture,Vector3.ZERO,fixtures.model_scale(brushes.meshes[sculpture]),1,0,1,0,facing(at,0))
+			b.put(sculpture,Vector3.ZERO,fixtures.model_scale(sculpture,brushes.prototypes.bounds(sculpture)),1,0,1,0,facing(at,0))
 		else:
-			building(b,kind,span,row.decode_s16(14),sub,at,drives)
+			building(b,kind,span,row.decode_s16(14),sub,at)
 		var joint := {}
 		if kind in ["door","hatch"]:
-			joint = bind_joint(b,handles,page,id,kind,bool(sub&16))
+			joint = bind_joint(b,draft.handles,page,kind,bool(sub&16))
+			draft.joints[id] = joint
 		if not parts.is_empty():
 			b.obstacles = null
-			decorate(b,kind,at,parts,joint)
+			decorate(b,kind,at,parts,joint,span)
 		if reusable:
 			assembled[key] = [b,fitted_boxes]
 			structure.append_host(b,key)
+			structure.bearings.merge(b.bearings,true)
 			if not fitted_boxes.is_empty():
-				obstacles.get_or_add(page,[]).append_array(fitted_boxes)
-	contents[page] = locations.keys()
-	if prior_bounds!=obstacles.get(page,[]):
-		obstacles_changed[page] = true
-	if not used.is_empty():
-		page_statues[page] = used
-	if structure.buffers.is_empty() and base.buffers.is_empty() and outer.buffers.is_empty():
+				footprints.append_array(fitted_boxes)
+	draft.locations = locations.keys()
+	draft.footprints = footprints
+	draft.used = used
+	draft.batches = [structure,base,outer]
+	var cost := Vector2i.ZERO
+	if not structure.buffers.is_empty() or not base.buffers.is_empty() or not outer.buffers.is_empty():
+		cost += structure.plan_upload(stationary.get(page),true)
+		if not base.buffers.is_empty() or not outer.buffers.is_empty():
+			cost += base.plan_upload(loose.get(page),false)
+			if not outer.buffers.is_empty():
+				cost += outer.plan_upload(expanded.get(page),false)
+	draft.cost = cost
+	draft.split = cost.x>256*1024
+	return true
+
+
+func build_page(page: Vector3i, primary: bool, deadline := 0) -> bool:
+	if not staged.has(page):
+		staged[page] = begin_page(page)
+	var draft: Dictionary = staged[page]
+	if not draft.has("cost") and not assemble_page(page,draft,deadline):
+		return false
+	if deadline>0 and Time.get_ticks_usec()>=deadline:
+		return false
+	if draft.split:
+		if deadline==0:
+			return false
+		draft.cost = Vector2i.ZERO
+		for batch: Batch in draft.batches:
+			if not batch.stage_ranges(terrain.budget,0 if primary else 2,primary,deadline):
+				return false
+			draft.cost += batch.cost
+	if not terrain.budget.reserve(draft.cost.x,draft.cost.y,0 if primary else 2,primary):
+		return false
+	staged.erase(page)
+	var prior: Node3D = stationary.get(page)
+	var old_base: Node3D = loose.get(page)
+	var old_outer: Node3D = expanded.get(page)
+	clear_page(page)
+	contents[page] = draft.locations
+	place_contacts(page,draft.footprints)
+	objects.merge(draft.items,true)
+	mounted_at.merge(draft.mounted_at,true)
+	item_counts.merge(draft.item_counts,true)
+	item_materials.merge(draft.item_materials,true)
+	statues.merge(draft.statues,true)
+	piles.merge(draft.piles,true)
+	if not draft.used.is_empty():
+		page_statues[page] = draft.used
+	var structure: Batch = draft.batches[0]
+	var base: Batch = draft.batches[1]
+	var outer: Batch = draft.batches[2]
+	geometry_revision += 1
+	if not structure.target:
 		Batch.retire(prior)
 		stationary.erase(page)
-		return
+		return true
+	var handles: Dictionary = draft.handles
+	joints.merge(draft.joints,true)
+	page_joints[page] = draft.joints.keys()
+	for host in structure.bearings:
+		if structures.get(host) not in ["building_bed","building_chair"]:
+			continue
+		for user in products.uses.get(host,{}).get("users",[]):
+			resting.get_or_add(page,{})[user] = [host,structure.bearings[host][1],structures[host]=="building_bed"]
 	var node := structure.make(prior,handles)
 	node.set_meta(&"joint_revision",int(node.get_meta(&"joint_revision",0))+1)
 	var payload: Array = node.get_meta(&"ray_batches")
 	add_gate_occluders(page,node)
 	for id in page_joints.get(page,[]):
-		if not joints[id].shut:
-			move_joint(joints[id],false)
+		var shut: bool = bool(gates[id]&16) if gates.has(id) else joints[id].shut
+		if not shut or shut!=joints[id].shut:
+			move_joint(joints[id],shut)
 	if not base.buffers.is_empty() or not outer.buffers.is_empty():
 		loose[page] = base.make(old_base)
 		payload.append_array(loose[page].get_meta(&"ray_batches"))
@@ -830,8 +1104,14 @@ func build_page(page: Vector3i) -> void:
 		Batch.retire(old_base)
 	if not prior:
 		root.add_child(node)
-	node.visible = page.z>=low and page.z<=high and terrain.rooms.portals.admits(page)
+	node.visible = page_visible(page)
 	stationary[page] = node
+	selection_boxes[page] = [[node,structure.selection]]
+	if loose.has(page):
+		selection_boxes[page].append([loose[page],base.selection])
+	if expanded.has(page):
+		selection_boxes[page].append([expanded[page],outer.selection])
+	return true
 
 
 # Resolve by use, independently of the order of installed components.
@@ -881,36 +1161,60 @@ func resolve_parts(row: PackedByteArray, parts: Array, kind: String) -> Dictiona
 	return result
 
 
-func mount_item(b, kind: String, parent: int, slot: int, at: Vector3i) -> void:
-	var host: String = structures.get(parent,"")
+func mount_item(b, kind: String, parent: int, _slot: int, at: Vector3i, supports: Dictionary) -> void:
+	var span := Vector2.ONE
 	if object_rows.has(parent):
 		var row: PackedByteArray = object_rows[parent]
 		at = Vector3i(row.decode_s16(4),row.decode_s16(6),row.decode_s16(8))
-		b.offset = Vector3((at.x+row.decode_s16(10)+1)*.5,at.z,(at.y+row.decode_s16(12)+1)*.5)
-	var key: String = GOODS.get(kind,kind)
-	if not brushes.meshes.has(key):
-		if not GOODS.has(kind):
+		span = Vector2(row.decode_s16(10)-at.x+1,row.decode_s16(12)-at.y+1)
+		if not revealed(at,span):
 			return
-		key = fixtures.mesh_key(key,brushes.meshes)
-	if host=="building_bookcase" and slot<24:
-		var turn := facing(at,0)
-		var p := Vector3((slot%8-3.5)*.055,.10+(slot/8)*.161,.02)
-		b.prop(key,p.rotated(Vector3.UP,turn*PI/2),Vector3(.052,.13,.14),turn)
-	elif slot<4 and host in ["building_table","building_display_furniture","building_workshop","building_furnace"]:
-		var height := TABLE_TOP if host=="building_table" else (.06 if host=="building_workshop" else .43)
-		var p := Vector3((slot%2-.5)*.21,height,(slot/2-.5)*.16)
-		if host=="building_workshop":
-			p.z += .73
-		elif host=="building_table":
-			p = p.rotated(Vector3.UP,table_axis(at)*PI*.5)
-		b.prop(key,p,Vector3(.19,.19,.15))
+		b.offset = Vector3((at.x+row.decode_s16(10)+1)*.5,at.z,(at.y+row.decode_s16(12)+1)*.5)
+	var key := loose_model(kind,b.finish_id)
+	if key.is_empty():
+		return
+	if not supports.has(parent):
+		var bearing: Array = b.bearings.get(parent,[])
+		if bearing.is_empty() and assembled.has(parent):
+			bearing = assembled[parent][0].bearings.get(parent,[])
+		if bearing.is_empty() or bearing[0].is_empty():
+			return
+		var surface := Stockpile.new()
+		surface.ceiling = MAX_HEIGHT
+		surface.bind(terrain,at,parent,b.offset,bearing)
+		supports[parent] = surface
+	var model: String = b.variant(key) if key in Batch.FAMILIES else key
+	var space: Array = supports[parent].allocate(brushes.prototypes.bounds(model),key,b.host_key)
+	if not space.is_empty():
+		b.prop(key,space[0],space[1],space[2])
 
 
-func decorate(b, kind: String, at: Vector3i, parts: Array, joint: Dictionary) -> void:
+func publish_inlay(packet: Dictionary, key: String) -> void:
+	var waiting: Dictionary = pending_inlays[key]
+	pending_inlays.erase(key)
+	if packet.meshes.is_empty():
+		inlays[key] = false
+		return
+	var mesh: ArrayMesh = packet.meshes.front()
+	for i in mesh.get_surface_count():
+		mesh.surface_set_material(i,fixtures.material)
+	mesh.resource_name = key
+	const Rays = preload("res://scripts/ray_scene.gd")
+	Rays.install_geometry(mesh,packet.geometry.front())
+	brushes.meshes[key] = mesh
+	inlays[key] = true
+	for id in waiting:
+		if not object_rows.has(id):
+			continue
+		assembled.erase(id)
+		enqueue_page(page_for(object_rows[id]))
+
+
+func decorate(b, kind: String, at: Vector3i, parts: Array, joint: Dictionary, span: Vector2) -> void:
 	var panel := Transform3D.IDENTITY
 	var extent := Vector2(.27,.27)
 	if kind=="door":
-		var bounds := leaf_bounds()
+		var bounds := leaf_bounds(joint)
 		if not bounds.has_surface():
 			return
 		var center := bounds.get_center()
@@ -918,18 +1222,24 @@ func decorate(b, kind: String, at: Vector3i, parts: Array, joint: Dictionary) ->
 		panel = b.fitted*Transform3D(Basis.IDENTITY,center)
 		extent = Vector2(bounds.size.x*.78,bounds.size.y*.72)
 	elif kind in ["table","bed","hatch"]:
-		var bounds: AABB = brushes.meshes[kind].get_aabb()
+		var bounds: AABB = brushes.prototypes.bounds(kind if kind=="hatch" else b.variant_key)
 		var base: Transform3D = joint.down if kind=="hatch" else b.fitted
 		if kind=="hatch":
 			base.origin -= b.offset
-		panel = base*Transform3D(Basis(Vector3.RIGHT,-PI*.5),Vector3(bounds.get_center().x,bounds.end.y,bounds.get_center().z))
+		var top := bounds.end.y
+		if kind=="table":
+			var table_anchors: Dictionary = brushes.prototypes.directory[b.variant_key].anchors
+			top = float(table_anchors.support)/3.2
+		panel = base*Transform3D(Basis(Vector3.RIGHT,-PI*.5),Vector3(bounds.get_center().x,top,bounds.get_center().z))
 		extent = Vector2(bounds.size.x*.66,bounds.size.z*.67)
 	elif kind in ["cabinet","box","slab"]:
 		var turn := Basis(Vector3.UP,facing(at,0)*PI*.5)
 		panel = Transform3D(turn,turn*Vector3(0,.31,.20))
 		extent = Vector2(.19,.18)
 	elif kind=="workshop":
-		panel = Transform3D(Basis(Vector3.RIGHT,-PI*.5),Vector3(0,.06,.64))
+		var ledge := Workstations.ledge(span)
+		panel = Transform3D(Basis(Vector3.RIGHT,-PI*.5),Vector3(0,Workstations.LEDGE,ledge.get_center().y))
+		extent = ledge.size*.72
 	else:
 		return
 	for part in parts:
@@ -944,11 +1254,13 @@ func decorate(b, kind: String, at: Vector3i, parts: Array, joint: Dictionary) ->
 				continue
 			var key := "inlay_%d_%d" % [trim.type,hash(design)]
 			if not brushes.meshes.has(key):
-				var mesh := Inlay.new().make_inlay(key,fixtures.material,trim.type,design)
-				if not mesh:
-					continue
-				brushes.meshes[key] = mesh
-				inlays[key] = true
+				if not inlays.has(key):
+					if not pending_inlays.has(key):
+						var cutter := Inlay.new()
+						brushes.resident.jobs.enqueue(key,cutter.carve.bind(trim.type,design),publish_inlay.bind(key))
+						pending_inlays[key] = {}
+					pending_inlays[key][b.host_key] = true
+				continue
 			var size := extent*.22 if trim.type in [4,5] else extent
 			var p := Vector3(0,0,.004+layer*.005)
 			var raw: Dictionary = terrain.materials.entries.get(trim.material,{})
@@ -967,46 +1279,49 @@ func decorate(b, kind: String, at: Vector3i, parts: Array, joint: Dictionary) ->
 			layer += 1
 
 
-func item(b, kind: String, count: int, id: int, sculpture := "") -> void:
-	# All item types on a DF tile share the same display slots, including mixed piles.
-	if count >= MAX_VISIBLE_ITEMS_PER_TILE:
-		return
-	var layer := floori(count / 2.0)
-	var pos := Vector3((count%2-.5)*.46,layer*.19,0)
+func loose_model(kind: String, material: int) -> String:
+	if GOODS.has(kind):
+		return fixtures.mesh_key(GOODS[kind],brushes.prototypes.directory)
 	match kind:
-		"door","bed","chair","table","hatch_cover":
-			b.prop("hatch" if kind=="hatch_cover" else kind,pos,Vector3(.42,.18,.42),id%4)
-		"statue":
-			if sculpture.is_empty():
-				sculpture = fixtures.mesh_key("statue",b.brushes.meshes)
-			b.put(sculpture, pos, Vector3.ONE*.25, 1, 0, 1, 0, id%4)
-		"wood":
-			b.prop("wood",pos,Vector3(.46,.19,.9))
-		"boulder","rock","rough":
-			var loc := Vector3((count%2-.5)*.46, floori(count/4.0)*.33, (floori(count/2.0)%2-.5)*.46)
-			var key := "pebbles" if kind=="rough" else "stone"
-			b.prop(key,loc,Vector3(.46,.33,.46),id%4,6 if key=="stone" and not b.finish_id else 0)
-		"barrel","bin","box","bag","goblet","seeds","cloth","anvil":
-			var key := "crate" if kind in ["bin","box"] else kind
-			if kind=="box" and terrain.materials.entries.get(b.finish_id,{}).get("family",-1) in [4,5]:
-				key = "bag"
-			var small := kind in ["goblet","seeds"]
-			var side := .21 if small else .41
-			pos.z = (floori(count/2.0)%2-.5)*.43
-			pos.y = floori(count/4.0)*.32
-			b.prop(key,pos,Vector3(side,.22 if small else .42,side),id%4)
-		"gem", "smallgem":
-			b.prop("pebbles", pos, Vector3(.19,.15,.21), id % 4)
-		"branch":
-			b.prop("wood", pos, Vector3(.23,.12,.52), id % 4)
-		"backpack", "powder_misc":
-			b.prop("bag", pos, Vector3(.26,.19,.27), id % 4)
-		"pants", "skin_tanned", "gloves":
-			b.prop("cloth", pos, Vector3(.26,.17,.31), id % 4)
-		_:
-			if GOODS.has(kind):
-				var key: String = fixtures.mesh_key(GOODS[kind], brushes.meshes)
-				b.prop(key, pos, Vector3(.32,.18,.32), id % 4)
+		"box":
+			return "bag" if terrain.materials.entries.get(material,{}).get("family",-1) in [4,5] else "building_box"
+		"hatch_cover": return "hatch"
+		"bin": return "crate"
+		"boulder": return "outcrop"
+		"rock": return "pebbles"
+		_: return kind if brushes.prototypes.directory.has(kind) else ""
+
+
+func item(b: Batch, outer: Batch, kind: String, surface: Stockpile, id: int, sculpture: String, extents: Dictionary) -> void:
+	var key := sculpture if kind=="statue" else loose_model(kind,b.finish_id)
+	if key.is_empty():
+		return
+	var name: String = b.variant(key) if key in Batch.FAMILIES else key
+	var slot := surface.allocate(brushes.prototypes.bounds(name),key,id)
+	if slot.is_empty():
+		return
+	# Keep the actual members that extend each silhouette. A support stays
+	# with its load when the interior members disappear in the distance.
+	var group := [surface.origin,key,b.finish_id]
+	var bounds: AABB = surface.occupied.back()[0]
+	var prior: AABB = extents.get(group,bounds)
+	var envelope := prior.merge(bounds)
+	if extents.has(group) and envelope==prior and not surface.bears_load(key):
+		outer.host_key = b.host_key
+		outer.offset = b.offset
+		outer.factor = b.factor
+		outer.finish_id = b.finish_id
+		outer.layers = b.layers
+		outer.craftsmanship = b.craftsmanship
+		outer.motif = b.motif
+		outer.dye = b.dye
+		outer.textile = b.textile
+		outer.textile_craft = b.textile_craft
+		outer.textile_dye = b.textile_dye
+		outer.occupied = b.occupied
+		b = outer
+	extents[group] = envelope
+	b.prop(key,slot[0],slot[1],slot[2],6 if key=="outcrop" and not b.finish_id else 0)
 
 
 func prop(b,key:String,limit:Vector3,turn:=0,center:=Vector3.ZERO,state:=0) -> void:
@@ -1017,19 +1332,21 @@ func prop(b,key:String,limit:Vector3,turn:=0,center:=Vector3.ZERO,state:=0) -> v
 		var raw: Dictionary = terrain.materials.entries.get(b.finish_id,{})
 		if raw.get("family",1)!=1:
 			key += "_carved"
-	b.prop(key,center,limit,turn,6 if key == "stone" and not b.finish_id else state,keep_width)
+	b.prop(key,center,limit,turn,6 if key == "outcrop" and not b.finish_id else state,keep_width)
 
 
-func workshop(b,sub:int,span:Vector2) -> void:
-	b.put("floor",Vector3.ZERO,Vector3(span.x-.04,.06,span.y-.04),M.PAVING,M.BRICK)
-	var station: String = {
-		0:"saw", 5:"forge", 6:"forge", 12:"rack", 15:"distillery",
-		16:"loom", 17:"mill", 19:"oven", 22:"mill"
-	}.get(sub,"bench")
-	if minf(span.x,span.y) < 2:
-		prop(b,station,Vector3(span.x-.08,MAX_HEIGHT,span.y-.08),0,Vector3(0,.06,0))
-		return
-	prop(b,station,Vector3(span.x-.38,MAX_HEIGHT,span.y-.9),0,Vector3(0,.06,-.36))
+func workshop(b, sub: int, span: Vector2, furnace: bool) -> void:
+	var height := .06
+	b.put("floor",Vector3.ZERO,Vector3(span.x-.04,height,span.y-.04),M.PAVING,M.BRICK)
+	var shelf := Workstations.ledge(span)
+	var model := Workstations.model(sub,furnace)
+	if model!="":
+		var back := -.46*span.y
+		var front := shelf.position.y-.04
+		var limit := Vector3(span.x*.9,MAX_HEIGHT-height,front-back)
+		prop(b,model,limit,0,Vector3(0,height,(back+front)*.5))
+	var dims := Vector3(shelf.size.x,Workstations.LEDGE-height,shelf.size.y)
+	b.put_basis("station_ledge",Vector3(0,height,shelf.get_center().y),Basis.from_scale(dims),0,0)
 
 
 func wall_at(x: int, y: int, z: int) -> bool:
@@ -1068,8 +1385,17 @@ func facing(at: Vector3i, preferred: int) -> int:
 	return best
 
 
-func building(b, kind: String, span: Vector2, mat: int, sub: int, at: Vector3i, drives := {}) -> void:
+func building(b, kind: String, span: Vector2, mat: int, sub: int, at: Vector3i) -> void:
 	match kind:
+		"bridge":
+			var size := Vector2i(span)
+			for y in size.y:
+				for x in size.x:
+					var cell := Vector2i(x,y)
+					if not Fixture.occupies("building_bridge",sub,cell,size):
+						continue
+					var pose := Fixture.deck_pose(cell,size,sub)
+					b.put_basis("building_bridge",pose.origin-Vector3(span.x,0,span.y)*.5,pose.basis,int(mat==0),0)
 		"gear_assembly","axle_horizontal":
 			fixtures.place(b,kind,span,mat,0,at,drives)
 		"bed":
@@ -1102,20 +1428,19 @@ func building(b, kind: String, span: Vector2, mat: int, sub: int, at: Vector3i, 
 			prop(b,"chair",Vector3(.22,.42,.22),turn,Vector3.DOWN*FOOT_INSET)
 		"well":
 			prop(b,"well",Vector3(.97,MAX_HEIGHT,.97))
-		"workshop":
-			workshop(b,sub,span)
-		"furnace":
-			prop(b,"kiln",Vector3(span.x,MAX_HEIGHT,span.y))
+		"workshop","furnace":
+			workshop(b,sub,span,kind=="furnace")
 		"tradedepot","wagon":
 			fixtures.place(b,kind,span,mat)
 		"road_paved","road_dirt":
 			b.put("floor",Vector3.ZERO,Vector3(span.x,.05,span.y),M.PAVING if kind=="road_paved" else M.DIRT)
-		"window_glass","window_gemstone":
-			var turn := int(wall_at(at.x, at.y-1, at.z) and wall_at(at.x, at.y+1, at.z))
-			b.put("window",Vector3.ZERO,Vector3(1,MAX_HEIGHT,.3),M.CASTLE,M.MASONRY,1,0,turn)
+		_ when "building_"+kind in Fixtures.GLASS:
+			var turn := int(Fixtures.across(terrain,at))
+			var panel := Fixtures.panel("building_"+kind)
+			b.put(Fixtures.PANELS[panel],Vector3.ZERO,Vector3(1,MAX_HEIGHT,Fixtures.FRAME_DEPTH),M.CASTLE,M.MASONRY,1,0,turn)
 			b.obstacles = null
 			b.dye = -1
-			b.put("glazing",Vector3.UP*(MAX_HEIGHT*.5),Vector3(1,MAX_HEIGHT,1),0,0,1,int(kind=="window_gemstone"),turn)
+			b.put("glazing",Vector3.UP*(MAX_HEIGHT*.5),Vector3(1,MAX_HEIGHT,1),0,0,1,int(panel==6),turn)
 		"box","cabinet","bookcase","nest_box","slab","statue","archerytarget","weaponrack":
 			fixtures.place(b,kind,span,mat,facing(at,2 if kind=="nest_box" else 0))
 		_:

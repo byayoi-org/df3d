@@ -26,6 +26,9 @@ var offline := "正在连接矮人要塞"
 var startup_hint := ""
 var builder := Thread.new()
 var ready_assets := false
+var acquiring := false
+const Startup = preload("res://scripts/startup.gd")
+var startup := Startup.new()
 var pid := 0
 var region := ""
 var paused := false
@@ -64,11 +67,24 @@ var interior: InteriorLight
 var probes = preload("res://scripts/probes.gd").new()
 var immersion := true
 var lamp_timer := 0.0
+var ranked_sources := -1
+var ranking_key := []
+var ranking_settled := false
 var lamp_limit:=int(Lighting.option("lamp-budget","-1"))
+const LampTable = preload("res://scripts/lamp_table.gd")
+var lamp_table := LampTable.new()
 var pool := {}
+var explicit_shares := {}
+var explicit_targets := {}
+var transitioning := false
 var fire_sources := {}
+var fire_meshes := {}
+var fire_revision := 0
+var heat := Vector4.ZERO
 var contenders := {}
 var shadow_contenders := {}
+var served := {}
+var lamp_paths := {}
 var shadow_lamps := []
 var shadow_targets := []
 var shadow_weights := {}
@@ -78,6 +94,8 @@ var inspect_room := "--view-light" in OS.get_cmdline_user_args()
 var multiscale := true
 var ambience := true
 var tracked := {}
+var track_destination: Variant
+var track_frame := false
 var selection_index := 0
 var frozen := false
 var render_notice := ""
@@ -86,11 +104,32 @@ var render_until := 0
 
 func needs_build() -> bool:
 	var library := "res://.local/bin/heap.dll" if OS.get_name() == "Windows" else "res://.local/bin/heap.so"
-	for path in [frame_budget.EXTENSION, library, stream.reader_path]:
+	var interface_header := "res://.local/bin/gdextension_interface.h"
+	for path in [frame_budget.EXTENSION, library, stream.reader_path, interface_header]:
 		if not FileAccess.file_exists(path):
 			return true
-	var compiled := mini(FileAccess.get_modified_time(brushes.MANIFEST), FileAccess.get_modified_time(brushes.assets.PATH))
-	for input in ["res://tools/fortress_assets.py","res://.local/library.json","res://.local/assets.bin"]:
+	# F5 must rebuild the writers of scene packets before loading the extension.
+	var extension_time := FileAccess.get_modified_time(library)
+	var reader_time := FileAccess.get_modified_time(stream.reader_path)
+	if FileAccess.get_modified_time("res://native/heap.cpp") > extension_time or FileAccess.get_modified_time(interface_header) > extension_time:
+		return true
+	if FileAccess.get_modified_time("res://native/reader.cpp") > reader_time:
+		return true
+	if FileAccess.get_modified_time("res://native/heap.gdextension.in") > FileAccess.get_modified_time(frame_budget.EXTENSION):
+		return true
+	var oldest_binary := mini(extension_time,reader_time)
+	for file in DirAccess.get_files_at("res://native"):
+		if file.get_extension() in ["hpp","inc"] and FileAccess.get_modified_time("res://native/"+file) > oldest_binary:
+			return true
+	var compiled := FileAccess.get_modified_time(brushes.MANIFEST)
+	var sources := ["res://scripts/startup.gd","res://tools/fortress_programs.gd","res://tools/surface_bake.py","res://scripts/fixture_catalog.gd","res://tools/fortress_assets.py","res://tools/fortress_sculpt.py","res://tools/prototype_source.gd","res://scripts/objects.gd","res://scripts/batch.gd","res://.local/library.json","res://.local/assets.bin"]
+	for file in DirAccess.get_files_at("res://scripts/buildings"):
+		if file.ends_with(".gd"):
+			sources.append("res://scripts/buildings/"+file)
+	for file in DirAccess.get_files_at("res://shaders"):
+		if file.get_extension() in ["glsl","glslinc","gdshader","gdshaderinc"]:
+			sources.append("res://shaders/"+file)
+	for input in sources:
 		if compiled < FileAccess.get_modified_time(input):
 			return true
 	return false
@@ -117,6 +156,7 @@ func _ready() -> void:
 	add_child(terrain.root)
 	add_child(entities.root)
 	add_child(air)
+	startup.baseline()
 	create_world()
 	create_camera()
 	var overlay := CanvasLayer.new()
@@ -149,19 +189,38 @@ func _ready() -> void:
 		offline = "要塞材质文件缺失或损坏"
 		return
 	frame_budget.configure(get_viewport(),Lighting.option("scale","").is_empty())
-	if not brushes.load_local(entities.fixtures, manifest):
-		offline = "无法加载要塞体素或材质贴图"
-		startup_hint = "请查看 Godot 输出中的图形设备错误"
+	startup.begin(self,manifest.pipelines)
+	offline = "正在载入要塞目录与开口"
+	brushes.assets.transfer.begin(get_tree(),frame_budget)
+	if not await brushes.load_header(manifest) or not terrain.surface.configure(brushes):
+		startup.failure = "地格目录、位移或开口数据载入失败"
+		return
+	# setup owns the decoder. Start reading immediately after its only call.
+	for i in brushes.tiles.size():
+		if brushes.tiles[i][1] in ["MAGMA","FIRE","CAMPFIRE"]:
+			stream.luminous[i] = true
+	stream.offline.connect(disconnect_game)
+	acquiring = true
+	offline = "正在连接矮人要塞"
+	stream.poll(false)
+	brushes.prepare_models(entities.fixtures,manifest)
+	if not await brushes.assets.initialize(manifest,brushes.shader,entities.fixtures.material,brushes.resident.trim_material):
+		startup.failure = "要塞材质尾链或纹理数组创建失败"
 		return
 	frame_budget.reserve_materials(brushes.assets.memory)
+	while not brushes.prototypes.ready:
+		if brushes.prototypes.failure:
+			startup.failure = "原型读取失败  "+brushes.prototypes.failure
+			return
+		await get_tree().process_frame
 	terrain.budget = frame_budget
 	if lighting.optics:
 		terrain.compaction = lighting.optics.scatter
-	if not terrain.initialize(brushes, entities.fixtures):
+	if not terrain.initialize(brushes):
 		offline = "场景编译扩展加载失败"
 		return
-	ready_assets = true
-	offline = "正在连接矮人要塞"
+	frame_budget.update_memory(terrain)
+	startup.instantiate(self)
 	var shaders: Array = [brushes.shader,terrain.surface.material,terrain.unexplored.material]
 	shaders.append(terrain.vegetation.material)
 	shaders.append(terrain.water.water)
@@ -175,15 +234,16 @@ func _ready() -> void:
 	probes.initialize(self,shaders)
 	interior = InteriorLight.new()
 	terrain.uploaded.connect(section_uploaded)
+	terrain.coverage_changed.connect(entities.coverage_changed)
 	terrain.object_surface_changed.connect(entities.terrain_changed.unbind(1))
 	terrain.object_surface_changed.connect(geometry_changed)
 	entities.brushes = brushes
 	entities.terrain = terrain
 	terrain.fittings = entities.obstacles
-	brushes.bevels.update(camera,brushes.shader)
+	brushes.bevels.update(camera,brushes.shader,frame_budget.reference_height,selected)
 	stream.committed.connect(commit_batch)
 	stream.message.connect(packet)
-	stream.offline.connect(disconnect_game)
+	ready_assets = true
 
 
 func toggle_rendering(index: int) -> void:
@@ -228,6 +288,7 @@ func create_world() -> void:
 	world.environment = env
 	add_child(world)
 	add_child(sun)
+	lighting.pipeline_status = startup.created
 	lighting.configure(get_viewport(),camera,sun,env)
 	air.exposure = env.tonemap_exposure
 	air.enabled = lighting.high and "--no-fog" not in OS.get_cmdline_user_args()
@@ -280,6 +341,9 @@ func disconnect_game(reason: String) -> void:
 
 
 func clear_map() -> void:
+	startup.new_session()
+	release_tracking()
+	frame_budget.loading = true
 	cancel_landing()
 	if tour:
 		leave_tour(false)
@@ -291,10 +355,25 @@ func clear_map() -> void:
 		lighting.rays.clear_scene(self)
 	tracked.clear()
 	terrain.clear()
-	pool.clear()
+	brushes.assets.clear_scene()
+	lamp_table = LampTable.new()
+	ranking_settled = false
+	ranked_sources = -1
+	ranking_key = []
+	pool = {}
+	explicit_shares.clear()
+	explicit_targets.clear()
+	transitioning = false
 	fire_sources.clear()
+	for group: Node3D in fire_meshes.values():
+		group.visible = false
+		group.queue_free()
+	fire_meshes.clear()
+	fire_revision += 1
 	contenders.clear()
 	shadow_contenders.clear()
+	served.clear()
+	lamp_paths.clear()
 	shadow_lamps.clear()
 	shadow_targets.clear()
 	shadow_weights.clear()
@@ -310,9 +389,10 @@ func clear_map() -> void:
 	block_updates = 0
 
 
-func packet(kind: int, mode: int, d: PackedByteArray) -> void:
-	if tour and kind == 68 and d.size()>=6:
-		var base := Vector3(d.decode_u16(0)*16,d.decode_u16(4),d.decode_u16(2)*16)
+func packet(kind: int, packet_mode: int, payload: Variant) -> void:
+	var d: PackedByteArray = payload if payload is PackedByteArray else PackedByteArray()
+	if tour and kind==68:
+		var base := Vector3(payload.key.x*16,payload.key.z,payload.key.y*16)
 		if AABB(base,Vector3(16,1,16)).grow(3).has_point(tour.position):
 			tour.dirty = true
 	match kind:
@@ -328,6 +408,7 @@ func packet(kind: int, mode: int, d: PackedByteArray) -> void:
 			game_center = Vector3(d.decode_u32(16) + .5, d.decode_u32(24), d.decode_u32(20) + .5)
 			paused = bool(d.decode_u32(28))
 			region = d.slice(36).get_string_from_utf8()
+			brushes.world_seed = hash([region,dims])
 			if d.decode_u32(32):
 				clear_map()
 				center_on_level(game_center)
@@ -347,9 +428,9 @@ func packet(kind: int, mode: int, d: PackedByteArray) -> void:
 				terrain.engravings.art_changed(d.decode_s32(0), d.decode_s16(4))
 				entities.art_changed(d.decode_s32(0),d.decode_s16(4))
 		80: # P - workpieces and improvements
-			entities.mark_hosts(entities.products.receive(d,mode))
+			entities.mark_hosts(entities.products.receive(payload))
 		89: # Y - occupancy and mounted items
-			entities.mark_hosts(entities.products.receive_uses(d))
+			entities.mark_hosts(entities.products.receive_uses(payload))
 		69: # E
 			terrain.engravings.receive(d, dims, terrain)
 		70:  # F - statue designs precede their object snapshot
@@ -358,7 +439,7 @@ func packet(kind: int, mode: int, d: PackedByteArray) -> void:
 		87:  # W
 			entities.receive_profiles(d)
 		77:  # M
-			terrain.materials.receive(d)
+			terrain.materials.receive(payload)
 		90:  # Z
 			var sources := {}
 			for off in range(0,d.size(),6):
@@ -368,33 +449,35 @@ func packet(kind: int, mode: int, d: PackedByteArray) -> void:
 				fire_sources = sources
 				lamp_timer = 0
 		65:  # A
-			air.receive(d,mode)
+			air.receive(d,packet_mode)
 		68:  # D
-			terrain.receive_page(d, mode)
-			if d.size()>=45:
-				air.prune(terrain,Vector3i(d.decode_u16(0),d.decode_u16(2),d.decode_u16(4)))
+			terrain.receive_page(payload,packet_mode)
+			air.prune(terrain,payload.key)
 			block_updates += 1
 			reload_map = true
 		85:  # U
-			entities.receive_units(d, mode == stream.PATCH)
+			entities.receive_units(d, packet_mode == stream.PATCH)
 		117:  # u
 			for off in range(0, d.size(), 4):
 				entities.remove_unit(d.decode_s32(off))
-		66:  # B
-			entities.receive_objects(d, mode == stream.PATCH)
-		98:  # b
-			entities.remove_objects(d)
+		66,98:  # B / b
+			entities.receive_objects(payload)
 		75:  # K
 			entities.receive_gates(d)
 			lamp_timer = 0.0
 			for offset in range(0,d.size(),12):
-				var pos := Vector3(d.decode_s16(offset+4),d.decode_s16(offset+8),d.decode_s16(offset+6))
-				if tour and (pos-tour.position).abs().length_squared()<36.0:
+				var tile := Vector3i(d.decode_s16(offset+4),d.decode_s16(offset+6),d.decode_s16(offset+8))
+				var span: Vector2i = entities.gate_span(d.decode_s32(offset),tile)
+				var changed := AABB(Vector3(tile.x,tile.z,tile.y),Vector3(span.x,1,span.y))
+				if tour and changed.grow(6.).has_point(tour.position):
 					tour.dirty = true
-				lighting.region_changed(AABB(pos-Vector3.ONE,Vector3.ONE*3))
+				lighting.region_changed(changed.grow(1.))
+				if lighting.optics:
+					lighting.optics.scatter.invalidate(changed)
 
 
 func commit_batch() -> void:
+	startup.batch = pid!=0 and not frozen
 	if not terrain.unexplored.changed.is_empty():
 		terrain.unexplored.commit(terrain)
 		section_uploaded()
@@ -420,6 +503,8 @@ func section_uploaded() -> void:
 
 
 func geometry_changed(key: Vector3i, _withdraw: bool, bounds: AABB) -> void:
+	if lighting.optics:
+		lighting.optics.scatter.invalidate(bounds)
 	if lighting.rays and probes.overlaps(key) and key.z<probes.origin.y+probes.LEVELS:
 		lighting.region_changed(bounds)
 
@@ -437,15 +522,15 @@ func update_interior() -> void:
 		interior.visible = false
 
 
-# Count consecutive wins against an incumbent with a 12% margin. A
-# vacancy can be filled immediately. Elapsed waiting time never buys a slot.
+# Require a 20 percent advantage for a quarter second. A
+# vacancy can be filled immediately. Waiting can break near ties, with a cap on its influence.
 func select_lamps(ranks: Dictionary, current: Array, candidates: Dictionary, limit: int) -> Array:
 	if limit<=0:
 		candidates.clear()
 		return []
 	var priority := {}
 	for p: Vector3 in ranks:
-		priority[p] = ranks[p]*(.88 if current.has(p) else 1.)
+		priority[p] = ranks[p]/(1.2 if current.has(p) else 1.)
 	var order := priority.keys()
 	order.sort_custom(func(a,b): return a<b if priority[a]==priority[b] else priority[a]<priority[b])
 	var preferred := []
@@ -461,27 +546,28 @@ func select_lamps(ranks: Dictionary, current: Array, candidates: Dictionary, lim
 	for p in candidates.keys():
 		if not preferred.has(p) or current.has(p):
 			candidates.erase(p)
-	var selected := []
+	var chosen_lamps := []
 	cells.clear()
 	var waiting := []
 	for p: Vector3 in preferred:
 		if not current.has(p):
-			candidates[p] = candidates.get(p,0)+1
-			if candidates[p]<3:
+			var now := Time.get_ticks_msec()
+			candidates.get_or_add(p,now)
+			if now-int(candidates[p])<250:
 				waiting.append(p)
 				continue
-		selected.append(p)
+		chosen_lamps.append(p)
 		var cell := Vector3i((p/4).floor())
 		cells[cell] = cells.get(cell,0)+1
 	for p: Vector3 in current+waiting:
-		if selected.size()>=limit:
+		if chosen_lamps.size()>=limit:
 			break
 		var cell := Vector3i((p/4).floor())
-		if ranks.has(p) and not selected.has(p) and cells.get(cell,0)<8:
-			selected.append(p)
+		if ranks.has(p) and not chosen_lamps.has(p) and cells.get(cell,0)<8:
+			chosen_lamps.append(p)
 			cells[cell] = cells.get(cell,0)+1
-	selected.sort_custom(func(a,b): return a<b if priority[a]==priority[b] else priority[a]<priority[b])
-	return selected
+	chosen_lamps.sort_custom(func(a,b): return a<b if priority[a]==priority[b] else priority[a]<priority[b])
+	return chosen_lamps
 
 
 # Let a displaced lamp release its shadow before the slot is reused.
@@ -490,17 +576,68 @@ func select_shadows(active: Array, ranks: Dictionary) -> void:
 	var eligible := {}
 	for p: Vector3 in active:
 		eligible[p] = ranks[p]
-	shadow_targets = select_lamps(eligible,shadow_lamps,shadow_contenders,12)
+	shadow_targets = select_lamps(eligible,shadow_lamps,shadow_contenders,frame_budget.fine_lights)
 	for p: Vector3 in shadow_lamps.duplicate():
 		if not eligible.has(p) or (not shadow_targets.has(p) and shadow_weights[p]<=0.):
 			shadow_lamps.erase(p)
 			shadow_weights.erase(p)
 	for p: Vector3 in shadow_targets:
-		if shadow_lamps.size()>=12:
+		if shadow_lamps.size()>=frame_budget.fine_lights:
 			break
 		if not shadow_weights.has(p):
 			shadow_lamps.append(p)
 			shadow_weights[p] = 0. if pool.has(p) else 1.
+
+
+# A fire reported independently of a hot tile has its own luminous
+# volume. Group by block so a change cannot invalidate a distant fire.
+func publish_flames(tiles: Dictionary) -> bool:
+	var complete := true
+	var groups := {}
+	for p: Vector3 in fire_sources:
+		var cell := Vector3i(floori(p.x),floori(p.z),floori(p.y))
+		if not terrain.known(cell) or cell.z<low or cell.z>terrain.upper or tiles.has(cell):
+			continue
+		var key := Vector3i(cell.x>>4,cell.y>>4,cell.z)
+		groups.get_or_add(key,[]).append(p)
+	for key: Vector3i in fire_meshes.keys():
+		if groups.has(key):
+			continue
+		var old: Node3D = fire_meshes[key]
+		for p: Vector3 in old.get_meta(&"origins"):
+			lighting.region_changed(AABB(p,Vector3.ZERO).grow(.24))
+		old.visible = false
+		old.queue_free()
+		fire_meshes.erase(key)
+		fire_revision += 1
+	for key: Vector3i in groups:
+		var points: Array = groups[key]
+		var group: Node3D = fire_meshes.get(key)
+		if group and group.get_meta(&"origins")==points:
+			continue
+		if group:
+			for p: Vector3 in group.get_meta(&"origins"):
+				if not points.has(p):
+					lighting.region_changed(AABB(p,Vector3.ZERO).grow(.24))
+			group.visible = false
+		if not frame_budget.reserve(64*points.size(),0 if group else 64*points.size(),1,true):
+			if group:
+				fire_revision += 1
+			complete = false
+			continue
+		var batch := preload("res://scripts/batch.gd").new(brushes)
+		for p: Vector3 in points:
+			batch.put_basis("wick_torch",p,Basis(Vector3.UP,float(hash(p)&255)*TAU/256.),0)
+			lighting.region_changed(AABB(p,Vector3.ZERO).grow(.24))
+		group = batch.make(group)
+		group.visible = true
+		if not group.is_inside_tree():
+			add_child(group)
+		group.set_meta(&"origins",points)
+		fire_revision += 1
+		group.set_meta(&"joint_revision",fire_revision)
+		fire_meshes[key] = group
+	return complete
 
 
 func update_lamps() -> void:
@@ -510,52 +647,122 @@ func update_lamps() -> void:
 	focus.y=light_level+.45
 	probes.prepare(terrain,entities,focus,light_level,immersion)
 	update_interior()
-	var sources: Array = entities.emitters.duplicate()
-	var colors := fire_sources.duplicate()
-	var flames := fire_sources.duplicate()
-	for p: Vector3 in sources:
+	if probes.filtered:
+		lighting.fort_environment(focus, probes)
+	else:
+		lighting.local_environment(focus,16)
+	var inputs := [eye,focus,low,terrain.upper,terrain.source_revision,fire_sources,
+			terrain.rooms.generation,tour!=null,frame_budget.pressure,frame_budget.fine_lights,lamp_limit,probes.lamp_power]
+	if ranking_settled and not probes.refresh and inputs==ranking_key:
+		return
+	ranked_sources = terrain.source_revision
+	ranking_key = inputs
+	var sources: Array = []
+	var lamp_ids := {}
+	var cells := {}
+	var colors := {}
+	var flames := {}
+	var hot_tiles := {}
+	for p: Vector3 in fire_sources:
+		var tile := Vector3i(floori(p.x),floori(p.z),floori(p.y))
+		if not terrain.known(tile):
+			continue
+		var code: int = terrain.get_cell(tile.x,tile.y,tile.z)
+		if (code>>16&15)>8 or stream.luminous.has(code&65535):
+			hot_tiles[tile] = true
+			continue
+		colors[p] = fire_sources[p]
 		flames[p] = true
+		cells[Vector3i(p.floor())] = p
+		lamp_ids[p] = Vector4i(floori(p.x),floori(p.z),floori(p.y),1)
 	for key:Vector3i in terrain.light_sources:
 		if key.z<=terrain.upper and key.z>=low and key.z<probes.origin.y+probes.LEVELS and probes.overlaps(key):
 			for p: Vector3 in terrain.light_sources[key]:
 				var emitter: Array = terrain.light_sources[key][p]
+				var cell := Vector3i(p.floor())
+				if cells.has(cell):
+					colors.erase(cells[cell])
+					flames.erase(cells[cell])
 				colors[p] = emitter[0]
+				lamp_ids[p] = emitter[2]
 				if emitter[1]:
 					flames[p] = true
+	var all_flames := publish_flames(hot_tiles)
 	sources.append_array(colors.keys())
 	var chosen := []
 	var ranks := {}
 	var emitters := []
-	var multiplicity := {}
+	var now := Time.get_ticks_msec()
+	var changed := {}
+	for p in served.keys():
+		if not colors.has(p):
+			served.erase(p)
+			lamp_paths.erase(p)
 	for p:Vector3 in sources:
 		var center_d := p.distance_squared_to(focus)
 		var eye_d := p.distance_squared_to(eye)
 		if p.y<low or p.y>=terrain.upper+1 or minf(center_d,eye_d)>4096 or not probes.accepts_lamp(p):
 			continue
 		emitters.append(p)
-		multiplicity[p]=multiplicity.get(p,0)+1
+		if not served.has(p):
+			served[p] = now
 		if tour and not terrain.rooms.reached.is_empty() and not terrain.rooms.accessible(p):
 			continue
 		var score := .65*center_d+.35*eye_d+absf(p.y-focus.y)*24
-		if not probes.clear_line(focus,p):
+		var paths := int(probes.clear_line(focus,p))+2*int(probes.clear_line(eye,p))
+		if lamp_paths.get(p,-1)!=paths:
+			changed[p] = true
+		lamp_paths[p] = paths
+		if not (paths&1):
 			if probes.below_cut and floori(p.y) != light_level:
 				continue
 			score+=64
-		if not probes.clear_line(eye,p):
+		if not (paths&2):
 			score+=32
 		var tint: Color = colors.get(p,probes.lamp_color)
-		var energy: float = tint.srgb_to_linear().get_luminance()*multiplicity[p]
+		var energy: float = tint.srgb_to_linear().get_luminance()
 		var radius: float = probes.FIRE_RANGE if flames.has(p) else probes.GLOW_RANGE
 		var projected := minf(1.,radius*radius/maxf(.25,eye_d))
 		var coverage := .35+.65*sqrt(projected)
-		ranks[p]=(score+1.)/(coverage*maxf(.12,energy))
+		var wait := minf(.18,.000036*(now-int(served[p])))
+		var urgency := 1.+wait+(.16 if changed.has(p) else 0.)
+		ranks[p]=(score+1.)/(coverage*maxf(.12,energy)*urgency)
 	var direct_limit := (48 if frame_budget.pressure else 64) if lighting.optics else 0
 	if lamp_limit>=0:
 		direct_limit=mini(direct_limit,lamp_limit)
-	var active := select_lamps(ranks,pool.keys(),contenders,direct_limit)
+	var desired := select_lamps(ranks,pool.keys(),contenders,direct_limit)
+	explicit_targets.clear()
+	for p in desired:
+		explicit_targets[p] = true
+	# A retiring emitter keeps its slot until its first leg has moved to
+	# the residual field. Lost sources and newly sealed paths leave now.
+	var active := []
+	for p in pool:
+		if not ranks.has(p) or pool[p].id!=lamp_ids[p]:
+			explicit_shares.erase(p)
+			continue
+		if not explicit_targets.has(p) and explicit_shares.get(p,0.)<=0.:
+			explicit_shares.erase(p)
+			continue
+		active.append(p)
+	for p in desired:
+		if active.size()>=direct_limit:
+			break
+		if not active.has(p):
+			active.append(p)
+			explicit_shares[p] = 1. if pool.is_empty() else 0.
+	if direct_limit==0:
+		active.clear()
+		explicit_shares.clear()
+	transitioning = false
+	for p in active:
+		if explicit_shares[p]!=float(explicit_targets.has(p)):
+			transitioning = true
 	select_shadows(active,ranks)
 	# Both shadow renderers use the same prefix throughout a handoff.
 	chosen.append_array(shadow_lamps)
+	for p in shadow_lamps:
+		served[p] = now
 	active.sort()
 	for p: Vector3 in active:
 		if shadow_lamps.has(p):
@@ -563,18 +770,35 @@ func update_lamps() -> void:
 		chosen.append(p)
 	# A change of ranking alone leaves the injection set unchanged.
 	var generation:int=probes.generation
-	probes.illuminate(emitters if lamp_limit!=0 else [],colors,chosen,flames)
+	probes.illuminate(emitters if lamp_limit!=0 else [],colors,chosen,flames,explicit_shares)
 	if generation!=probes.generation:
 		lighting.region_changed()
-	if probes.filtered:
-		lighting.fort_environment(focus, probes)
-	else:
-		lighting.local_environment(focus,16)
-	pool.clear()
-	for p: Vector3 in chosen:
-		var power: float = probes.lamp_power*multiplicity[p]
-		var radius: float = probes.FIRE_RANGE if flames.has(p) else probes.GLOW_RANGE
-		pool[p] = {"flame":flames.has(p),"light_color":colors.get(p,probes.lamp_color),"radius":radius,"power":power,"light_energy":power}
+	var previous: Dictionary = lamp_table.sources
+	for p in previous:
+		if not chosen.has(p) or changed.has(p) or previous[p].light_color!=colors[p]:
+			lighting.region_changed(AABB(p,Vector3.ZERO).grow(previous[p].radius))
+	for p in chosen:
+		if not previous.has(p):
+			lighting.region_changed(AABB(p,Vector3.ZERO).grow(probes.FIRE_RANGE))
+	ranking_settled = all_flames and contenders.is_empty() and shadow_contenders.is_empty() and not transitioning
+	for p in shadow_lamps:
+		if not shadow_targets.has(p):
+			ranking_settled = false
+			break
+	var update := lamp_table.points!=chosen or lamp_table.anchors.size()!=shadow_lamps.size()
+	if not update:
+		for p: Vector3 in chosen:
+			var old: Dictionary = pool[p]
+			if old.id!=lamp_ids[p] or old.flame!=flames.has(p) or old.power!=probes.lamp_power or old.light_color!=colors[p] or old.radius!=(probes.FIRE_RANGE if flames.has(p) else probes.GLOW_RANGE):
+				update = true
+				break
+	if update:
+		pool = {}
+		for p: Vector3 in chosen:
+			var power: float = probes.lamp_power
+			var radius: float = probes.FIRE_RANGE if flames.has(p) else probes.GLOW_RANGE
+			pool[p] = {"id":lamp_ids[p],"space":Vector3i((p/4.).floor()),"core":radius/12.,"lumens":LampTable.FIRE_LUMENS,"flame":flames.has(p),"light_color":colors[p],"radius":radius,"power":power}
+		lamp_table = LampTable.new(chosen,pool,shadow_lamps.size())
 
 
 func animate_scene(dt: float) -> void:
@@ -585,15 +809,24 @@ func animate_scene(dt: float) -> void:
 		shadow_weights[p] = move_toward(shadow_weights[p],target,dt*7.)
 		if shadow_weights[p]<=0.:
 			lamp_timer = 0.
+	if transitioning:
+		lamp_table.changing = true
+		transitioning = false
+		for p: Vector3 in explicit_shares:
+			var target := float(explicit_targets.has(p))
+			explicit_shares[p] = move_toward(explicit_shares[p],target,dt*7.)
+			if explicit_shares[p]!=target:
+				transitioning = true
+			elif target==0.:
+				lamp_timer = 0.
+		probes.redistribute(explicit_shares)
 	terrain.vegetation.material.set_shader_parameter("wind_time",flame_time)
-	entities.fixtures.material.set_shader_parameter("flame_time",flame_time)
-	for p: Vector3 in pool:
-		var lamp: Dictionary = pool[p]
-		var phase := p.x*3.1+p.z*5.7
-		var power: float = lamp.power
-		if lamp.flame:
-			power *= 1.0+.012*sin(flame_time*3.2+phase)+.006*sin(flame_time*5.7-phase)
-		lamp.light_energy = power
+	var color: Color = probes.lamp_color.srgb_to_linear()
+	heat = Vector4(color.r,color.g,color.b,probes.lamp_power)
+	for surface: ShaderMaterial in [brushes.shader,terrain.surface.material,terrain.water.lava,entities.fixtures.material]:
+		surface.set_shader_parameter("fort_heat",heat)
+		surface.set_shader_parameter("flame_time",flame_time)
+	lamp_table.animate(flame_time,explicit_shares,shadow_weights,transitioning)
 
 
 func go_home() -> void:
@@ -700,13 +933,18 @@ func enter_tour() -> void:
 		hud.queue_redraw()
 		return
 	tour_notice_until = 0
+	release_tracking()
 	entering = visitor
 	terrain.landing = Vector3i(floori(visitor.spawn.x/16.),floori(visitor.spawn.z/16.),floori(visitor.spawn.y))
 	var p := Vector3i(visitor.spawn.floor())
-	for z in range(p.y-1,p.y+2):
-		for x in range((p.x-3)>>4,((p.x+3)>>4)+1):
-			for y in range((p.z-3)>>4,((p.z+3)>>4)+1):
-				terrain.landing_pages[Vector3i(x,y,z)] = true
+	# Prewarm the first omnidirectional shell, including the floors above
+	# the cut. The current camera stays active while the visitor is waiting.
+	for z in range(maxi(0,p.y-8),mini(dims.z,p.y+9)):
+		for x in range(maxi(0,p.x-8)>>4,(mini(dims.x-1,p.x+8)>>4)+1):
+			for y in range(maxi(0,p.z-8)>>4,(mini(dims.y-1,p.z+8)>>4)+1):
+				var key := Vector3i(x,y,z)
+				if terrain.view.distance_squared(key,visitor.spawn,visitor.spawn)<64.:
+					terrain.landing_pages[key] = true
 	terrain.view.next_update = 0
 	prepare_landing()
 
@@ -717,6 +955,7 @@ func cancel_landing() -> void:
 		entering = null
 	terrain.landing = null
 	terrain.landing_pages.clear()
+	terrain.view.next_update = 0
 
 
 func prepare_landing() -> void:
@@ -724,29 +963,28 @@ func prepare_landing() -> void:
 		return
 	var p := entering.spawn
 	var at := Vector3i(floori(p.x),floori(p.z),floori(p.y))
+	for step: Vector3i in [Vector3i.ZERO,Vector3i.RIGHT,Vector3i.LEFT,Vector3i.UP,Vector3i.DOWN]:
+		var n := at+step
+		if n.x>=0 and n.y>=0 and n.x<dims.x and n.y<dims.y and not terrain.observed.has(Vector3i(n.x>>4,n.y>>4,n.z)):
+			return
 	if not entering.can_land(at):
 		cancel_landing()
 		tour_notice_until = Time.get_ticks_msec()+3500
 		return
+	# Every published quadrant includes its walking surface, even under
+	# memory pressure. Keep the previous view until the landing is covered.
 	for key in terrain.landing_pages:
-		if terrain.blocks.has(key) and (not terrain.nodes.has(key) or terrain.dirty.has(key)):
+		if terrain.blocks.has(key) and terrain.ranges.get(key,{}).size()<4:
 			return
-	# A base can already have collision while the walking surface and its
-	# dressing are still in flight. Wait only for the visible landing area.
-	var wait_detail: bool = not frame_budget.pressure and at.z>=terrain.lower and at.z<=terrain.upper
 	for y in range((at.y-3)>>3,((at.y+3)>>3)+1):
 		for x in range((at.x-3)>>3,((at.x+3)>>3)+1):
 			if entities.queued.has(Vector3i(x,y,at.z)):
 				return
-			var key := Vector3i(x>>1,y>>1,at.z)
-			if wait_detail and terrain.blocks.has(key):
-				var part: Node3D = terrain.ranges[key].get((x&1)+2*(y&1))
-				if not part or not part.has_node("Detail"):
-					return
 	var visitor := entering
 	entering = null
 	terrain.landing = null
 	terrain.landing_pages.clear()
+	terrain.view.next_update = 0
 	free_view = {
 		"selected":selected,"tracked":tracked.duplicate(),"position": camera_pivot.position, "yaw": yaw, "pitch": pitch,
 		"size": size, "target_size": target_size, "offset": frame_offset,
@@ -988,7 +1226,7 @@ func _notification(what: int) -> void:
 
 
 func _unhandled_input(event: InputEvent) -> void:
-	if not focused:
+	if not focused or not startup.presented:
 		return
 	if event is InputEventMouseMotion and looking and ignore_motion:
 		ignore_motion = false
@@ -1084,7 +1322,7 @@ func _unhandled_input(event: InputEvent) -> void:
 			pan_with_mouse(event.relative)
 
 
-func select_host() -> void:
+func select_host(preferred: Variant = null) -> void:
 	tracked.clear()
 	if selected == null:
 		return
@@ -1098,18 +1336,57 @@ func select_host() -> void:
 		options.append({"host":building})
 		for part in entities.products.parts.get(building,[]):
 			options.append({"host":~part.item})
+	for id in entities.mounted_at.get(selected,[]):
+		options.append({"host":id})
 	for id in entities.piles.get(selected,[]):
 		options.append({"host":id})
 	if options.is_empty():
 		return
+	if preferred!=null:
+		var slot := options.find({"host":preferred})
+		if slot>=0:
+			selection_index = slot
 	tracked = options[selection_index % options.size()]
 	var id: int = tracked.unit if tracked.has("unit") else tracked.host
 	render_notice = ("居民" if tracked.has("unit") else ("建筑" if id>=0 else "物品"))+" #%d" % (id if id>=0 else ~id)
 	render_until = Time.get_ticks_msec()+1800
 
 
+func release_tracking() -> void:
+	if track_destination!=null and not entering:
+		terrain.landing_pages.clear()
+		terrain.landing = null
+		terrain.view.next_update = 0
+	track_destination = null
+	track_frame = false
+
+
+func track_ready(at: Vector3i) -> bool:
+	if track_destination!=at:
+		terrain.landing_pages.clear()
+		track_destination = at
+		terrain.landing = Vector3i(at.x>>4,at.y>>4,at.z)
+		terrain.view.next_update = 0
+		for z in range(maxi(0,at.z-1),mini(dims.z,at.z+2)):
+			for x in range(maxi(0,at.x-3)>>4,(mini(dims.x-1,at.x+3)>>4)+1):
+				for y in range(maxi(0,at.y-3)>>4,(mini(dims.y-1,at.y+3)>>4)+1):
+					terrain.landing_pages[Vector3i(x,y,z)] = true
+	if not terrain.known(at):
+		return false
+	for y in range(maxi(0,at.y-2)>>3,(mini(dims.y-1,at.y+2)>>3)+1):
+		for x in range(maxi(0,at.x-2)>>3,(mini(dims.x-1,at.x+2)>>3)+1):
+			var page := Vector3i(x,y,at.z)
+			if not terrain.published(page):
+				return false
+			for owner in entities.owners(page):
+				if entities.queued.has(owner):
+					return false
+	return true
+
+
 func update_tracking(frame := false) -> void:
-	if tracked.is_empty() or tour:
+	if tracked.is_empty() or tour or entering:
+		release_tracking()
 		return
 	var point := Vector3.INF
 	if tracked.has("unit") and entities.actors.has(tracked.unit):
@@ -1125,12 +1402,21 @@ func update_tracking(frame := false) -> void:
 			if entities.actors.has(unit):
 				point = entities.actors[unit].node.position
 	if not point.is_finite():
+		release_tracking()
 		tracked.clear()
 		follow = false
 		selected = null
 		update_marker()
 		return
 	var next := Vector3i(floori(point.x),floori(point.z),roundi(point.y))
+	if follow and (track_destination!=null or not terrain.known(next) or next.z!=level or point.distance_squared_to(detail_center())>64.):
+		track_frame = track_frame or frame
+		if terrain.unexplored.contains(next.x,next.y,next.z):
+			release_tracking()
+		elif not track_ready(next):
+			return
+		frame = track_frame
+	release_tracking()
 	if not terrain.known(next):
 		tracked.clear()
 		selected = null
@@ -1154,37 +1440,54 @@ func select_at(pos: Vector2) -> void:
 	selection_index = 0
 	var origin := camera.project_ray_origin(pos)
 	var ray := camera.project_ray_normal(pos)
-	var nearest := camera.far * camera.far
 	selected = null
-	# Select the nearest volume even when the ray runs parallel to the floor.
-	for block: Vector3i in terrain.blocks:
-		if block.z < low or block.z > (terrain.upper if tour else level):
-			continue
-		var base := Vector3(block.x * 16, block.z - .24, block.y * 16)
-		if AABB(base, Vector3(16, 1.24, 16)).grow(.5).intersects_ray(origin, ray) == null:
-			continue
-		var cells: PackedInt32Array = terrain.blocks[block]
-		for i in 256:
-			var key := Vector3i(block.x * 16 + (i & 15), block.y * 16 + (i >> 4), block.z)
-			var occupied: bool = entities.objects.has(key) and terrain.known(key)
-			var id := cells[i] & 65535
-			if (not (cells[i]&0xfffff) and not occupied) or id >= brushes.tiles.size():
-				continue
-			if occupied and entities.objects[key] in ["building_door","building_hatch"]:
-				var distance: float = entities.gate_hit(key,origin,ray)
-				if distance<nearest:
-					nearest = distance
-					selected = key
-				continue
-			var tall: bool = occupied or brushes.tiles[id][0] in ["WALL", "RAMP", "FORTIFICATION"]
-			var bounds := AABB(Vector3(key.x, key.z - .24, key.y), Vector3(1, 1.24 if tall else .24, 1))
-			var hit = bounds.intersects_ray(origin, ray)
-			if hit != null and origin.distance_squared_to(hit) < nearest:
-				nearest = origin.distance_squared_to(hit)
-				selected = key
-	if selected != null and terrain.unexplored.occludes(origin, origin + ray * sqrt(nearest)):
+	var result := {"distance":camera.far*camera.far,"host":null,"cell":null}
+	var upper: int = terrain.upper if tour else level
+	var volume := AABB(Vector3(0,low-.24,0),Vector3(dims.x,upper-low+1,dims.y))
+	var enter: Variant = origin if volume.has_point(origin) else volume.intersects_ray(origin,ray)
+	if enter!=null:
+		# Shift Y by slab depth so the integer cell includes its own floor.
+		var start := origin+Vector3.UP*.24
+		var cursor := Vector3i((Vector3(enter)+Vector3.UP*.24+ray*.0002).floor())
+		var step := Vector3i(ray.sign())
+		var boundary := Vector3(INF,INF,INF)
+		var stride := Vector3.ZERO
+		for axis in 3:
+			if step[axis]!=0:
+				stride[axis] = absf(1./ray[axis])
+				boundary[axis] = (float(cursor[axis])+float(step[axis]>0)-start[axis])/ray[axis]
+		var visited := {}
+		while cursor.x>=0 and cursor.x<dims.x and cursor.z>=0 and cursor.z<dims.y and cursor.y>=low and cursor.y<=upper:
+			var key := Vector3i(cursor.x,cursor.z,cursor.y)
+			var page := Vector3i(cursor.x>>3,cursor.z>>3,cursor.y)
+			if terrain.known(key) and terrain.published(page) and terrain.rooms.portals.admits(page):
+				if not visited.has(page):
+					visited[page] = true
+					entities.select_bounds(page,origin,ray,result)
+				var hit_distance := INF
+				if entities.objects.get(key,"") in ["building_door","building_hatch"]:
+					hit_distance = entities.gate_hit(key,origin,ray)
+				else:
+					var tile: Array = terrain.tile_info(key.x,key.y,key.z)
+					var tall: bool = tile[0] in ["WALL","RAMP","FORTIFICATION","TREE"]
+					if tall or terrain.has_floor_slab(key.x,key.y,key.z):
+						var box := AABB(Vector3(cursor)-Vector3.UP*.24,Vector3(1,1. if tall else .24,1))
+						var hit = box.intersects_ray(origin,ray)
+						if hit!=null:
+							hit_distance = origin.distance_squared_to(hit)
+				if hit_distance<result.distance:
+					result.distance = hit_distance
+					result.cell = key
+					result.host = null
+			var axis := boundary.min_axis_index()
+			if boundary[axis]*boundary[axis]>result.distance:
+				break
+			cursor[axis] += step[axis]
+			boundary[axis] += stride[axis]
+	selected = result.cell
+	if selected!=null and terrain.unexplored.occludes(origin,origin+ray*sqrt(result.distance)):
 		selected = null
-	select_host()
+	select_host(result.host)
 	update_marker()
 
 
@@ -1206,16 +1509,26 @@ func update_camera() -> void:
 	camera_pivot.rotation = Vector3(-pitch, yaw, 0)
 	camera.near = clampf(size * .01, .005, .1)
 	var distance := size * DISTANCE_PER_TILE
-	camera.far = maxf(800, distance + maxi(dims.x, dims.y) * 1.8)
-	if ready_assets:
-		brushes.bevels.update(camera, brushes.shader)
+	camera.far = maxf(800, Vector3(dims).length()+2.) if tour else maxf(800, distance + maxi(dims.x, dims.y) * 1.8)
 	lighting.tick(distance + size * 6.0)
 
 
 func _process(dt: float) -> void:
 	if not ready_assets:
+		if acquiring:
+			stream.poll(false)
+		if hud:
+			hud.queue_redraw()
 		return
 	frame_budget.begin()
+	if not startup.warmed:
+		startup.warm(self)
+		if startup.warmed:
+			preload("res://scripts/scene_work.gd").limit(8)
+		hud.queue_redraw()
+		if not startup.failure.is_empty():
+			stream.poll(false)
+			return
 	stream.poll()
 	terrain.engravings.refresh(terrain, entities.catalog, dims)
 	if pid == 0:
@@ -1228,7 +1541,7 @@ func _process(dt: float) -> void:
 	if frozen:
 		hud.queue_redraw()
 		return
-	if not tour and focused:
+	if startup.presented and not tour and focused:
 		move_with_keys(dt)
 		var turn := float(Input.is_key_pressed(KEY_E)) - float(Input.is_key_pressed(KEY_Q))
 		if turn:
@@ -1242,48 +1555,64 @@ func _process(dt: float) -> void:
 	var aperture := lerpf(tan(deg_to_rad(CAMERA_FOV*.5)),tan(deg_to_rad(Tour.FOV*.5)),smoothstep(0.,1.,lens_mix))
 	camera.fov = rad_to_deg(atan(aperture))*2.
 	var pressure_before := frame_budget.pressure
+	frame_budget.ortho_map = not perspective and size>60.
 	frame_budget.tick(get_viewport(),terrain,dt)
 	if pressure_before!=frame_budget.pressure:
 		lamp_timer = 0.
 	update_camera()
 	terrain.water.tick(dt,paused)
 	terrain.rooms.refresh(terrain,entities,detail_center())
-	terrain.rooms.portals.update(camera,tour!=null,terrain.rooms.enclosed,terrain.upper)
+	terrain.rooms.portals.update(camera,tour!=null and terrain.rooms.enclosed)
 	air.advance(self,dt)
-	var destination: Variant = selected
+	var destination: Variant = track_destination if track_destination!=null else selected
 	if entering:
 		var p := entering.spawn
 		destination = Vector3i(floori(p.x),floori(p.z),floori(p.y))
-	stream.focus(detail_center(), ceili(size), destination, terrain.rooms)
+	stream.focus(detail_center(), ceili(size), destination, terrain.rooms,dims.z if tour else 0)
 	if destination!=null:
 		terrain.view.pin(Vector3i(destination.x>>4,destination.y>>4,destination.z))
 	if stream.corridor.is_finite():
-		terrain.view.preload_route(detail_center(),stream.corridor)
+		var waypoint := detail_center()
+		for point: Vector3 in terrain.rooms.route:
+			terrain.view.preload_route(waypoint,point)
+			waypoint = point
 	entities.focus_piles(detail_center(),tour!=null,selected,tracked)
 	var focus := detail_center()
-	terrain.plan(camera,focus)
+	terrain.plan(camera,focus,stream.TOUR_RADIUS if tour else 0)
 	stream.coverage(terrain)
 	if entering:
 		focus = entering.spawn
-	var deadline := frame_budget.publication_deadline()
+	elif track_destination!=null:
+		focus = Vector3(track_destination.x+.5,track_destination.z+.4,track_destination.y+.5)
+	var backlog: int = terrain.view.backlog+terrain.view.dress_queue.size()+terrain.pending.size()+entities.queued.size()
+	var deadline := frame_budget.publication_deadline(backlog)
+	brushes.resident.jobs.publish(frame_budget,mini(deadline,Time.get_ticks_usec()+380))
+	brushes.bevels.update(camera,brushes.shader,frame_budget.reference_height,selected)
+	brushes.bevels.publish(frame_budget,mini(deadline,Time.get_ticks_usec()+230))
+	var now := Time.get_ticks_usec()
+	terrain.pump(now+maxi(200,(deadline-now)>>2))
 	var slots := frame_budget.slots
+	var first_deadline := deadline
+	if not terrain.completed.is_empty() and not entities.queued.is_empty():
+		first_deadline = (Time.get_ticks_usec()+deadline)>>1
 	var count := 0
 	# Alternate the first slot. Even an expensive single edit cannot
 	# permanently starve the other queue. Both share the same frame quota.
 	if Engine.get_process_frames()&1 and not entities.queued.is_empty():
-		count = entities.publish_pages(focus,deadline,slots)
+		count = entities.publish_pages(focus,first_deadline,slots)
 		if Time.get_ticks_usec()<deadline:
 			terrain.publish_pages(deadline,slots-count)
 	else:
-		var submitted: int = terrain.publish_pages(deadline,slots)
+		var submitted: int = terrain.publish_pages(first_deadline,slots)
 		if Time.get_ticks_usec()<deadline:
 			count = entities.publish_pages(focus,deadline,slots-submitted)
-	terrain.overview.publish(terrain,deadline+300)
 	if entering:
 		prepare_landing()
 	for page: Vector3i in entities.obstacles_changed:
 		terrain.fitted_changed(page)
 		var center := Vector3(page.x*8+4,page.z+.5,page.y*8+4)
+		if lighting.optics:
+			lighting.optics.scatter.invalidate(AABB(center-Vector3(4,.5,4),Vector3(8,1,8)))
 		if lighting.rays and (center-camera_pivot.position).length_squared()<400:
 			lighting.region_changed(AABB(center-Vector3(4,.5,4),Vector3(8,1,8)))
 		if tour and not tour.dirty:
@@ -1293,10 +1622,9 @@ func _process(dt: float) -> void:
 	entities.obstacles_changed.clear()
 	if count:
 		lamp_timer = 0.0
-		reload_map = true
 	if probes.roof and probes.roof.is_inside_tree():
 		lamp_timer-=dt
-		if lamp_timer<=0 or not terrain.changes.is_empty() or probes.origin.y + 1 != lighting_level():
+		if lamp_timer<=0 or ranked_sources!=terrain.source_revision or not terrain.changes.is_empty() or probes.origin.y + 1 != lighting_level():
 			update_lamps()
 			lamp_timer=.22
 		elif probes.below_cut or inspect_room:
@@ -1305,11 +1633,14 @@ func _process(dt: float) -> void:
 			lighting.reflection_dirty = true
 		probes.step()
 	animate_scene(dt)
-	entities.move(dt,camera_pivot.position,tour!=null,EYE_HEIGHT)
+	entities.move(dt,camera_pivot.position,tour!=null,EYE_HEIGHT,self)
+	brushes.prototypes.update(self)
+	terrain.engravings.detail(camera,frame_budget)
+	brushes.assets.trim_detail(self,frame_budget)
 	if lighting.rays:
 		lighting.rays.submit(self)
 	if lighting.optics:
-		lighting.optics.scatter.publish(camera.global_position,frame_budget)
+		lighting.optics.scatter.publish(frame_budget,camera)
 		lighting.optics.submit(self,dt)
 	elapsed += dt
 	if elapsed > .08:
@@ -1321,6 +1652,8 @@ func _process(dt: float) -> void:
 		hud.queue_redraw()
 		elapsed = 0
 
+	startup.present(self)
+	terrain.effects.clear()
 	frame_budget.finish()
 
 
@@ -1335,4 +1668,7 @@ func _exit_tree() -> void:
 		RenderingServer.call_on_render_thread(lighting.optics.close)
 	end_look(false)
 	stream.close()
-	terrain.surface.close()
+	brushes.prototypes.close()
+	brushes.assets.close()
+	brushes.resident.jobs.close()
+	terrain.close()

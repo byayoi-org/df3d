@@ -53,14 +53,14 @@ def serpent(m, kind):
 
 
 def arthropod(m, kind):
-    crab, insect = kind=="crab",kind=="insect"
-    color = "b45127" if crab else "295449" if insect else "513b33"
+    crab = kind=="crab"
+    color = "b45127" if crab else "513b33"
     m.oval((0,.196,0),(.312,.152,.299 if crab else .184),color,finish=.49,sides=20,rings=14)
     if not crab:
         m.oval((.27,.184,0),(.142,.128,.149),"372727",finish=.48)
         m.oval((-.204,.251,0),(.219,.179,.18),color,finish=.51)
     for s in SIDES:
-        for i in range(3 if insect else 4):
+        for i in range(4):
             p = i*.143-.201
             m.stroke([(p,.194,.091*s,.048),(p*1.6,.32,(.358-p*p)*s,.039),
                       (p*2.22,.286,.459*s,.028),(p*2.55,.043,.505*s,.02),
@@ -75,8 +75,6 @@ def arthropod(m, kind):
         else:
             m.eye((.368,.225,s*.072),.034,"b0472a")
             m.stroke([(.347,.148,s*.074,.036),(.419,.105,s*.069,.023),(.406,.066,s*.02,.002)],"977559")
-            if insect:
-                m.stroke([(.318,.24,.068*s,.016),(.552,.351,.174*s,.009),(.699,.313,.267*s,.002)],color)
 
 
 def swimmer(m, kind):
@@ -117,7 +115,7 @@ def cave(m, kind):
         m.oval((0,.653,0),(.261,.16,.267),"774875",sides=24,rings=14)
         return
     bat = kind=="bat"
-    base = "4c3836" if bat else "ae543c" if kind=="crundle" else "434759"
+    base = "4c3836" if bat else "ae543c"
     m.mass((0,.41,0),(.173,.314,.194),-24)
     m.mass((.128,.702,0),(.184,.151,.15),-16)
     m.mass((.267,.642,0),(.119,.074,.115),-12)

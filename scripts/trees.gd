@@ -113,43 +113,28 @@ func _init() -> void:
 
 
 func initialize(brushes, surface, foliage: ShaderMaterial) -> void:
-	var trunk := CylinderMesh.new()
-	trunk.top_radius = .42
-	trunk.bottom_radius = .54
-	trunk.height = 1.0
-	trunk.radial_segments = 8
-	trunk.rings = 0
-	trunk.material = brushes.shader
-	Rays.retain(trunk,trunk.surface_get_arrays(0))
-	brushes.meshes.far_stem = trunk
 	# These shoots are thinner than a density sample. Keep a shared, bent
 	# mesh between the last solid limb and each successive crown joint.
 	var twig := Crown.new("shoot")
 	twig.sprig(Vector3.ZERO, Vector3.UP, Color.WHITE, .044, .018)
 	brushes.meshes.shoot = twig.build("shoot", brushes.shader, 0)
-	var cap := SphereMesh.new()
-	cap.radial_segments = 10
-	cap.rings = 5
-	cap.material = brushes.shader
-	Rays.retain(cap,cap.surface_get_arrays(0))
-	brushes.meshes.far_cap = cap
 	for material: ShaderMaterial in [brushes.shader, surface.material]:
 		material.set_shader_parameter("tree_paint", palette)
 		material.set_shader_parameter("tree_grain", foliage.get_shader_parameter("grain"))
 	for key in ["shelves", "spores", "tubes", "thorns", "needles", "catkins", "fans", "plumes",
 			"fronds", "roundleaf", "citrus", "orchard"]:
-		var crown := Crown.new(key)
-		crown.grow(key)
-		brushes.meshes[key] = crown.build(key, foliage, Rays.FOLIAGE)
+		var crown_mesh := Crown.new(key)
+		crown_mesh.grow(key)
+		brushes.meshes[key] = crown_mesh.build(key, foliage, Rays.FOLIAGE)
 		if key not in ["shelves", "spores", "tubes"]:
-			crown.shrink_to_sapling(key)
-			brushes.meshes["young_" + key] = crown.build("young_" + key, foliage, Rays.FOLIAGE)
+			crown_mesh.shrink_to_sapling(key)
+			brushes.meshes["young_" + key] = crown_mesh.build("young_" + key, foliage, Rays.FOLIAGE)
 	for token in SPECIES:
 		if SPECIES[token].size() <= 4:
 			continue
 		var key: String = "bud_" + token
 		var bud := Crown.new(key)
-		bud.bud(SPECIES[token][3], Color(SPECIES[token][1]), Color(SPECIES[token][4]))
+		bud.grow_bud(SPECIES[token][3], Color(SPECIES[token][1]), Color(SPECIES[token][4]))
 		brushes.meshes[key] = bud.build(key, foliage, Rays.FOLIAGE)
 
 
@@ -177,8 +162,9 @@ func label(code: int) -> String:
 	return SPECIES[token][0] if SPECIES.has(token) else token.replace("_", " ").to_lower()
 
 
-static func pack(form: int, style: Dictionary, seed_n: int) -> int:
-	var width: int = style.diameter | (128 if style.fungus else 0)
+static func pack(form: int, style: Dictionary, seed_n: int, area: float) -> int:
+	var diameter := clampi(roundi(style.diameter*sqrt(.63+.36*area)),72,127)
+	var width: int = diameter | (128 if style.fungus else 0)
 	return form | (style.slot << 8) | (width << 16) | ((seed_n & 15) << 28)
 
 
@@ -204,13 +190,6 @@ func cap_tile(terrain, x: int, y: int, z: int, shape: String, code: int, dead: b
 	return form | (style.cap << 8) | (int(crowded) << 16) | (sides << 24)
 
 
-static func segment(batch, start: Vector3, end: Vector3, width: float, slot: int) -> void:
-	var delta := end - start
-	var basis := Basis(Quaternion(Vector3.UP, delta.normalized()))
-	var scale := Vector3(width, delta.length() + .32 * width, width)
-	batch.put_basis("far_stem", (start + end) * .5, basis.scaled_local(scale), BARK, -1, 1, slot)
-
-
 static func shoot(batch, start: Vector3, end: Vector3, girth: float, style: Dictionary, seed_n: int) -> void:
 	var delta := end - start
 	var width: float = girth * style.diameter * .01
@@ -219,7 +198,19 @@ static func shoot(batch, start: Vector3, end: Vector3, girth: float, style: Dict
 			BARK, -1, 1, style.slot)
 
 
-func crown(batch, p: Vector3, shape: String, style: Dictionary, seed_n: int, _distant: bool, overlay: bool) -> void:
+static func root_plate(batch, origin: Vector3, style: Dictionary, plant: int, joined: int) -> void:
+	for j in 6:
+		var a := TAU*(j+(plant&255)/255.)/6.
+		var d := Vector3(cos(a),0.,sin(a))
+		var side := posmod(roundi(atan2(d.x,d.z)*2./PI),4)
+		if joined&(1<<side):
+			continue
+		var length := .64+.21*((plant>>(j*3))&7)/7.
+		var b := Basis(Vector3.UP,-a).scaled_local(Vector3(length,style.diameter*.014,.9))
+		batch.put_basis("tree_root",origin+d*.25+Vector3.UP*.009,b,BARK,-1,.95,style.slot)
+
+
+func crown(batch, p: Vector3, shape: String, style: Dictionary, seed_n: int, plant: int) -> void:
 	var key: String = style.crown
 	if not key:
 		return
@@ -228,10 +219,6 @@ func crown(batch, p: Vector3, shape: String, style: Dictionary, seed_n: int, _di
 	var variation := (seed_n % 101) / 100.0
 	var shade := .91 + variation * .18
 	var width := (1.02 if shape == "BRANCH" else 1.16) + variation * .22
-	# Procedural crowns have their own mesh LODs. The persistent base
-	# section owns them at both distances, never the fine overlay as well.
-	if overlay:
-		return
 	if not spray:
 		if key not in ["shelves", "thorns", "tubes", "spores"] or shape not in ["WALL", "RAMP"]:
 			return
@@ -243,7 +230,7 @@ func crown(batch, p: Vector3, shape: String, style: Dictionary, seed_n: int, _di
 	var scale := Vector3(width, width if style.fungus else .94, width)
 	# vegetation.gdshader uses -1 for swaying crowns, +1 for rigid fungi
 	# and 0 for ground vegetation, which keeps the local tile's skylight.
-	batch.put(key, p, scale, 0, (style.warm + seed_n % 101) >> 1, shade, 1 if style.fungus else -1, turn)
+	batch.put(key, p, scale, 0, (style.warm + seed_n % 101) >> 1, shade, 1 if style.fungus else -1-(plant&255), turn)
 
 
 func sapling(batch, p: Vector3, code: int, seed_n: int, dead: bool) -> bool:

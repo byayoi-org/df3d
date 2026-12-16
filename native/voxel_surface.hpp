@@ -162,18 +162,35 @@ class Surface {
     std::vector<uint32_t> cells;
     std::array<ptrdiff_t, 8> offsets;
 
+    float scalar(ptrdiff_t index) {
+        float &value=field[index];
+        if (value==std::numeric_limits<float>::infinity()) value=grid.scalar(index);
+        return value;
+    }
+    bool solid(ptrdiff_t index) {
+        // Smoothing contributes at most 0.25 to 1.5 * shape and the
+        // final blend preserves its sign. Outside the middle third the
+        // density alone therefore decides whether an edge crosses.
+        const int density=grid.samples[index] >> 8;
+        if (density<85) return false;
+        if (density>170) return true;
+        return scalar(index)<0;
+    }
     uint32_t vertex(ptrdiff_t cell) {
         auto &cached = cells[cell];
         if (cached != UINT32_MAX) return cached;
+        // Only cells used by a face need the full 27-sample stencil.
+        float values[8];
+        for (int i=0;i<8;++i) values[i]=scalar(cell+offsets[i]);
         Point local{}, normal{};
         int crossings = 0;
         for (int start = 0; start < 8; ++start) {
-            const float first = field[cell + offsets[start]];
+            const float first = values[start];
             for (int axis = 0; axis < 3; ++axis) {
                 normal[axis] += (corner(start, axis) - .5f) * first;
                 if (corner(start, axis)) continue;
                 const int end = start | (1 << axis);
-                const float second = field[cell + offsets[end]];
+                const float second = values[end];
                 if ((first < 0) == (second < 0)) continue;
                 for (int component = 0; component < 3; ++component)
                     local[component] += (corner(start, component) * second - corner(end, component) * first) / (second - first);
@@ -199,7 +216,8 @@ class Surface {
         }
         mesh.vertices.push_back(position);
         mesh.normals.push_back(normal);
-        mesh.layers.push_back(material_weights(grid, cell, local, normal, mesh, wide));
+        auto layers=material_weights(grid, cell, local, normal, mesh, wide);
+        if (grid.styles.empty()) mesh.layers.push_back(layers);
         return cached;
     }
 
@@ -217,27 +235,23 @@ class Surface {
         mesh.indices.insert(mesh.indices.end(), {quad[0], quad[1], quad[2], quad[0], quad[2], quad[3]});
     }
 public:
-    explicit Surface(const Grid &input, bool expanded = false, bool keepCells=false) : grid(input), wide(expanded), provenance(keepCells), field(grid.samples.size()), cells(field.size(), UINT32_MAX) {
+    explicit Surface(const Grid &input, bool expanded = false, bool keepCells=false) :
+        grid(input), wide(expanded), provenance(keepCells),
+        field(grid.samples.size(),std::numeric_limits<float>::infinity()), cells(field.size(), UINT32_MAX) {
         for (int index = 0; index < 8; ++index)
             offsets[index] = grid.at(corner(index, 0), corner(index, 1), corner(index, 2));
     }
     Mesh build() {
         const auto &size = grid.size;
-        for (int depth = halo - 1; depth <= size[2] - halo; ++depth)
-            for (int row = halo - 1; row <= size[1] - halo; ++row)
-                for (int col = halo - 1; col <= size[0] - halo; ++col) {
-                    const auto index = grid.at(col, row, depth);
-                    field[index] = grid.scalar(index);
-                }
         for (int depth = halo; depth < size[2] - halo; ++depth)
             for (int row = halo; row < size[1] - halo; ++row)
                 for (int col = halo; col < size[0] - halo; ++col) {
                     const auto index = grid.at(col, row, depth);
-                    if (field[index] >= 0 || (!grid.owned.empty() && !grid.owned[index])) continue;
+                    if ((!grid.owned.empty() && !grid.owned[index]) || !solid(index)) continue;
                     for (int axis = 0; axis < 3; ++axis) {
                         const auto step = grid.stride[axis];
-                        if (field[index + step] >= 0) face(index, axis, false);
-                        if (field[index - step] >= 0) face(index - step, axis, true);
+                        if (!solid(index + step)) face(index, axis, false);
+                        if (!solid(index - step)) face(index - step, axis, true);
                     }
                 }
         return std::move(mesh);

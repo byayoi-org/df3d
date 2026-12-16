@@ -18,8 +18,12 @@ void sky() {
 	vec3 scattered = (.75*(1.+mu*mu)*molecules+phase*aerosol+diffuse)*1.48;
 	vec3 haze = mix(vec3(.64,.68,.71),vec3(.24,.28,.33),sqrt(height));
 	vec3 air = mix(scattered,haze,overcast*.8);
-	float disc = 1.-smoothstep(.0041,.0056,length(EYEDIR-solar));
-	air += disc*sun_filter*16.*(1.-overcast);
+	// The directional light already supplies the shadowed solar highlight.
+	// Keep the tiny, bright disc out of the filtered environment map.
+	if (!AT_CUBEMAP_PASS) {
+		float disc = 1.-smoothstep(.0041,.0056,length(EYEDIR-solar));
+		air += disc*sun_filter*16.*(1.-overcast);
+	}
 	vec3 ground = vec3(.068,.058,.048)*(1.+.6*EYEDIR.y);
 	vec3 day = mix(ground,air,smoothstep(-.11,.01,EYEDIR.y));
 	COLOR = day*daylight+vec3(.003,.006,.014)*(1.-daylight);

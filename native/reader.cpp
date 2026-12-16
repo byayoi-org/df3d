@@ -375,6 +375,7 @@ struct Reader {
     void reset(Map m) {
         map = m;
         revisions.clear();
+        surveys.clear();survey_cursor=0;
         airReadings.clear();
         sent_units.clear();
         recent_units.clear();recent_objects.clear();recent_works.clear();profiles.clear();
@@ -569,6 +570,7 @@ struct Reader {
             refresh_trees();
         }
         refresh_constructions();
+        if (full||surveys.empty()) survey_grid();
         for(int id:select_blocks()){
             BlockData raw{};
             auto ptr=pointers[id];
@@ -1531,7 +1533,7 @@ struct Reader {
                 try {name=type(at<Addr>(buf,0));} catch(const Lost &){continue;}
                 if (!name.starts_with(building ? "building_" : "item_"))
                     continue;
-                if (name == "building_workshop" || name == "building_door" || name == "building_hatch")
+                if (name == "building_workshop")
                     sub = at<int16_t>(buf, 0x148);
                 auto &row=pending[p];
                 row.vptr=at<Addr>(buf,0);row.building=building;row.refreshed=transport::sequence;
@@ -1552,8 +1554,10 @@ struct Reader {
                     mounts.insert(row.mounted.begin(),row.mounted.end());
                 }else if(sub==-2)row.parent=mounts.at(id).building;
                 auto begin=out.size(),art_begin=statues.size();
-                if (name == "building_door" || name == "building_hatch") {
-                    sources[id]={p,at<Addr>(buf,0),x,y,z};
+                if (building && actuated(name)) {
+                    bool bridge=name=="building_bridge";
+                    sub=gate_state(buf,bridge);
+                    sources[id]={p,at<Addr>(buf,0),x,y,z,bridge};
                     next_gates[id]=sub;
                     if(!gates.contains(id)||gates.at(id)!=sub){
                         append(gate_changes,id);

@@ -52,19 +52,19 @@ func _ready() -> void:
 
 
 func fixture(at: Vector3i) -> String:
-	if not entities.details.has(at) or entities.details[at][1] <= 0:
-		return ""
-	return entities.objects.get(at, "")
+	return entities.fixture_at(at)
 
 
 func can_land(at: Vector3i) -> bool:
 	if not terrain.known(at) or terrain.get_cell(at.x,at.y,at.z)&(7<<16):
 		return false
+	var kind := fixture(at)
+	if kind in DECKS:
+		return kind!="building_bridge" or (entities.details[at][2]&1)==0
 	var info: Array = terrain.tile_info(at.x,at.y,at.z)
 	if info[0] not in ["FLOOR","PEBBLES","SHRUB","SAPLING","BROOK_TOP"] or info[1] in ["TREE","ROOT","MUSHROOM"]:
 		return false
-	var kind := fixture(at)
-	return kind.is_empty() or kind in DECKS or kind in ["building_road_paved","building_road_dirt","building_farmplot"]
+	return kind.is_empty() or kind in ["building_road_paved","building_road_dirt","building_farmplot"]
 
 
 func clear_for_eye(at: Vector3i, height: float) -> bool:
@@ -72,8 +72,8 @@ func clear_for_eye(at: Vector3i, height: float) -> bool:
 		return false
 	var center := Vector3(at.x+.5,at.z+height,at.y+.5)
 	var page := Vector3i(at.x>>3,at.y>>3,at.z)
-	for box: AABB in entities.obstacles.get(page,[]):
-		if box.grow(RADIUS).has_point(center):
+	for obstacle: AABB in entities.obstacles.get(page,[]):
+		if obstacle.grow(RADIUS).has_point(center):
 			return false
 	return true
 
@@ -112,8 +112,8 @@ func arrival_path(eye: Vector3, height: float) -> void:
 	var last := eye
 	for point in arrival:
 		var page := Vector3i(floori(point.x/8),floori(point.z/8),floori(point.y))
-		for box: AABB in entities.obstacles.get(page,[]):
-			if box.grow(.055).intersects_segment(last,point)!=null:
+		for obstacle: AABB in entities.obstacles.get(page,[]):
+			if obstacle.grow(.055).intersects_segment(last,point)!=null:
 				arrival.clear()
 				return
 		arrival_speed += point.distance_to(last)
@@ -145,7 +145,7 @@ func find_spawn(point: Vector3) -> Vector3:
 	var occupied := {}
 	for actor in entities.actors.values():
 		var target: Vector3 = actor.target
-		occupied[Vector3i(target.x, target.z, target.y)] = true
+		occupied[Vector3i(floori(target.x), floori(target.z), floori(target.y))] = true
 	for key: Vector3i in terrain.blocks:
 		if key.z > top or absf(key.x * 16 + 8 - point.x) > 20 or absf(key.y * 16 + 8 - point.z) > 20:
 			continue
@@ -174,9 +174,9 @@ func find_spawn(point: Vector3) -> Vector3:
 
 
 func solid(shape: Shape3D, center: Vector3) -> void:
-	var owner := patch.create_shape_owner(patch)
-	patch.shape_owner_set_transform(owner, Transform3D(Basis.IDENTITY, center))
-	patch.shape_owner_add_shape(owner, shape)
+	var shape_owner := patch.create_shape_owner(patch)
+	patch.shape_owner_set_transform(shape_owner, Transform3D(Basis.IDENTITY, center))
+	patch.shape_owner_add_shape(shape_owner, shape)
 
 
 func box(center: Vector3, size: Vector3) -> void:
@@ -271,7 +271,7 @@ func tile(at: Vector3i) -> void:
 			var pose: Transform3D = joint.frame if kind=="building_door" else joint.down
 			if not joint.shut:
 				pose = joint.swing*pose
-			var bounds: AABB = pose*terrain.brushes.meshes[joint.kind].get_aabb()
+			var bounds: AABB = pose*terrain.brushes.prototypes.bounds(joint.mesh)
 			box(bounds.get_center(),bounds.size)
 		elif entities.details[at][2]&16:
 			# A known closed gate can arrive before its render allocation.
@@ -281,9 +281,13 @@ func tile(at: Vector3i) -> void:
 			else:
 				var rotated: bool = entities.wall_at(at.x,at.y-1,at.z) and entities.wall_at(at.x,at.y+1,at.z)
 				box(p+Vector3.UP*.34,Vector3(.08,.68,.72) if rotated else Vector3(.72,.68,.08))
-	if kind in DECKS:
+	if kind=="building_bridge" and entities.details[at][2]&1:
+		var state: int = entities.details[at][2]
+		var direction: Vector3 = preload("res://scripts/fixture_state.gd").EXTENSION[state>>8]
+		box(p-direction*.435+Vector3.UP*.5,Vector3(1.,1.,1.)-direction.abs()*.87)
+	elif kind in DECKS:
 		floor_tile = true
-		depth = .10
+		depth = maxf(depth,.125 if kind=="building_bridge" else .10)
 	if floor_tile:
 		box(p - Vector3.UP * (depth * .5), Vector3(1, depth, 1))
 

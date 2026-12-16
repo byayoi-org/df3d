@@ -11,27 +11,36 @@ layout(push_constant,std430) uniform Frame {
     vec4 eye;
     vec4 bounds;
     ivec4 screen;
+    uvec4 mode;
 } f;
-shared uint prefix[128];
-shared uint total;
+layout(set=0,binding=5,std430) buffer Counts {uvec4 sums[];};
+shared uvec4 prefix[128];
 
-bool needed(int index) {
+bool visible_sample(int index,out float footprint) {
+    footprint=1000.;
     int j=index*4;
     vec3 center=vec3(rows[j].w,rows[j+1].w,rows[j+2].w);
     float scale=max(length(rows[j].xyz),max(length(rows[j+1].xyz),length(rows[j+2].xyz)));
     float radius=scale*f.bounds.w+.024;
-    if (distance(center,f.eye.xyz)<2.+radius||f.eye.w<.5) return true;
-    vec4 p=f.clip*vec4(center,1.);
+    float range_m=distance(center,f.eye.xyz);
+    if (rows[j+3].w>1.5) {
+        float scale_px=f.bounds.z<0.?-f.bounds.z:f.bounds.z/max(.01,range_m);
+        if (scale_px<=17.) { footprint=0.; return false; }
+    }
+    if (range_m<2.+radius||f.eye.w<.5) return true;
+    vec4 p=f.clip*vec4(center-f.eye.xyz,1.);
     vec4 delta=(abs(f.clip[0])+abs(f.clip[1])+abs(f.clip[2]))*radius;
     if (p.w<=delta.w||p.z+delta.z>=p.w-delta.w) return true;
     vec2 uv=.5+.5*p.xy/p.w;
     vec2 extent=.5*(delta.xy+abs(p.xy/p.w)*delta.w)/(p.w-delta.w);
     vec2 resolution=vec2(f.screen.xy);
     vec2 lo=(uv-extent)*resolution-2.,hi=(uv+extent)*resolution+2.;
-    if (any(lessThan(hi,vec2(0.)))||any(greaterThanEqual(lo,resolution))) return false;
+    // Indirect commands are consumed on a later frame. Keep the off-screen
+    // portion of a resident patch ready for a turn. The renderer already
+    // culls entire ranges by their world-space bounds.
     if (any(lessThan(lo,vec2(0.)))||any(greaterThanEqual(hi,resolution))) return true;
-    float pixels=scale*f.bounds.x*length(vec3(f.clip[0].y,f.clip[1].y,f.clip[2].y))*resolution.y*.5/p.w;
-    if (pixels<(prior[index]>0u?.8:1.5)) return false;
+    float pixels=scale*f.bounds.x*length(vec3(f.clip[0].y,f.clip[1].y,f.clip[2].y))*f.bounds.y*.5/p.w;
+    footprint=pixels;
     float closest=(p.z+delta.z)/(p.w-delta.w);
     int offset=0,step_size=2;
     float span=max(hi.x-lo.x,hi.y-lo.y);
@@ -47,32 +56,66 @@ bool needed(int index) {
     return false;
 }
 
-void main() {
-    int lane=int(gl_LocalInvocationID.x);
-    if (lane==0) total=0u;
+uvec4 scan(uint lane,uvec4 value) {
+    prefix[lane]=value;
     barrier();
-    for (int base=0;base<f.screen.z;base+=128) {
-        int index=base+lane;
-        uint keep=index<f.screen.z&&needed(index)?1u:0u;
-        if (index<f.screen.z) prior[index]=keep;
-        prefix[lane]=keep;
+    for (uint stride=1u;stride<128u;stride<<=1) {
+        uvec4 addend=lane>=stride?prefix[lane-stride]:uvec4(0u);
         barrier();
-        for (int n=1;n<128;n*=2) {
-            uint addend=lane>=n?prefix[lane-n]:0u;
-            barrier();
-            prefix[lane]+=addend;
-            barrier();
-        }
-        if (keep!=0u) {
-            int dst=4*int(total+prefix[lane]-1u);
-            for (int j=0;j<4;++j) destination[dst+j]=rows[index*4+j];
-        }
-        barrier();
-        if (lane==0) total+=prefix[127];
+        prefix[lane]+=addend;
         barrier();
     }
-    if (lane==0) {
-        for (int surface=0;surface<f.screen.w;++surface)
-            command[5*surface+1]=min(total,uint(f.screen.z));
+    return prefix[lane];
+}
+
+void main() {
+    uint lane=gl_LocalInvocationID.x,group=gl_WorkGroupID.x;
+    uint i=group*128u+lane,n=uint(f.screen.z);
+    uint groups=(n+127u)/128u;
+    if (f.mode.x==0u) {
+        uvec4 vote=uvec4(0);
+        uint lod=3u,age=0u,stamp=0u;
+        if (i<n) {
+            uint old=prior[i],last=old&3u;
+            float footprint;
+            bool clear=visible_sample(int(i),footprint);
+            age=clear?0u:min(2u,((old>>2)&3u)+1u);
+            float px=footprint/max(f.bounds.x,.001);
+            uint target=uint(px*.005<.7)+uint(px*.017<.7);
+            target=min(target,f.mode.z-1u);
+            if (last<target) {
+                stamp=old>>4;
+                if (stamp==0u) stamp=f.mode.w;
+                if (((f.mode.w-stamp)&0xfffffu)<350u) target=last;
+                else stamp=0u;
+            } else if (last<3u) {
+                if (target<last && px*(last==2u?.017:.005)<=1.2) target=last;
+            }
+            if (age<2u && footprint>(last==3u?1.2:.7)) {
+                lod=target;
+                vote[lod]=1u;
+            }
+            prior[i]=lod|(age<<2)|(stamp<<4);
+        }
+        uvec4 local=scan(lane,vote);
+        if (i<n) sums[groups+i]=local-vote;
+        if (lane==127u) sums[group]=local;
+    } else if (f.mode.x==1u) {
+        uvec4 total=uvec4(0);
+        for (uint base=0u;base<groups;base+=128u) {
+            uint j=base+lane;
+            uvec4 value=j<groups?sums[j]:uvec4(0);
+            uvec4 sum=scan(lane,value);
+            if (j<groups) sums[j]=total+sum-value;
+            total+=prefix[127];
+            barrier();
+        }
+        if (lane==0u) sums[groups+n]=total;
+    } else {
+        uint bucket=f.mode.y;
+        if (i==0u) command[1]=min(n,sums[groups+n][bucket]);
+        if (i>=n||(prior[i]&3u)!=bucket) return;
+        uint dst=sums[group][bucket]+sums[groups+i][bucket];
+        if (dst<n) for (uint j=0u;j<4u;++j) destination[dst*4u+j]=rows[i*4u+j];
     }
 }

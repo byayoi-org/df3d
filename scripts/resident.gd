@@ -8,6 +8,8 @@ const CHILD := 103
 const BABY := 104
 var trim_material := ShaderMaterial.new()
 var trim_meshes := {}
+var pending := {}
+var jobs := preload("res://scripts/model_jobs.gd").new()
 var skin := Skin.new()
 var rest: Array[Transform3D] = []
 var parents := PackedInt32Array()
@@ -56,26 +58,32 @@ func add_part(skeleton: Skeleton3D, key: String, mesh: Mesh) -> MeshInstance3D:
 	return instance
 
 
-func turn(skeleton: Skeleton3D, bone: int, axis: Vector3, degrees: float) -> void:
-	var parent := skeleton.get_bone_parent(bone)
+func turn(skeleton: Skeleton3D, bone_index: int, axis: Vector3, degrees: float) -> void:
+	var parent := skeleton.get_bone_parent(bone_index)
 	var local := (skin.get_bind_pose(parent).basis * axis).normalized()
 	var rotation := Quaternion(local, deg_to_rad(degrees))
-	skeleton.set_bone_pose_rotation(bone, rotation * skeleton.get_bone_pose_rotation(bone))
+	skeleton.set_bone_pose_rotation(bone_index, rotation * skeleton.get_bone_pose_rotation(bone_index))
 
 
-func relax(skeleton: Skeleton3D) -> void:
+func relax(skeleton: Skeleton3D, look: Dictionary) -> void:
 	# Neutral resting pose for every resident.
 	for side in 2:
 		var offset := side*18
 		var sign_x := 1 if side == 0 else -1
-		var bend := 17
+		var grasp := 0.
+		for item in look.get("worn",[]):
+			if item.part==("RH" if side==0 else "LH") and item.type in ["item_goblet","item_bucket","item_flask","item_book","item_bag","item_tool"]:
+				grasp = .58 if item.type=="item_book" else 1.
+		var bend := 17.+grasp*42.
+		turn(skeleton,16+offset,Vector3.UP,-34.*grasp*sign_x)
+		turn(skeleton,17+offset,Vector3.BACK,28.*grasp*sign_x)
 		turn(skeleton, 13+offset, Vector3.BACK, 3*sign_x)
 		turn(skeleton, 13+offset, Vector3.RIGHT, bend*.36)
 		turn(skeleton, 14+offset, Vector3.RIGHT, -bend)
 		for first in [19,22,25,28]:
-			turn(skeleton, first+offset, Vector3.BACK, 9*sign_x)
-			turn(skeleton, first+offset+1, Vector3.BACK, 22*sign_x)
-			turn(skeleton, first+offset+2, Vector3.BACK, 14*sign_x)
+			turn(skeleton, first+offset, Vector3.BACK, (9+49*grasp)*sign_x)
+			turn(skeleton, first+offset+1, Vector3.BACK, (22+51*grasp)*sign_x)
+			turn(skeleton, first+offset+2, Vector3.BACK, (14+22*grasp)*sign_x)
 
 
 func tint(rgb: int, w := 0.0) -> Vector4:
@@ -87,9 +95,39 @@ func tint(rgb: int, w := 0.0) -> Vector4:
 func part(skeleton: Skeleton3D, label: String, key: String) -> MeshInstance3D:
 	var fit: int = skeleton.get_meta("fit",0)
 	var cache_key := key+"@"+str(fit)
-	if not trim_meshes.has(cache_key):
-		trim_meshes[cache_key] = Wardrobe.new().build(key,trim_material,fit)
-	return add_part(skeleton,label,trim_meshes[cache_key])
+	if trim_meshes.has(cache_key):
+		return add_part(skeleton,label,trim_meshes[cache_key])
+	var target := add_part(skeleton,label,null)
+	skeleton.set_meta(&"pending",int(skeleton.get_meta(&"pending",0))+1)
+	skeleton.visible = false
+	if not pending.has(cache_key):
+		pending[cache_key] = []
+		var tailor := Wardrobe.new()
+		jobs.enqueue(cache_key,tailor.tailor.bind(key,fit),publish_part.bind(cache_key,key))
+	pending[cache_key].append(weakref(target))
+	return target
+
+
+func publish_part(packet: Dictionary, cache_key: String, key: String) -> void:
+	var mesh: ArrayMesh
+	if not packet.meshes.is_empty():
+		mesh = Wardrobe.upload(key,trim_material,packet)
+		trim_meshes[cache_key] = mesh
+	for ref: WeakRef in pending[cache_key]:
+		var target := ref.get_ref() as MeshInstance3D
+		if not target or not target.is_inside_tree():
+			continue
+		target.mesh = mesh
+		var skeleton := target.get_parent() as Skeleton3D
+		if mesh and target.has_meta(&"decoration"):
+			decorate(skeleton,target,target.get_meta(&"decoration"))
+			target.remove_meta(&"decoration")
+		var left := int(skeleton.get_meta(&"pending"))-1
+		skeleton.set_meta(&"pending",left)
+		skeleton.visible = left==0
+	pending.erase(cache_key)
+	if trim_meshes.size()>384:
+		trim_meshes.erase(trim_meshes.keys()[0])
 
 
 func head(skeleton: Skeleton3D, look: Dictionary, complexion: Vector4) -> void:
@@ -110,7 +148,9 @@ func head(skeleton: Skeleton3D, look: Dictionary, complexion: Vector4) -> void:
 		var f: PackedByteArray = look.face
 		face.set_instance_shader_parameter("eyes",Vector4(f[0],f[1],f[2],f[3])*.01-Vector4.ONE)
 		face.set_instance_shader_parameter("nose",Vector4(f[5],f[6],f[7],f[8])*.01-Vector4.ONE)
-		face.set_instance_shader_parameter("shape",Vector4(f[4]*.01-1,f[9]*.01-1,skeleton.get_meta("fit"),ear_lobe))
+		var shape := Vector4(f[4]*.01-1,f[9]*.01-1,skeleton.get_meta("fit"),ear_lobe)
+		skeleton.set_meta(&"face_shape",shape)
+		face.set_instance_shader_parameter("shape",shape)
 	for area in ["hair","beard","moustache","sideburns"]:
 		var style: Vector2i = look.get(area, Vector2i(-1,0))
 		if style.x == 4 or style.y <= 0:
@@ -147,6 +187,9 @@ func cloth(instance: MeshInstance3D, item: Dictionary) -> void:
 
 
 func decorate(skeleton: Skeleton3D, host: MeshInstance3D, item: Dictionary) -> void:
+	if not host.mesh:
+		host.set_meta(&"decoration",item)
+		return
 	var details: Array = item.get("decorations",[])
 	var images := 0
 	var rings := 0
@@ -162,19 +205,27 @@ func decorate(skeleton: Skeleton3D, host: MeshInstance3D, item: Dictionary) -> v
 			continue # unresolved art must never be replaced with another design
 		var idx := rings if detail.kind==4 else image_index
 		var renderer := Embroidery.new()
-		var mesh := renderer.build_relief(item,detail,host.mesh,idx,maxi(1,images),trim_material,skeleton,skin)
+		renderer.fit_panel(item,host.mesh,skeleton,skin)
+		var host_data: Dictionary = host.mesh.get_meta(&"ray_skin")
+		var build_detail := renderer.build_relief.bind(detail,host_data,idx,maxi(1,images))
 		if detail.kind==4:
 			rings+=1
 		elif detail.kind in [0,1]:
 			image_index+=1
-		if not mesh:
-			continue
-		var relief := add_part(skeleton,"detail_%s_%s"%[item.id,i],mesh)
+		var relief := add_part(skeleton,"detail_%s_%s"%[item.id,i],null)
+		var work_key := "detail_"+str(relief.get_instance_id())
+		jobs.enqueue(work_key,build_detail,finish_detail.bind(weakref(relief)))
 		relief.set_meta("parent_item",item.id)
 		relief.set_meta("design",detail)
 		var finish := finish_for(detail)
 		relief.set_instance_shader_parameter("dye",tint(detail.dye if detail.dye>=0 else detail.base,finish))
 		relief.set_instance_shader_parameter("craft",Vector4(detail.quality,item.wear,detail.cloth_quality,detail.dye_quality))
+
+
+func finish_detail(packet: Dictionary, relief_ref: WeakRef) -> void:
+	var instance := relief_ref.get_ref() as MeshInstance3D
+	if instance and not packet.meshes.is_empty():
+		instance.mesh = Wardrobe.upload("detail",trim_material,packet)
 
 
 func dress(skeleton: Skeleton3D, look: Dictionary, complexion: Vector4) -> void:
@@ -193,14 +244,23 @@ func dress(skeleton: Skeleton3D, look: Dictionary, complexion: Vector4) -> void:
 			var name_key: String = kind+"_"+item.part
 			var slot: int = slots.get(name_key,0)
 			slots[name_key] = slot+1
-			var shape: Vector4 = skeleton.get_node("face").get_instance_shader_parameter("shape")
-			var mesh := Accessory.new().build(item,trim_material,slot,skin,headwear,
-				skeleton.has_node("beard"),skeleton.has_node("hair"),shape)
-			if mesh:
-				var ornament := add_part(skeleton,name_key if not slot else name_key+"_"+str(slot),mesh)
-				ornament.set_meta("item_id",item.id)
-				cloth(ornament,item)
-				decorate(skeleton,ornament,item)
+			var shape: Vector4 = skeleton.get_meta(&"face_shape",Vector4.ZERO)
+			var label: String = name_key if not slot else name_key+"_"+str(slot)
+			var beard := skeleton.has_node("beard")
+			var hair := skeleton.has_node("hair")
+			var cache_key := str([label,item.get("parent",""),slot,headwear,beard,hair,shape])
+			var ornament := add_part(skeleton,label,trim_meshes.get(cache_key))
+			if not ornament.mesh:
+				var maker := Accessory.new()
+				if not pending.has(cache_key):
+					pending[cache_key] = []
+					jobs.enqueue(cache_key,maker.build.bind(item,slot,headwear,beard,hair,shape),publish_part.bind(cache_key,kind))
+				pending[cache_key].append(weakref(ornament))
+				skeleton.set_meta(&"pending",int(skeleton.get_meta(&"pending",0))+1)
+				skeleton.visible = false
+			ornament.set_meta("item_id",item.id)
+			cloth(ornament,item)
+			decorate(skeleton,ornament,item)
 			continue
 		if kind.begins_with("ITEM_HELM_"):
 			headwear = true
@@ -274,7 +334,7 @@ func make(short_body: bool, look := {}) -> Node3D:
 		head_size.x *= look.contour[4]*.01
 		head_size.y *= look.contour[5]*.01
 	skeleton.set_bone_pose_scale(Wardrobe.HEAD,head_size*(1.0+.35*(1-growth)))
-	relax(skeleton)
+	relax(skeleton,look)
 	var complexion := tint(look.get("skin",-1))
 	head(skeleton,look,complexion)
 	dress(skeleton,look,complexion)
@@ -282,42 +342,94 @@ func make(short_body: bool, look := {}) -> Node3D:
 	return figure
 
 
+# The stream continues to own the unit root. Store the fitted furniture
+# transform in tile coordinates and move only the visual skeleton.
+func supported_pose(actor: Dictionary, support: Array) -> bool:
+	if support.is_empty() and not actor.has("support"):
+		return false
+	var node: Node3D = actor.node
+	var rig := node.get_child(0) as Skeleton3D
+	if not rig or not rig.visible:
+		return false
+	if actor.get("support",[])!=support:
+		actor.gait = preload("res://scripts/gait.gd").new()
+		actor.stride_weight = 0.
+		actor.stance = Vector2.INF
+		actor.appearance_revision = actor.get("appearance_revision",0)+1
+		rig.basis = Basis.from_scale(rig.scale.abs())
+		rig.position = Vector3.ZERO
+		stride(actor,0.,.016,Vector2.ZERO)
+		if support.is_empty():
+			actor.erase("support")
+			return false
+		actor.support = support
+		var lying: bool = support[2]
+		for side in 2:
+			var hip := 2+side*4
+			var shoulder := 13+side*18
+			turn(rig,hip,Vector3.RIGHT,-8. if lying else -87.)
+			turn(rig,hip+1,Vector3.RIGHT,14. if lying else 91.)
+			turn(rig,hip+2,Vector3.RIGHT,-6. if lying else -4.)
+			turn(rig,shoulder,Vector3.RIGHT,-10. if lying else -23.)
+			turn(rig,shoulder+1,Vector3.RIGHT,-19. if lying else -42.)
+		turn(rig,12,Vector3.RIGHT,7. if lying else 11.)
+	var pose: Transform3D = support[1]
+	var scale := rig.scale.abs()
+	var basis := pose.basis.orthonormalized()
+	var anchor: Vector3
+	if support[2]:
+		anchor = pose*Vector3(0,.352,-.65)+basis.z*(scale.y*1.675)+Vector3.UP*(scale.z*.162)
+		basis = basis*Basis(Vector3.RIGHT,-PI*.5)
+	else:
+		anchor = pose*Vector3(0,.45,.044)-Vector3.UP*(scale.y*.819)
+	rig.transform = node.transform.affine_inverse()*Transform3D(basis.scaled_local(scale),actor.target+anchor)
+	return true
+
+
 # Distance advances the gait. Interpolate toward the captured dressed rest
 # pose on a stop, so two successive samples at the same DF cell never slide.
-func stride(actor: Dictionary, distance: float, dt: float, lod_distance: float) -> void:
+func stride(actor: Dictionary, distance: float, dt: float, soles: Vector2) -> void:
 	var rig_node: Skeleton3D = actor.node.get_child(0) as Skeleton3D
-	if not rig_node:
+	if not rig_node or not rig_node.visible:
 		return
 	var weight: float = actor.get("stride_weight",0.0)
-	if distance<.0001 and weight<=0.0:
+	if distance<.0001 and weight<=0.0 and actor.get("stance",Vector2.ZERO)==soles:
 		return
+	actor.stance = soles
 	var phase: float = actor.get("stride_phase",0.0)
 	var length := maxf(.15,rig_node.scale.y*1.72)
 	phase = fmod(phase + TAU*distance/length,TAU)
 	weight = move_toward(weight,clampf(distance/maxf(.001,dt)*1.7,0.0,1.0),dt*8.0)
 	actor.stride_phase = phase
 	actor.stride_weight = weight
-	actor.pose_age = actor.get("pose_age",0.0)+dt
-	if weight>0 and actor.pose_age < (.1 if lod_distance>25 else (.05 if lod_distance>10 else .0)):
-		return
-	actor.pose_age = 0.0
 	if not actor.has("neutral"):
 		actor.neutral = {}
-		for joint in [2,3,4,6,7,8,13,14,31,32]:
+		for joint in [1,2,3,4,6,7,8,10,11,12,13,14,31,32]:
 			actor.neutral[joint] = rig_node.get_bone_pose_rotation(joint)
 	for joint in actor.neutral:
 		rig_node.set_bone_pose_rotation(joint,actor.neutral[joint])
+	var sway := sin(phase-.42)*weight
+	turn(rig_node,1,Vector3.UP,4.4*sway)
+	turn(rig_node,10,Vector3.UP,-6.1*sway)
+	turn(rig_node,11,Vector3.BACK,2.1*sway)
+	turn(rig_node,12,Vector3.BACK,-1.8*sway)
 	for side in 2:
 		var hip := 2+4*side
 		var shoulder := 13+18*side
 		var a := phase+PI*side
 		var swing := sin(a)
 		var bend := maxf(0.0,cos(a))
-		var thigh := (-24.0*swing-11.0*bend)*weight
-		var knee := (3.0+37.0*bend*bend)*weight
+		var pitch := rad_to_deg(acos(clampf(1.-soles[side]/.798,.6,1.)))
+		var thigh := clampf((-24.0*swing-11.0*bend)*weight-pitch,-71.,31.)
+		var knee := clampf((3.0+37.0*bend*bend)*weight+2.*pitch,0.,116.)
 		turn(rig_node,hip,Vector3.RIGHT,thigh)
 		turn(rig_node,hip+1,Vector3.RIGHT,knee)
-		turn(rig_node,hip+2,Vector3.RIGHT,-thigh-knee+6*bend*weight)
+		turn(rig_node,hip+2,Vector3.RIGHT,clampf(-thigh-knee+6*bend*weight,-48.,43.))
 		turn(rig_node,shoulder,Vector3.RIGHT,17*swing*weight)
 		turn(rig_node,shoulder+1,Vector3.RIGHT,-8*bend*weight)
+		# Keep boot soles level in stance. The bulge is local to the
+		# bending segment and follows the skin under the outer garment.
+		rig_node.set_bone_pose_scale(hip+1,Vector3(1.+.075*weight*bend,1.,1.+.04*weight*bend))
+		rig_node.set_bone_pose_scale(shoulder+1,Vector3(1.,1.+.045*bend*weight,1.+.05*bend*weight))
+		rig_node.set_bone_pose_scale(shoulder,Vector3(1.,1.+.02*absf(swing)*weight,1.))
 	rig_node.position.y = rig_node.scale.y*(.008-.036*sin(phase)*sin(phase)*weight)

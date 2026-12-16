@@ -28,13 +28,63 @@ struct BlockBox {
 struct Window {
     BlockBox box;
     std::vector<int> ids;
+    std::vector<int> unseen;
     std::unordered_map<int, size_t> index;
-    size_t cursor = 0;
+    size_t cursor = 0, near_cursor = 0;
 };
 std::array<Window, 4> windows;
 size_t far_cursor = 0;
 std::unordered_map<int, uint64_t> revisions;
 std::vector<uint64_t> selected_blocks;
+struct Survey {
+    // A column is not a height map. Keep every air interval under its
+    // topmost revealed surface; absent and unread locations stay distinct.
+    enum State : uint8_t { Unread, Absent, Sealed, Air, Exposed };
+    struct Span {int first,last;State kind;};
+    std::vector<State> levels;
+    std::vector<Span> intervals;
+    int highest=-1,next=-1;
+    bool dirty=true;
+    void note(int z,State state) {
+        if (levels[z]==state) return;
+        levels[z]=state; dirty=true;
+    }
+    void rebuild() {
+        if (!dirty) return;
+        dirty=false; intervals.clear();highest=next=-1;
+        for (int z=int(levels.size())-1;z>=0;--z) {
+            State s=levels[z];
+            if (s==Exposed&&highest<0) highest=z;
+            if (s==Unread&&next<0) next=z;
+            if (!intervals.empty()&&intervals.back().kind==s) intervals.back().first=z;
+            else intervals.push_back({z,z,s});
+        }
+    }
+};
+std::vector<Survey> surveys;
+size_t survey_cursor=0;
+void survey_grid() {
+    if (surveys.empty()) {
+        surveys.resize(count_x*count_y);
+        for (auto &column:surveys) column.levels.resize(map.z);
+    }
+    for (size_t id=0;id<pointers.size();++id) {
+        auto &column=surveys[id%surveys.size()];
+        int z=int(id/surveys.size());
+        if (!pointers[id]) column.note(z,Survey::Absent);
+        else if (column.levels[z]==Survey::Absent) column.note(z,Survey::Unread);
+    }
+}
+void observe(int id,const SceneBlock &b,const HiddenRows &hidden) {
+    auto &column=surveys[id%surveys.size()];
+    auto state=Survey::Sealed;
+    for (int j=0;j<256;++j) {
+        if ((hidden[j>>4]>>(j&15))&1) continue;
+        state=Survey::Air;
+        if ((b.cells[j]&65535u)&&(b.cells[j]&(1u<<20))) {state=Survey::Exposed;break;}
+    }
+    column.note(int(id/surveys.size()),state);
+}
 std::vector<int> select_blocks() {
     const auto &req = transport::areas;
     auto f = req.areas[0];
@@ -46,8 +96,9 @@ std::vector<int> select_blocks() {
     f.y = std::clamp(f.y, 0, map.y - 1);
     f.z = std::clamp(f.z, 0, map.z - 1);
     f.radius = std::clamp<int>(f.radius, 16, 512);
-    f.above = std::clamp<int>(f.above, 1, 64);
-    f.below = std::clamp<int>(f.below, 1, 64);
+    f.above = std::min<int>(f.above, map.z - 1 - f.z);
+    f.below = std::min<int>(f.below, f.z);
+    const bool full_height = f.above + f.below + 1 == map.z;
     transport::end.coverage = f;
     if (transport::active(req.areas[0]))
         transport::end.requestGeneration = req.generation;
@@ -75,14 +126,41 @@ std::vector<int> select_blocks() {
             int z = i ? std::clamp(a.z, 0, map.z - 1) : f.z;
             int r = i ? std::min<int>(a.radius, 512) : f.radius;
             next = {{std::max(0, x - r) / 16, std::max(0, y - r) / 16,
-                     std::max(0, z - (i ? std::min<int>(64, a.below) : f.below))},
+                     std::max(0, z - (i ? a.below : f.below))},
                     {std::min(map.x - 1, x + r) / 16 + 1, std::min(map.y - 1, y + r) / 16 + 1,
-                     std::min(map.z, z + (i ? std::min<int>(64, a.above) : f.above) + 1)}};
+                     std::min(map.z, z + (i ? a.above : f.above) + 1)}};
             quota = i ? (a.category == wire::Tracked ? 40 : 28) : 160;
             for (int k = std::max(0, z - 1); k <= std::min(map.z - 1, z + 1); ++k)
                 for (int j = std::max(0, y / 16 - 1); j <= std::min(count_y - 1, y / 16 + 1); ++j)
                     for (int l = std::max(0, x / 16 - 1); l <= std::min(count_x - 1, x / 16 + 1); ++l)
                         add(slot(l, j, k));
+            // Keep local edits responsive while the main cursor spans the entire tower.
+            if (!i && full_height) {
+                // Each sweep reserves both an unread interval and the known
+                // skyline. The independent age cursor below also visits deep
+                // sealed spans and underpasses regardless of roof coverage.
+                int nx=next.hi[0]-next.lo[0],ny=next.hi[1]-next.lo[1];
+                for (int j=0;j<std::min(16,nx*ny);++j) {
+                    int at=survey_cursor++%(nx*ny);
+                    int bx=next.lo[0]+at%nx,by=next.lo[1]+at/nx;
+                    auto &column=surveys[by*count_x+bx];
+                    column.rebuild();
+                    if (column.next>=0) add(slot(bx,by,column.next));
+                    if (column.highest>=0) add(slot(bx,by,column.highest));
+                    for (auto &span:column.intervals) if (span.kind==Survey::Air && span.first<=z+2 && span.last>=z-2) {
+                        add(slot(bx,by,std::clamp(z,span.first,span.last)));
+                        break;
+                    }
+                }
+                constexpr int local = 40;
+                quota -= local;
+                for (int n = 0; n < local; ++n) {
+                    int at = w.near_cursor++ % (5 * 5 * 11);
+                    int bx = x / 16 + at % 5 - 2, by = y / 16 + at / 5 % 5 - 2, bz = z + at / 25 - 5;
+                    if (bx >= 0 && bx < count_x && by >= 0 && by < count_y && bz >= 0 && bz < map.z)
+                        add(slot(bx, by, bz));
+                }
+            }
         }
         w.box.difference(next, [&](int x, int y, int z) {
             int id = slot(x, y, z), last = w.ids.back();
@@ -92,12 +170,35 @@ std::vector<int> select_blocks() {
             w.ids.pop_back();
             w.index.erase(id);
         });
+        auto start=w.unseen.size();
         next.difference(w.box, [&](int x, int y, int z) {
             int id = slot(x, y, z);
             w.index[id] = w.ids.size();
             w.ids.push_back(id);
+            if (!i && pointers[id] && !revisions.contains(id)) w.unseen.push_back(id);
         });
         w.box = next;
+        if (w.unseen.size()!=start) {
+            // Fill a complete neighbourhood before going to the next ring.
+            // On a hillside the next roof can be several levels above the eye.
+            std::erase_if(w.unseen,[&](int id){return !w.index.contains(id);});
+            auto rank=[&](int id) {
+                int dz=id/(count_x*count_y)-f.z;
+                int dx=std::max(0,std::abs(16*(id%count_x)+8-f.x)-8);
+                int dy=std::max(0,std::abs(16*(id/count_x%count_y)+8-f.y)-8);
+                int d2=dx*dx+dy*dy+dz*dz;
+                // A roof directly overhead is as urgent as ground the same distance ahead.
+                int ring=d2<64 ? 0 : d2<1024 ? 1 : d2<4096 ? 2 : 3;
+                return std::tuple{ring,full_height?0:std::abs(dz),d2,id};
+            };
+            std::sort(w.unseen.begin(),w.unseen.end(),[&](int a,int b){return rank(a)>rank(b);});
+            w.unseen.erase(std::unique(w.unseen.begin(),w.unseen.end()),w.unseen.end());
+        }
+        while (!w.unseen.empty() && result.size()<400) {
+            int id=w.unseen.back();
+            w.unseen.pop_back();
+            if (w.index.contains(id) && pointers[id] && !revisions.contains(id)) add(id);
+        }
         for (size_t j = 0; j < std::min<size_t>(quota, w.ids.size()); ++j)
             add(w.ids[w.cursor++ % w.ids.size()]);
     }
@@ -195,6 +296,7 @@ bool delta(int id, const SceneBlock &b, const HiddenRows &hidden, const BlockDat
             return false;
         }
     }
+    observe(id,b,hidden);
     Bytes changed;
     for (int i = 0; i < 256; ++i) {
         auto bit = uint16_t(1u << (i % 16));
@@ -352,7 +454,8 @@ void building_use(Bytes &uses, Inventory &mounts, const std::string &name, Addr 
     bool display = name == "building_display_furniture";
     bool workshop = name == "building_workshop", furnace = name == "building_furnace";
     bool shelf = name == "building_bookcase", table = name == "building_table";
-    if (!zone && !stockpile && !display && !shelf && !table && !furnace && !workshop)
+    bool bed = name == "building_bed", seat = name == "building_chair";
+    if (!zone && !stockpile && !display && !shelf && !table && !furnace && !workshop && !bed && !seat)
         return;
     if (furnace)
         subtype = get<int16_t>(p + df::furnace_kind);
@@ -362,6 +465,22 @@ void building_use(Bytes &uses, Inventory &mounts, const std::string &name, Addr 
     if (zone) {
         users = values<int32_t>(p + df::zone_users, 65535);
         std::erase_if(users, [this](int id) { return !sent_units.contains(id); });
+    }
+    if (bed || seat) {
+        auto occupants = values<int32_t>(p + df::furniture_users, 256);
+        auto modes = values<int16_t>(p + df::furniture_modes, 256);
+        if (occupants.size() != modes.size()) throw Lost{};
+        for (size_t i = 0; i < modes.size(); ++i) {
+            // Sleep, rest and surgery place the patient on the mattress.
+            // A carry reservation or a table assignment alone does not.
+            auto mode = modes[i];
+            if (bed ? (mode!=2 && mode!=3 && mode!=5) : (mode!=0 && mode!=7 && mode!=8)) continue;
+            auto it = sent_units.find(occupants[i]);
+            if (it == sent_units.end()) continue;
+            const auto *unit = it->second.data();
+            if (at<int16_t>(unit,4)==cx && at<int16_t>(unit,6)==cy && at<int16_t>(unit,8)==z)
+                users.push_back(it->first);
+        }
     }
     if (display)
         items = values<int32_t>(p + df::display_items, 65535);
@@ -426,7 +545,7 @@ struct MemberCursor {
     unsigned rotation = 0;
 };
 std::array<MemberCursor, 2> members;
-using HeaderBytes = std::array<uint8_t, 0x14a>;
+using HeaderBytes = std::array<uint8_t, 0x14c>;
 struct Scan {
     std::vector<Addr> list;
     std::unordered_map<Addr, HeaderBytes> headers;
@@ -512,18 +631,31 @@ Scan scanMembers(bool building) {
 struct GateSource {
     Addr address, vptr;
     int x, y, z;
+    bool bridge;
 };
+bool actuated(std::string_view name) {
+    return name=="building_door" || name=="building_hatch" || name=="building_bridge" ||
+           name=="building_floodgate" || name=="building_grate_wall" || name=="building_grate_floor" ||
+           name=="building_bars_vertical" || name=="building_bars_floor";
+}
+// Doors and hatches carry door_flags. Bridge and panel gate_flags use
+// the low byte. The bridge's signed anchor follows its timer in DF.
+int16_t gate_state(const uint8_t *record,bool bridge) {
+    if (!bridge) return at<int16_t>(record,0x148);
+    int anchor=at<int8_t>(record,0x14b);
+    return int16_t(record[0x148]|((anchor>=0 && anchor<=3?anchor+1:0)<<8));
+}
 std::unordered_map<int, GateSource> gate_sources;
 void refresh_gates() {
     Bytes changes;
     for (auto &[id, g] : gate_sources) {
         if (!exposed(g.x, g.y, g.z))
             continue;
-        uint8_t buf[0x14a];
+        uint8_t buf[sizeof(HeaderBytes)];
         if (!copy(g.address, buf, sizeof buf) || at<Addr>(buf, 0) != g.vptr || at<int>(buf, 0x50) != id ||
             at<int>(buf, 8) != g.x || at<int>(buf, 12) != g.y || at<int>(buf, 32) != g.z)
             continue;
-        auto flags = at<int16_t>(buf, 0x148);
+        auto flags = gate_state(buf,g.bridge);
         if (gates[id] == flags)
             continue;
         gates[id] = flags;

@@ -2,9 +2,11 @@ shader_type spatial;
 render_mode cull_disabled, specular_schlick_ggx;
 
 #include "res://shaders/surface.gdshaderinc"
+#include "res://shaders/ground_cover.gdshaderinc"
 
 uniform float wind_time = 0.0;
 uniform float ambient_scale = .5;
+uniform sampler2D blade_mask : filter_linear_mipmap, repeat_disable;
 uniform sampler2D grain : filter_linear_mipmap, repeat_enable;
 varying vec3 point;
 varying vec2 grain_uv;
@@ -13,20 +15,27 @@ varying vec4 paint;
 varying float root;
 
 void vertex() {
+	bool carpet = INSTANCE_CUSTOM.w>1.5;
+	if (carpet) {
+		VERTEX *= sqrt(clump_area(MODEL_MATRIX[3].xyz));
+	}
 	point = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz;
 	// Use one continuous displacement field for wood and leaves, including
 	// their shared attachment points. The root stays below the soil.
 	grain_uv = point.xz + point.y*vec2(.61, .92);
 	float h = max(0.0, point.y - MODEL_MATRIX[3].y);
 	root = 1.0-smoothstep(.0,.07,h);
-	float gust = sin(dot(point.xz, vec2(.86, .65)) + 1.85*wind_time);
+	bool crown = INSTANCE_CUSTOM.w<-.5;
+	float phase = crown ? (-INSTANCE_CUSTOM.w-1.)*.02454369 : 0.;
+	float gust = sin(dot(point.xz, vec2(.86, .65)) + 1.85*wind_time+phase);
 	gust += .35*cos(point.z*3.7 - wind_time*2.65);
-	vec3 breeze = vec3(.93, 0.0, .37) * (gust*h*.036);
-	if (INSTANCE_CUSTOM.w < .5) {
+	float flex = crown ? smoothstep(.02,.42,length(VERTEX))*.43 : h*smoothstep(.0,.064,h);
+	vec3 breeze = vec3(.93, 0.0, .37) * (gust*flex*.036);
+	if (INSTANCE_CUSTOM.w < .5 || carpet) {
 		VERTEX += breeze * MODEL_NORMAL_MATRIX;
 		point = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz;
 	}
-	tint = INSTANCE_CUSTOM;
+	tint = vec4(INSTANCE_CUSTOM.xyz,carpet ? 0. : clamp(INSTANCE_CUSTOM.w,-1.,1.));
 	paint = CUSTOM0;
 }
 
@@ -38,6 +47,7 @@ void fragment() {
 	sun_path = fort_optics ? textureLod(fort_sun_filter,SCREEN_UV,0.).rgb : vec3(1.);
 	// Linear distance across the leaf and along its midrib. Filter out veins
 	// smaller than a pixel so very fine blades don't sparkle in motion.
+	if (abs(paint.a-.33)<.02 && texture(blade_mask,vec2(.5+.5*UV.x,UV.y)).r<.5) discard;
 	float width = abs(UV.x);
 	float detail = 1.0 - smoothstep(.08, .45, fwidth(UV.x) + fwidth(UV.y));
 	vec3 c = paint.rgb;
@@ -105,6 +115,7 @@ void fragment() {
 	n = normalize(n + vec3(fleck, .32*soft, fibre*.7) * vec3(.23, 1.0, .23));
 	NORMAL = mat3(VIEW_MATRIX) * n;
 	leaf_transmission = (fan ? .31 : .44*soft)*(1.0-.7*root);
+	if (abs(paint.a-.15)<.02) leaf_transmission = .37*smoothstep(.62,1.,length(UV));
 	float weather_sky;
 	vec4 field = sample_probes(point,n,abs(tint.w),weather_sky);
 

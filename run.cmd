@@ -75,11 +75,6 @@ move /y "%OUTPUT%" ".local\reader.exe" >nul || (
 )
 :built
 if defined OLD_PATH set "PATH=%OLD_PATH%"
-powershell.exe -NoProfile -NonInteractive -Command "foreach ($name in 'fortress_rays','fortress_optics','fortress_depth','scatter','history') { $shader=Get-ChildItem ('.godot\imported\'+$name+'.glsl-*.res') -ErrorAction SilentlyContinue | Select-Object -First 1; if (!$shader -or $shader.LastWriteTimeUtc -lt (Get-Item ('shaders\'+$name+'.glsl')).LastWriteTimeUtc) { exit 1 } }"
-if errorlevel 1 (
-    "%GODOT%" --headless --path "%CD%" --import --quiet
-    if errorlevel 1 goto failed
-)
 if defined WORLD_MODE goto compiled
 if not defined DFCN_DIR set "DFCN_DIR=%~dp0..\dfcn"
 if not defined PYTHON (
@@ -91,6 +86,10 @@ if defined LOCAL_PYTHON if exist "%LOCAL_PYTHON%" (
     if /i "%PYTHON%"=="%LOCALAPPDATA%\Microsoft\WindowsApps\python.exe" set "PYTHON=%LOCAL_PYTHON%"
 )
 if not defined PYTHON set "PYTHON=python"
+if not defined BLENDER for %%F in (blender.exe) do set "BLENDER=%%~$PATH:F"
+if not defined BLENDER for /d %%D in ("%ProgramFiles%\Blender Foundation\Blender *") do (
+    if exist "%%~fD\blender.exe" set "BLENDER=%%~fD\blender.exe"
+)
 "%PYTHON%" tools\fortress_assets.py
 if errorlevel 1 goto failed
 :compiled

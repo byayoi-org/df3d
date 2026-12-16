@@ -17,7 +17,7 @@ func strand(points: Array, thickness := .045) -> void:
 		last = p
 
 
-func make_inlay(key: String, material: Material, kind: int, image: Dictionary) -> ArrayMesh:
+func carve(kind: int, image: Dictionary) -> Dictionary:
 	match kind:
 		0,1,9:
 			if image:
@@ -36,5 +36,6 @@ func make_inlay(key: String, material: Material, kind: int, image: Dictionary) -
 		5:
 			model.rod(Vector3.ZERO,Vector3.BACK*33,20,Model.BODY,12,3.0)
 	if model.count == 0:
-		return null
-	return model.finish(key,material)
+		return {"bytes":0,"streams":[]}
+	var data := model.tool.commit_to_arrays()
+	return {"bytes":model.count*44+data[Mesh.ARRAY_INDEX].size()*4,"streams":[data]}

@@ -3,10 +3,10 @@ extends "res://scripts/character_mesh.gd"
 const Portrait = preload("res://scripts/resident_head.gd")
 
 
-func build(key: String, material: ShaderMaterial, cut := 0) -> ArrayMesh:
+func tailor(key: String, cut: int) -> Dictionary:
 	fit = cut
 	if not "|" in key:
-		return Portrait.new().build(key,material,fit)
+		return Portrait.new().portrait(key,fit)
 	var fields := key.split("|")
 	var kind := fields[0]
 	var layer := int(fields[1])
@@ -38,7 +38,7 @@ func build(key: String, material: ShaderMaterial, cut := 0) -> ArrayMesh:
 		if upper > 0:
 			for s in [-1,1]:
 				arm(s,kind,upper,layer)
-	return finish(key,material)
+	return prepare()
 
 
 func torso(kind: String, lower: int, layer: int) -> void:
@@ -47,13 +47,13 @@ func torso(kind: String, lower: int, layer: int) -> void:
 	var waist := (180 if plate else 159)+pad+fit*17
 	var chest := 188+pad+fit*14
 	var depth := 155+pad
-	var shoulder := 208+pad+fit*18
+	var shoulder_width := 208+pad+fit*18
 	loft([[989,waist+30,150+pad,-12],[1050,waist+5,125+pad,-16],
 		[1084,waist+4,124+pad,-16],[1120,waist+2,121+pad,-17],
 		[1167,waist-2,119+pad,-17],[1214,waist,125+pad,-21],
 		[1276,chest-14,139+pad,-20],[1340,chest,depth,-21],
-		[1384,chest+8,depth-1,-27],[1435,shoulder,146+pad,-34],
-		[1474,shoulder+1,132+pad,-40],[1495,shoulder-14,121+pad,-42],
+		[1384,chest+8,depth-1,-27],[1435,shoulder_width,146+pad,-34],
+		[1474,shoulder_width+1,132+pad,-40],[1495,shoulder_width-14,121+pad,-42],
 		[1514,150+pad,101+pad,-43],[1527,72+pad,74+pad,-44]],CLOTH,PI,64,.016)
 	# The shaped neckline is sewn from the same fabric as the body.
 	loft([[1509,151+pad,137+pad,-34,0,54],[1517,144+pad,138+pad,-34,0,53],
@@ -72,8 +72,23 @@ func torso(kind: String, lower: int, layer: int) -> void:
 
 func hand(s: int) -> void:
 	joint = shoulder(s)+2
-	cord([Vector4(505*s,1064,-82,32),Vector4(530*s,1025,-79,34),
-		Vector4(557*s,986,-76,31),Vector4(572*s,974,-76,22)],CLOTH,18,1.64)
+	var surface: Array = Cages.parts.hand_cage[0]
+	chart(surface,2)
+	var points: PackedVector3Array = surface[Mesh.ARRAY_VERTEX]
+	var uv: PackedVector2Array = surface[Mesh.ARRAY_TEX_UV]
+	var start := count
+	var axis := Vector3(-.56*s,.828,0).normalized()
+	var palm := Vector3(536*s,1015,-78)
+	for i in points.size():
+		var q := points[i]*3200.
+		var p := palm+axis*q.y+Vector3.BACK*q.x+Vector3.BACK.cross(axis)*q.z
+		second = shoulder(s)+1
+		blend = smoothstep(1028.,1068.,p.y)*.4
+		vertex(p,CLOTH,uv[i].x,uv[i].y,0)
+	for index in surface[Mesh.ARRAY_INDEX]:
+		tool.add_index(start+index)
+	second = -1
+	blend = 0.
 	for finger in 5:
 		for j in 3:
 			joint = shoulder(s)+3+3*finger+j
@@ -218,17 +233,22 @@ func foot(kind: String, s: int, upper: int) -> void:
 
 
 func cloak(short_cape: bool) -> void:
-	var hem := 956 if short_cape else 579
-	for j in 7:
-		var v := j/6.0
-		var row: Array = [[hem,392,234,-76,1.54],[hem+54,385,230,-70,1.49],
-			[1133,350,210,-61,1.2],[1371,313,211,-51,.71],[1470,261,196,-52,.43],
-			[1535,151,142,-39,.24],[1551,76,79,-39,.12]][j]
-		for i in 57:
-			var u := float(i)/56
-			var a := lerpf(row[4],TAU-row[4],u)
-			var r := 1.0+.037*cos(a*15)
-			vertex(Vector3(sin(a)*row[1]*r,row[0],row[3]+cos(a)*row[2]*r),CLOTH,u,v,57)
+	var shell: Array = Cages.parts.mantle_cage[0]
+	var points: PackedVector3Array = shell[Mesh.ARRAY_VERTEX]
+	var uv: PackedVector2Array = shell[Mesh.ARRAY_TEX_UV]
+	chart(shell,3)
+	var start := count
+	second = HIP
+	for i in points.size():
+		var p := points[i]*3200.
+		if short_cape:
+			p.y += 377.*clampf((1371.-p.y)/792.,0.,1.)
+		blend = .81*(1.-smoothstep(878.,1410.,p.y))
+		vertex(p,CLOTH,uv[i].x,uv[i].y,0)
+	for index in shell[Mesh.ARRAY_INDEX]:
+		tool.add_index(start+index)
+	second = -1
+	blend = 0.
 	loft([[1432,288,211,-52,0,86],[1492,265,198,-52,0,63],
 		[1547,188,159,-54,0,47],[1558,77,85,-42,0,21]],CLOTH)
 	loft([[1430,292,215,-52,0,86],[1447,288,214,-52,0,82]],SEAM)

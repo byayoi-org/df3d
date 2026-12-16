@@ -61,6 +61,10 @@ struct Relief {
     }
 
     void carve(Mesh &mesh) const {
+        auto interior=[](Point p) {
+            auto distance=[](float x){return std::abs(x-8.f*std::round(x/8.f));};
+            return std::min(distance(p[0]),distance(p[2]))>.16f;
+        };
         // Keep the mesh density bounded in a hall with many engraved floors.
         // Fine strokes and the distant surface continue to use the full atlas.
         for (int pass = 0; pass < 2; ++pass) {
@@ -68,7 +72,7 @@ struct Relief {
             size_t count = 0;
             for (size_t i=0; i<marked.size(); ++i) {
                 if (uint32_t(mesh.styles[i][3]) & mask_contact) continue;
-                if (!sample(mesh.vertices[i],mesh.normals[i]).cut) continue;
+                if (!interior(mesh.vertices[i])||!sample(mesh.vertices[i],mesh.normals[i]).cut) continue;
                 marked[i] = 1;
                 ++count;
             }
@@ -98,7 +102,7 @@ struct Relief {
             auto &p = mesh.vertices[i];
             auto &n = mesh.normals[i];
             const auto s = sample(p,n);
-            if (!s.cut) continue;
+            if (!s.cut||!interior(p)) continue;
             constexpr float step = 1.f/32;
             const float depth = s.height(s.x,s.y);
             const float dx = (s.height(s.x+step,s.y)-s.height(s.x-step,s.y))/(2*step);

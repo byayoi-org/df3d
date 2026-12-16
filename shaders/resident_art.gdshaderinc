@@ -17,9 +17,14 @@ instance uniform vec4 craft = vec4(0.);
 instance uniform vec4 tailoring = vec4(0.);
 instance uniform vec4 band = vec4(0.);
 varying vec3 point;
+varying vec3 fold_chart;
 
 void vertex() {
-	if (COLOR.a<.04) {
+	fold_chart = CUSTOM0.xyz;
+	if (abs(COLOR.a-.9)<.035) {
+		VERTEX.x -= sign(UV2.x)*.010*eyes.x;
+		VERTEX.y += UV2.y*.0025*eyes.z;
+	} else if (COLOR.a<.04) {
 		float drop = 1.-smoothstep(-1.7,.5,UV2.y);
 		VERTEX.x += drop*.014*max(0.,fibre.x+.13)*sin(UV2.y*6.+UV2.x);
 		VERTEX.x *= 1.+.055*fibre.y*drop;

@@ -8,6 +8,7 @@ uniform vec3 probe_origin;
 uniform bool use_probes = false;
 uniform bool indirect = true;
 
+uniform sampler2DArray probe_openings : filter_linear_mipmap, repeat_disable;
 uniform sampler2D probe_surfaces : filter_nearest, repeat_disable;
 uniform sampler2D probe_links : filter_nearest, repeat_disable;
 uniform bool filtered_probes = true;
@@ -88,6 +89,15 @@ vec4 probe_plane(ivec2 here, ivec2 step_dir, vec2 weight, vec3 normal, vec4 link
 	return sum/total;
 }
 
+const vec3 PROBE_EXTENT = vec3(64.,3.,64.);
+
+// Keep the wall's sky exposure continuous across the edge of the local
+// volume. Reflected room light may only come from inside that volume.
+float probe_margin(vec3 point) {
+	vec3 edge = min(point,PROBE_EXTENT-point);
+	return min(edge.x,min(edge.y,edge.z));
+}
+
 vec4 sample_probes(vec3 p, vec3 normal, float plant, out float weather_sky) {
 	weather_sky = 1.0;
 	if (!use_probes) { return vec4(0.0,0.0,0.0,1.0); }
@@ -98,34 +108,39 @@ vec4 sample_probes(vec3 p, vec3 normal, float plant, out float weather_sky) {
 		float ground = floor(p.y - probe_origin.y + .005);
 		point.y = max(point.y,ground + .001);
 	}
-	vec3 size = vec3(64.0,3.0,64.0);
-	float fade = 0.0;
-	if (any(lessThan(point,vec3(0.0))) || any(greaterThanEqual(point,size))) {
+	float margin = probe_margin(point);
+	if (margin <= -1.) {
 		weather_sky = outside.a;
-		if (plant <= 0.0) { return outside; }
-		// Only fade beyond the volume. Never add fallback sky inside a roofed cell.
-		float distance_to_grid = distance(point,clamp(point,vec3(0.0),size));
-		if (distance_to_grid >= 1.0) { return outside; }
-		fade = mix(1.0,smoothstep(0.0,1.0,distance_to_grid),plant);
-		point = clamp(point,vec3(.5),size-.5);
+		return outside;
 	}
+	// Hold only the exhausted coordinate at the last cell centre. The
+	// other axes must still interpolate along the facade and its openings.
+	point = clamp(point,vec3(.5),PROBE_EXTENT-.5);
+	float fade = smoothstep(0.,1.,-margin);
 	vec3 q = floor(point);
 	ivec2 here = ivec2(int(q.x),int(q.z + q.y*64.0));
 	vec4 field = texelFetch(probes,here,0);
 	weather_sky = field.a;
-	if (!filtered_probes && plant <= 0.0) { return field; }
 	vec4 links = texelFetch(probe_links,here,0);
 	int bits = link_bits(links);
-	if ((bits & 64) == 0) { return outside*fade; }
-	if (!smooth_samples) { return mix(incoming(links,normal,field),outside,fade); }
-	vec3 f = fract(point)-.5;
-	ivec2 dir = ivec2(mix(vec2(-1.0),vec2(1.0),step(vec2(0.0),f.xz)));
-	float next_level = q.y + sign(f.y);
-	float vertical = next_level >= 0.0 && next_level < size.y ? f.y : 0.0;
-	field = probe_plane(here,dir,abs(f.xz),normal,links,field,vertical);
+	if ((bits & 64) == 0) {
+		weather_sky = outside.a*fade;
+		return outside*fade;
+	}
+	if (filtered_probes || plant > 0.) {
+		if (smooth_samples) {
+			vec3 f = fract(point)-.5;
+			ivec2 dir = ivec2(mix(vec2(-1.0),vec2(1.0),step(vec2(0.0),f.xz)));
+			field = probe_plane(here,dir,abs(f.xz),normal,links,field,f.y);
+		} else {
+			field = incoming(links,normal,field);
+		}
+	}
+	field.rgb *= smoothstep(0.,.75,margin);
 	field = mix(field,outside,fade);
 	// Diffuse sky follows connected light samples. Rain and snow still
 	// follow the local roof, with gradual coverage through a canopy.
+	weather_sky = mix(weather_sky,outside.a,fade);
 	if (weather_sky > 0.0) { weather_sky = mix(weather_sky,field.a,plant); }
 	return field;
 }
@@ -153,10 +168,11 @@ vec4 room_reflection(vec3 p, vec3 n, vec3 eye, float rough, vec4 field) {
 		return result;
 	}
 	vec3 start = p+n*.08-probe_origin;
+	float confidence = smoothstep(0.,.75,probe_margin(start));
+	if (confidence <= 0.) { return result; }
 	vec3 ray = reflect(normalize(p-eye),n);
 	ivec3 cell = ivec3(floor(start));
-	ivec3 extent = ivec3(64,3,64);
-	if (any(lessThan(cell,ivec3(0))) || any(greaterThanEqual(cell,extent))) { return result; }
+	ivec3 extent = ivec3(PROBE_EXTENT);
 	ivec3 delta = ivec3(sign(ray));
 	vec3 step_size = 1.0/max(abs(ray),vec3(.00001));
 	vec3 t = mix(fract(start),vec3(1.0)-fract(start),step(vec3(0.0),ray))*step_size;
@@ -164,10 +180,39 @@ vec4 room_reflection(vec3 p, vec3 n, vec3 eye, float rough, vec4 field) {
 	vec4 outgoing = texelFetch(probe_links,src,0);
 	vec3 filter_color = vec3(1.0);
 	int panes = 0;
+	float begin_at = 0.;
 	if ((link_bits(outgoing)&64)==0) { return result; }
 	for (int i=0;i<12;i++) {
 		int axis = t.x<t.y ? (t.x<t.z ? 0 : 2) : (t.y<t.z ? 1 : 2);
 		float travel = t[axis];
+		vec4 pane = texelFetch(probe_surfaces,src,0);
+		if (pane.a>.01 && pane.a<.99) {
+			int kind = pane.a>.25 && pane.a<.75 ? 0 : int(round(25.*min(pane.a,1.-pane.a)));
+			int plane = kind==3 || kind==4 ? 1 : (pane.a>.5 ? 0 : 2);
+			if (abs(ray[plane])>.0001) {
+				float hit = (float(cell[plane])+(plane==1 ? .04 : .5)-start[plane])/ray[plane];
+				if (hit>=begin_at && hit<travel) {
+					vec3 at = start+ray*hit-vec3(cell);
+					vec2 uv = plane==1 ? at.xz : vec2(plane==0 ? 1.-at.z : at.x,at.y/(kind==5 ? 1. : .68));
+					if (any(lessThan(uv,vec2(0.))) || any(greaterThan(uv,vec2(1.)))) { break; }
+					float lod = clamp(log2(max(1.,hit*rough*24.)),0.,6.);
+					float through = textureLod(probe_openings,vec3(uv,float(kind)),lod).r;
+					vec2 slope = plane==1 ? ray.xz : vec2(plane==0 ? -ray.z : ray.x,ray.y/(kind==5 ? 1. : .68));
+					vec2 d = slope*(kind==5 ? .36 : ((kind==0 || kind==6) ? .15 : .04))/ray[plane];
+					if (any(greaterThan(abs(uv-.5)+abs(d),vec2(.5)))) { break; }
+					through = min(through,min(textureLod(probe_openings,vec3(uv+d,float(kind)),lod).r,
+						textureLod(probe_openings,vec3(uv-d,float(kind)),lod).r));
+					if (through<.01) { break; }
+					filter_color *= through;
+					if (kind==0 || kind==6) {
+						panes++;
+						if (panes>2) { break; }
+						filter_color *= pow(mix(vec3(.82),pane.rgb,.3),vec3(1./max(.3,abs(ray[plane]))));
+					}
+				}
+			}
+		}
+		begin_at = travel;
 		if (travel>8.0) { break; }
 		t[axis] += step_size[axis];
 		cell[axis] += delta[axis];
@@ -183,15 +228,9 @@ vec4 room_reflection(vec3 p, vec3 n, vec3 eye, float rough, vec4 field) {
 			normal[axis] = -float(delta[axis]);
 			vec4 light_sample = incoming(outgoing,normal,texelFetch(probes,src,0));
 			vec3 reflected = filter_color*albedo.rgb*(light_sample.rgb + vec3(.46,.52,.6)*light_sample.a);
-			float weight = .38*(1.0-smoothstep(.25,.55,rough))*(1.0-smoothstep(4.0,8.0,travel));
+			float weight = .38*confidence*(1.0-smoothstep(.25,.55,rough))*(1.0-smoothstep(4.0,8.0,travel));
 			float alpha = weight+(1.0-weight)*result.a;
 			return vec4(mix(result.rgb,reflected,weight/max(.001,alpha)),alpha);
-		}
-		vec4 glass = texelFetch(probe_surfaces,dst,0);
-		if (glass.a>.25 && glass.a<.75) {
-			panes++;
-			if (panes>2) { break; }
-			filter_color *= mix(vec3(.82),glass.rgb,.3);
 		}
 		src = dst;
 		outgoing = next_link;
@@ -287,9 +326,14 @@ vec3 normal_layer(vec3 n, vec3 u, vec3 v, vec2 rg) {
 // Screen signals contain incoming light only. The surface owns the BRDF.
 uniform sampler2D fort_local_light : filter_nearest, repeat_disable;
 uniform sampler2D fort_sun_filter : filter_nearest, repeat_disable;
+uniform sampler2D fort_light_guide : filter_nearest, repeat_disable;
+uniform sampler2D fort_edge_map : filter_nearest, repeat_disable;
 uniform sampler2D fort_diffuse : filter_nearest, repeat_disable;
 uniform sampler2D fort_glossy : filter_nearest, repeat_disable;
 uniform sampler2D fort_front : filter_nearest, repeat_disable;
+uniform sampler2D fort_absorb : filter_nearest, repeat_disable;
+uniform sampler2D fort_wet_light : filter_nearest, repeat_disable;
+uniform sampler2D fort_submerged : filter_nearest, repeat_disable;
 uniform sampler2D fort_back : filter_nearest, repeat_disable;
 uniform sampler2D fort_interface_gloss : filter_nearest, repeat_disable;
 
@@ -302,15 +346,41 @@ vec3 local_direct(vec2 uv,vec3 pigment,float metal,float spec) {
 	return diffuse_light.rgb*pigment*(1.-metal)*(1.-f0)+reflected.rgb*f0+grazing;
 }
 
+vec4 incoming_signal(sampler2D signal_map,vec2 uv) {
+	ivec2 dims=textureSize(fort_sun_filter,0);
+	ivec2 pixel=clamp(ivec2(uv*vec2(dims)),ivec2(0),dims-1);
+	ivec2 base=ivec2(texelFetch(fort_edge_map,pixel/16,0).xy);
+	if (base.x>=0) {return texelFetch(signal_map,base+pixel%16,0);}
+	ivec2 center=pixel/2;
+	vec4 plane=texelFetch(fort_light_guide,center,0);
+	if (plane.w<=0.) {return vec4(0.);}
+	vec4 total=vec4(0.);
+	float sum=0.;
+	for(int i=0;i<4;i++) {
+		ivec2 q=min(center+ivec2(i&1,i>>1),textureSize(fort_light_guide,0)-1);
+		vec4 other=texelFetch(fort_light_guide,q,0);
+		vec2 bilinear=1.-abs(vec2(q)-vec2(pixel)*.5);
+		float w=bilinear.x*bilinear.y*smoothstep(.88,.98,dot(other.xyz,plane.xyz));
+		w*=1.-smoothstep(.005+.003*plane.w,.025+.012*plane.w,abs(other.w-plane.w));
+		if(w<=0.) {continue;}
+		ivec2 adjacent=ivec2(texelFetch(fort_edge_map,q/8,0).xy);
+		ivec2 address=adjacent.x<0?q:adjacent+(q*2)%16;
+		vec4 radiance=texelFetch(signal_map,address,0);
+		total+=vec4(radiance.rgb*radiance.a,radiance.a)*w;
+		sum+=w;
+	}
+	return vec4(total.rgb/max(.0001,total.a),total.a/max(.0001,sum));
+}
+
 vec4 surface_diffuse(vec2 uv,vec4 coarse) {
 	if (!fort_optics || !indirect) {return coarse;}
-	vec4 fine = textureLod(fort_diffuse,uv,0.);
+	vec4 fine = incoming_signal(fort_diffuse,uv);
 	return vec4(mix(coarse.rgb,fine.rgb,fine.a),coarse.a);
 }
 
 vec4 surface_gloss(vec2 uv,vec4 coarse) {
 	if (!fort_optics || !indirect) {return coarse;}
-	vec4 incoming_light = textureLod(fort_glossy,uv,0.);
+	vec4 incoming_light = incoming_signal(fort_glossy,uv);
 	float weight = incoming_light.a+(1.-incoming_light.a)*coarse.a;
 	return vec4(mix(coarse.rgb,incoming_light.rgb,incoming_light.a/max(.0001,weight)),weight);
 }
@@ -333,38 +403,48 @@ vec3 segment_light(vec4 a,vec4 b,vec3 radiance) {
 	return max(vec3(0.),b.rgb-a.rgb)/a.a+clamp(b.a/a.a,0.,1.)*radiance;
 }
 
-vec3 interface_light(vec2 screen,vec2 refracted,vec3 vertex,vec3 transmission,vec3 background) {
+vec3 interface_light(vec2 screen,vec2 refracted,vec3 vertex,vec3 transmission,vec3 background,mat4 inv_lens,vec3 room_light,float focus) {
 	if (!fort_optics) {return background*transmission;}
 	vec4 fort_air=prefix_info(0);
 	float fort_near=prefix_info(1).x;
 	float z=-vertex.z;
 	float slope=fort_air.w>.5?1.:length(vertex)/max(.00001,z);
-	float front=max(0.,z-fort_near)*slope;
-	vec4 a=path_prefix(screen,front);
-	if (a.a<.001) {return a.rgb;}
+	vec4 a=path_prefix(screen,max(0.,z-fort_near)*slope);
+	if (a.a<.003) {return a.rgb;}
 	vec4 first=textureLod(fort_front,screen,0.);
-	vec4 next=textureLod(fort_back,refracted,0.);
+	vec4 entry=textureLod(fort_front,refracted,0.);
 	vec4 clear_color=textureLod(fort_clear_hdr,refracted,0.);
-	// Short refracted rays stop before a foreground depth discontinuity.
-	for (int i=1;i<4;i++) {
-		vec2 uv=mix(screen,refracted,float(i)*.25);
-		vec4 sample_color=textureLod(fort_clear_hdr,uv,0.);
-		if (sample_color.a>z+.002 && (clear_color.a<=0.||sample_color.a<clear_color.a-.05)) {
-			refracted=uv;
-			clear_color=sample_color;
-			break;
-		}
+	float hit=abs(entry.r);
+	if (any(lessThan(refracted,vec2(0.)))||any(greaterThanEqual(refracted,vec2(1.)))||
+		first.r*entry.r<=0.||abs(hit-z)>.08+.04*z||(clear_color.a>0.&&clear_color.a<=hit)) {
+		return a.rgb+a.a*transmission*room_light;
 	}
-	float end_at=clear_color.a>0.?max(front,(clear_color.a-fort_near)*slope):fort_air.x;
+	vec4 exit_ray=inv_lens*vec4(refracted*2.-1.,1.,1.);
+	float scale=fort_air.w>.5?1.:length(exit_ray.xyz)/max(.00001,-exit_ray.z);
+	float start=max(0.,hit-fort_near)*scale;
+	vec4 enter=path_prefix(refracted,start);
+	float end_at=clear_color.a>0.?max(start,(clear_color.a-fort_near)*scale):fort_air.x;
 	vec4 b=path_prefix(refracted,end_at);
-	vec3 source=clear_color.rgb;
-	float second=(abs(next.r)-fort_near)*slope;
-	if (abs(abs(first.r)-z)<.045 && second>front+.004 && second<end_at) {
+	vec4 next=textureLod(fort_back,refracted,0.);
+	float second=(abs(next.r)-fort_near)*scale;
+	vec3 source=clear_color.rgb*exp(-textureLod(fort_absorb,refracted,0.).rgb)*(1.+focus);
+	float crossing=textureLod(fort_submerged,refracted,0.).r;
+	float water=max(0.,crossing-fort_near)*scale;
+	vec4 wet=crossing>0.?textureLod(fort_wet_light,refracted,0.):vec4(0.);
+	vec3 water_tr=exp(-vec3(.65625,.24375,.14375)*3.2*abs(wet.a));
+	if (wet.a>0.&&water>=start-.004&&water<end_at) {
+		float exit_at=min(water+wet.a,end_at);
+		vec4 rear=path_prefix(refracted,exit_at);
+		source=wet.rgb+water_tr*segment_light(rear,b,source);
+		end_at=water;
+		b=path_prefix(refracted,end_at);
+	}
+	if (next.r<0.&&second>start+.004&&second<end_at) {
 		vec4 middle=path_prefix(refracted,second);
-		vec3 filter_rgb=next.r<0.?next.gba:exp(-vec3(2.1,.78,.46)*min(1.,end_at-second));
-		source=filter_rgb*segment_light(middle,b,source);
-		if (next.r>0.) {source+=(1.-filter_rgb)*vec3(.018,.105,.13);}
+		source=next.gba*segment_light(middle,b,source);
 		b=middle;
 	}
-	return a.rgb+a.a*transmission*segment_light(a,b,source);
+	vec3 result=a.rgb+a.a*transmission*segment_light(enter,b,source);
+	if (wet.a<0.) {result=wet.rgb+water_tr*result;}
+	return result;
 }

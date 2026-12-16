@@ -1,5 +1,6 @@
 #pragma once
 #include "voxel_relief.hpp"
+#include "surface_lod.hpp"
 
 namespace voxel {
 using Tile = std::array<uint8_t, 4>;
@@ -15,7 +16,7 @@ constexpr int boulder = 10, pebbles = 11;
 constexpr int cap_wall = 12, cap_ramp = 13, cap_floor = 14;
 constexpr int built_slab = 15;
 constexpr int hidden_cell = 128; // Local to the job. No shape or material from DF.
-constexpr float slab_depth = .24f; // Terrain.SLAB_DEPTH, also used by the mask boxes.
+constexpr float slab_depth = .24f; // Terrain.SLAB_DEPTH and the visibility boundary.
 constexpr bool is_tree(int shape) { return shape >= stem && shape <= branch; }
 constexpr bool is_cap(int shape) { return shape >= cap_wall && shape <= cap_floor; }
 constexpr uint32_t grass_soil = 2 | (1 << 5);
@@ -111,13 +112,8 @@ struct Wood {
 
     static int shared_base(const Stack &tiles, int index) {
         if (!(tiles[index][0] & ground)) return 0;
-        int mask = tiles[index][3] & 15;
-        for (int i = 0; i < 4; ++i) {
-            if (!in_bounds(index, steps[i])) continue;
-            const auto &other = tiles[index + steps[i]];
-            if (is_tree(other[0] & 15) && (other[0] & ground) && other[1] == tiles[index][1]) mask |= 1 << i;
-        }
-        return mask;
+        // The owner-aware halo already includes both sides of the seam.
+        return tiles[index][3] & 15;
     }
 
     static int parent(const Tile &tile) {
@@ -159,7 +155,7 @@ struct Wood {
         const float variation = float(tile[3] >> 4) * .009f;
         const float scale = girth(tile);
         if (tile[0] & ground) return (1.63f + variation) * scale;
-        if (shape == branch) return (fungus(tile) ? .63f : .71f) + variation;
+        if (shape == branch) return ((fungus(tile) ? .63f : .71f) + variation) * scale;
         if (!(tile[0] & up)) return (.84f + variation) * scale;
         if (shape == stem) return (1.13f + variation) * scale;
         return ((tile[0] & down ? 1.17f : .95f) + variation) * scale;
@@ -273,53 +269,82 @@ struct Wood {
     }
 };
 
-// Extract once with the full halo. Only split the index stream after fitting
-// the density field, so both sides of a page boundary share identical samples.
-std::array<Mesh,4> partition(Mesh &mesh, const Stack &tiles) {
-    std::array<Mesh,4> pages;
-    std::vector<std::array<uint32_t,4>> remap(mesh.vertices.size());
-    for (size_t first=0; first<mesh.indices.size(); first+=3) {
-        const auto &a = mesh.vertices[mesh.indices[first]];
-        const auto &b = mesh.vertices[mesh.indices[first+1]];
-        const auto &c = mesh.vertices[mesh.indices[first+2]];
-        const int page = (a[0]+b[0]+c[0] >= 24) + 2*(a[2]+b[2]+c[2] >= 24);
-        auto &part = pages[page];
-        for (size_t j=first; j<first+3; ++j) {
-            const auto v = mesh.indices[j];
-            auto &local = remap[v][page];
-            if (!local) {
-                const auto &p = mesh.vertices[v];
-                const auto &n = mesh.normals[v];
-                part.vertices.push_back(p);
-                part.normals.push_back(n);
-                auto attr = mesh.styles[v];
-                // Sample slightly inside the owner. The last float carries two
-                // Q8 weights and eight independent bits of surface treatment.
-                const int x = std::clamp(int(std::floor(p[0]-.075f*n[0]))+1,0,17);
-                const int z = std::clamp(int(std::floor(p[2]-.075f*n[2]))+1,0,17);
-                const int y = std::clamp(int(std::floor(p[1]-.075f*n[1]+.25f))+1,0,2);
-                const int index = x+18*z+area*y;
-                const auto &tile = tiles[index];
-                if ((uint32_t(attr[3]) & mask_contact) && n[1] < -.7f) {
-                    // Match the generic hewn stone on the box underside, even
-                    // when the inward sample falls on the hidden side.
-                    attr = {float(mask_rock),0,0,float(mask_contact | (1u << 16))};
-                } else if (tile[0] != hidden_cell && (tile[0]&15) <= 6) {
-                    const int finish = n[1] < -.5f && cut_roof(tiles,index) ? 1 : tile[0]>>4;
-                    attr[3] += float(finish * 65536u);
-                }
-                part.styles.push_back(attr);
-                local = uint32_t(part.vertices.size());
-            }
-            part.indices.push_back(local-1);
+// Each solid sample owns its surface-net faces. The halo is read-only.
+// Evaluate finish at the same inward position for both owners of a seam.
+inline void finish_surface(Mesh &mesh, const Stack &tiles) {
+    for (size_t v=0;v<mesh.vertices.size();++v) {
+        const auto &p=mesh.vertices[v];
+        const auto &n=mesh.normals[v];
+        auto &attr=mesh.styles[v];
+        int x=std::clamp(int(std::floor(p[0]-.075f*n[0]))+1,0,17);
+        int z=std::clamp(int(std::floor(p[2]-.075f*n[2]))+1,0,17);
+        int y=std::clamp(int(std::floor(p[1]-.075f*n[1]+.25f))+1,0,2);
+        int index=x+18*z+area*y;
+        const auto &tile=tiles[index];
+        if ((uint32_t(attr[3]) & mask_contact) && n[1]<-.7f) {
+            attr={float(mask_rock),0,0,float(mask_contact|(1u<<16))};
+        } else if (tile[0]!=hidden_cell&&(tile[0]&15)<=6) {
+            int finish=n[1]<-.5f&&cut_roof(tiles,index)?1:tile[0]>>4;
+            attr[3]+=float(finish*65536u);
         }
     }
-    return pages;
 }
+
+// A compact-support interpolant keeps the highest octave below the
+// subdivision Nyquist frequency. All lattice indices are absolute.
+inline float strata(float u,float v,float h,uint32_t salt) {
+    auto ease=[](float f){return f*f*(3-2*f);};
+    int x=int(std::floor(u)),y=int(std::floor(v)),z=int(std::floor(h));
+    auto value=[&](int i,int j,int k) {
+        uint32_t a=salt^uint32_t(i)*0x9e3779b9u^uint32_t(j)*0x85ebca6bu^uint32_t(k)*0xc2b2ae35u;
+        a=(a^(a>>16))*0x7feb352du;a=(a^(a>>15))*0x846ca68bu;
+        return float(a^(a>>16))*(2.f/4294967295.f)-1.f;
+    };
+    auto line=[&](int j,int k){return std::lerp(value(x,j,k),value(x+1,j,k),ease(u-x));};
+    auto plane=[&](int k){return std::lerp(line(y,k),line(y+1,k),ease(v-y));};
+    return std::lerp(plane(z),plane(z+1),ease(h-z));
+}
+
+struct Bedding {
+    Point direction{};
+    float strength=0;
+    uint32_t lithology=0;
+    void fit(const Stack &tiles,int index) {
+        const auto tile=tiles[index];
+        lithology=(tile[1]<<16)|(tile[2]<<8)|tile[3];
+        float xx=0,xz=0,zz=0;
+        int count=0;
+        strength=1;
+        for (int z=-1;z<=1;++z) for (int x=-1;x<=1;++x) {
+            auto other=tiles[index+x+18*z];
+            if ((other[0]&15)!=2 || (other[0]&48)) {
+                if (other[0]==hidden_cell||(other[0]&15)>=3) strength=0;
+                continue;
+            }
+            if (other[1]!=tile[1]||other[2]!=tile[2]||other[3]!=tile[3]) continue;
+            xx+=x*x;xz+=x*z;zz+=z*z;++count;
+        }
+        if (count>2&&std::abs(xx-zz)+std::abs(xz)>0) {
+            float a=.5f*std::atan2(2*xz,xx-zz);
+            direction={std::cos(a),0,std::sin(a)};
+        }
+    }
+    float displacement(float x,float y,float z,int pass) const {
+        float along=x*direction[0]+z*direction[2];
+        float seam=y+.07f*along+.055f*strata(x*.53f,z*.53f,y,lithology);
+        float beds=strata(x*1.6f,z*1.6f,seam*(pass?13.f:6.f),lithology);
+        float joints=strata((x+.37f*z)*(pass?11.f:5.f),z*3.f,y*1.7f,lithology+73);
+        return strength*(pass?.007f:.016f)*(.63f*beds+.37f*joints);
+    }
+};
 
 // Detail remains inside one tile and never displaces the attachment
 // curves of adjacent pages, dressed openings, floor supports or ramps.
 inline void refine_rock(Mesh &mesh,const Stack &tiles,Coord origin,int levels) {
+    if (levels<=0) return;
+    std::array<Bedding,area> beds{};
+    for (int j=1;j<=16;++j) for (int i=1;i<=16;++i)
+        beds[i+j*18].fit(tiles,area+i+j*18);
     for (int pass=0;pass<levels;++pass) {
         std::vector<uint8_t> marked(mesh.vertices.size());
         std::vector<float> crease(marked.size());
@@ -361,14 +386,23 @@ inline void refine_rock(Mesh &mesh,const Stack &tiles,Coord origin,int levels) {
                 float u=p[0]+origin[0],v=p[2]+origin[2],y=p[1]+origin[1];
                 auto left=mesh.styles[a],right=mesh.styles[b];
                 if (right<left) std::swap(left,right);
-                float phase=float(uint32_t(left[0])&1023)*.413f;
-                float band=std::sin(43.f*y+std::sin(5.3f*u+2.7f*v)+phase);
-                float rock=std::cos((u*19.f-v*14.f+y*11.f)*(pass+1)+phase);
-                float depth=(pass?.004f:.009f)*(.65f*band+.35f*rock-.35f);
+                int x=std::clamp(int(p[0]-.09f*n[0]/length),0,15);
+                int z=std::clamp(int(p[2]-.09f*n[2]/length),0,15);
+                auto &bed=beds[1+x+18*(1+z)];
+                float rim=std::min({p[1]-.04f,.96f-p[1],std::abs(p[0]-std::round(p[0]/8)*8),
+                                    std::abs(p[2]-std::round(p[2]/8)*8)});
+                float weight=std::clamp(rim*6.f,0.f,1.f);
+                weight*=weight*(3-2*weight);
+                float depth=weight*bed.displacement(u,y,v,pass);
+                Point slope{};
                 for (int j=0;j<3;++j) {
                     n[j]/=length;
                     p[j]+=n[j]*depth;
+                    slope[j]=(weight*bed.displacement(u+.01f*(j==0),y+.01f*(j==1),v+.01f*(j==2),pass)-depth)*100.f;
                 }
+                float along=dot3(slope,n);
+                for (int j=0;j<3;++j) n[j]+=along*n[j]-slope[j];
+                n=unit3(n);
                 mesh.vertices.push_back(p);
                 mesh.normals.push_back(n);
                 // Both endpoints are pure. Keep both original recipes at a
@@ -387,13 +421,23 @@ struct Brushes {
     std::array<uint8_t, 512> rock, ramp;
     std::array<std::array<uint8_t, 512>, 2> stones;
 
-    std::array<Mesh,4> build(const Stack &tiles, const std::vector<Cut> &cuts,Coord origin,int levels) const {
-        Grid grid({128, 10, 128});
+    Mesh build(const Stack &tiles,const std::vector<Cut> &cuts,Coord origin,int levels,int page,const Elevation &height) const {
+        const int east0=8*(page&1),south0=8*(page>>1);
+        // Neighbours shape the seam but cannot own a face on this page.
+        // Construction-only and leaf-only pages still publish their fittings.
+        bool occupied=false;
+        for (int y=south0+1;y<=south0+8&&!occupied;++y) for (int x=east0+1;x<=east0+8;++x) {
+            const auto form=tiles[area+18*y+x][0]&15;
+            if (form && form!=built_slab) {occupied=true;break;}
+        }
+        if (!occupied) return {};
+        Grid grid({64, 10, 64});
         grid.styles.resize(grid.samples.size());
         grid.owned.resize(grid.samples.size());
         std::vector<Wood> wood(3 * area);
         bool has_details = false;
         for (int i = 0; i < 3 * area; ++i) {
+            if (i%18<east0||i%18>east0+9||i/18%18<south0||i/18%18>south0+9) continue;
             const auto &entry = tiles[i];
             if (!entry[0] || entry[0] == built_slab || entry[0] == hidden_cell) continue;
             const int shape = entry[0] & 15;
@@ -407,7 +451,7 @@ struct Brushes {
         }
         for (int depth = 0; depth < grid.size[2]; ++depth) {
             for (int col = 0; col < grid.size[0]; ++col) {
-                const int east = col + 8 - halo, south = depth + 8 - halo;
+                const int east = col + 8*(east0+1) - halo, south = depth + 8*(south0+1) - halo;
                 const int local_x = east % 8, local_z = south % 8;
                 const int rotated_x[] = {local_x, 7 - local_z, 7 - local_x, local_z};
                 const int rotated_z[] = {local_z, local_x, 7 - local_z, 7 - local_x};
@@ -417,7 +461,7 @@ struct Brushes {
                     const int index = (level + 1) * area + east / 8 + south / 8 * 18;
                     const auto &tile = tiles[index];
                     if (tile[0] == hidden_cell) {
-                        // The box spans exactly one storey. It also supersedes
+                        // The mask spans exactly one storey. It also supersedes
                         // the two overlapping rows of a wall from below.
                         const int bottom = halo + 8 * level;
                         for (int y = std::max(0,bottom); y < std::min(bottom+8,grid.size[1]); ++y) {
@@ -452,8 +496,8 @@ struct Brushes {
                         else if (row == 0 && cut_roof(tiles,index)) {
                             // Broad overlapping pick sweeps, registered to world
                             // samples so that neighbouring slabs share the halo.
-                            const float u = origin[0]*8 + col - halo;
-                            const float v = origin[2]*8 + depth - halo;
+                            const float u = (origin[0]+east0)*8 + col - halo;
+                            const float v = (origin[2]+south0)*8 + depth - halo;
                             const float sweep = std::sin(.41f*u+.23f*v+std::sin(.54f*v));
                             const float cuts = std::cos(1.76f*v-.37f*u+.7f*sweep);
                             density = uint8_t(213.f + 23.f*sweep + 16.f*cuts);
@@ -493,6 +537,7 @@ struct Brushes {
         if (has_details) refine_details(grid, mesh);
         for (size_t i=0; i<mesh.vertices.size(); ++i) {
             auto &point = mesh.vertices[i];
+            point[0]+=east0*8; point[2]+=south0*8;
             auto &n = mesh.normals[i];
             const bool pinned = uint32_t(mesh.styles[i][3]) & mask_contact;
             if (pinned) {
@@ -537,8 +582,11 @@ struct Brushes {
             n[1] = std::sqrt(std::max(0.f,1.f-n[0]*n[0]-n[2]*n[2]));
         }
         refine_rock(mesh,tiles,origin,levels);
-        if (!cuts.empty()) Relief(cuts).carve(mesh);
-        return partition(mesh,tiles);
+        if (levels>=0&&!cuts.empty()) Relief(cuts).carve(mesh);
+        finish_surface(mesh,tiles);
+        height.apply(mesh,origin);
+        for (auto &p:mesh.vertices) for (auto &c:p) c=std::round(c*32768.f)/32768.f;
+        return mesh;
     }
 };
 

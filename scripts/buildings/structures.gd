@@ -359,10 +359,3 @@ func scaffold() -> void:
 			box(Vector3(39*s, 31, 39*t), Vector3(5, 62, 5), OAK)
 		beam(Vector3(39*s, 7, -39), Vector3(39*s, 53, 39), 3, 5, OAK)
 		box(Vector3(0, 48, 39*s), Vector3(90, 5, 15), BODY)
-
-
-func mark_corners() -> void:
-	for s in BOTH:
-		for t in BOTH:
-			box(Vector3(34*s, 1, 41*t), Vector3(17, 2, 3), BRASS)
-			box(Vector3(41*s, 1, 32*t), Vector3(3, 2, 15), BRASS)

@@ -16,10 +16,9 @@ var angle := 0.
 var mirror := 1.
 
 
-func index_surface(mesh: ArrayMesh) -> void:
-	var arrays := mesh.surface_get_arrays(0)
-	var points: PackedVector3Array = arrays[Mesh.ARRAY_VERTEX]
-	var indices: PackedInt32Array = arrays[Mesh.ARRAY_INDEX]
+func index_surface(host: Dictionary) -> void:
+	var points: PackedVector3Array = host.points
+	var indices: PackedInt32Array = host.faces
 	for i in range(0,indices.size(),3):
 		var a := points[indices[i]]*1000.
 		var b := points[indices[i+1]]*1000.
@@ -248,7 +247,7 @@ func gem(token: String) -> void:
 func die(token: String) -> void:
 	var n := int(token.get_slice("_",2))
 	poly([-.54,.65,0,.92,.54,.65,.54,-.65,0,-.92,-.54,-.65,-.54,.65])
-	for j in n/2-1:
+	for j in (n>>1)-1:
 		var x := -.54*cos(TAU*(j+1)/n)
 		var y := .65+.27*(1.-absf(x)/.54)
 		poly([x,-y,x,y],.036)
@@ -414,7 +413,7 @@ func anchor(item: Dictionary, host: ArrayMesh) -> void:
 	if item.type.begins_with("item_") and item.type!="item_backpack":
 		var box := host.get_aabb()
 		var mid := box.get_center()*1000.
-		joint=host.surface_get_arrays(0)[Mesh.ARRAY_BONES][0]
+		joint=host.get_meta(&"ray_skin").bones[0]
 		origin=Vector2(mid.x,mid.y)
 		span=minf(box.size.x,box.size.y)*330.
 		match item.type:
@@ -455,14 +454,17 @@ func anchor(item: Dictionary, host: ArrayMesh) -> void:
 		span=144.+item.layer*4.
 
 
-func build_relief(item: Dictionary, decoration: Dictionary, host: ArrayMesh, index: int, total: int,
-		material: ShaderMaterial, skeleton: Skeleton3D, skin: Skin) -> ArrayMesh:
-	begin(CHEST)
+func fit_panel(item: Dictionary, host: ArrayMesh, skeleton: Skeleton3D, skin: Skin) -> void:
+	joint = CHEST
 	anchor(item,host)
 	# A square cut must stay square after the rig's nonuniform body and head scales.
 	var pose := skeleton.transform*skeleton.get_bone_global_pose(joint)*skin.get_bind_pose(joint)
 	var axes := Vector2(pose.basis.x.length(),pose.basis.y.length())
 	aspect = Vector2.ONE*minf(axes.x,axes.y)/axes
+
+
+func build_relief(decoration: Dictionary, host: Dictionary, index: int, total: int) -> Dictionary:
+	begin(joint)
 	index_surface(host)
 	var k: int = decoration.kind
 	var columns := ceili(sqrt(total))
@@ -471,14 +473,14 @@ func build_relief(item: Dictionary, decoration: Dictionary, host: ArrayMesh, ind
 	if k==4:
 		var stud := project(Vector2(.4 if index%2==0 else -.4,.33-.8*floorf(index*.5)))
 		if not stud.is_finite():
-			return null
+			return {"bytes":0,"streams":[]}
 		var radius := minf(16.,span*.27)
 		bead(stud,Vector3.ONE*radius*.43,POLISHED)
 		loop_at(stud+Vector3(0,-radius,direction*5.),Vector3.BACK,radius,radius*.22)
 	else:
 		if k==0 or k==1:
 			if decoration.image.is_empty():
-				return null
+				return {"bytes":0,"streams":[]}
 			ink = THREAD if k==1 else POLISHED
 			picture(decoration.image,slot,size)
 		elif k==5:
@@ -488,5 +490,5 @@ func build_relief(item: Dictionary, decoration: Dictionary, host: ArrayMesh, ind
 		elif not decoration.shape.is_empty():
 			symbol(decoration.shape)
 	if count==0:
-		return null
-	return finish("detail",material)
+		return {"bytes":0,"streams":[]}
+	return prepare()

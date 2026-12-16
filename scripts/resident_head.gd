@@ -1,7 +1,7 @@
 extends "res://scripts/character_mesh.gd"
 
 
-func build(key: String, material: ShaderMaterial, cut := 0) -> ArrayMesh:
+func portrait(key: String, cut: int) -> Dictionary:
 	fit = cut
 	begin(HEAD)
 	var pieces := key.split("-")
@@ -19,60 +19,42 @@ func build(key: String, material: ShaderMaterial, cut := 0) -> ArrayMesh:
 				moustache(length)
 			"sideburns":
 				sideburns(style,length)
-	return finish(key,material)
+	return prepare()
 
 
 func sculpt() -> void:
 	# One surface from inside the collar to the crown. Sections give side
 	# height, X/Z radii, Z centre, then front/back heights and chest weight.
-	var profile := [
-		[1484,78+fit*6,73,-42,1484,1484,1.0],
-		[1523,64+fit*7,63,-38,1523,1523,1.0],
-		[1545,56+fit*7,56,-36,1543,1547,.97],
-		[1559,50+fit*6,52,-34,1556,1563,.76],
-		[1574,46+fit*5,49,-31,1570,1582,.48],
-		[1586,45+fit*4,50,-29,1581,1598,.16],
-		[1592,49+fit*4,55,-24,1584,1606,0.0],
-		# The chin projects and dips below the throat as the nape rises.
-		[1596,58,67,-17,1579,1613],[1602,69,82,-10,1576,1620],
-		[1608,78,98,-6,1579,1625],[1616,88,108,-3,1589,1629],
-		[1625,96,115,-3,1604,1634],[1635,103,120,-2,1620,1639],
-		[1646,109,125,-3,1635,1648],[1653,112,128,-5,1646,1653],
-		[1660,115,132,-7],[1671,119,135,-8],
-		[1685,122,137,-9],[1702,124,140,-9],[1723,125,143,-10],
-		[1752,124,144,-11],[1785,118,139,-13],[1815,103,123,-15],
-		[1840,81,95,-14],[1858,49,62,-13],[1865,25,32,-13]
-	]
-	for j in profile.size():
-		var ring: Array = profile[j]
-		var neck := ring.size() > 6
-		second = CHEST if neck else -1
-		blend = ring[6] if neck else 0.0
-		var v := float(j)/profile.size()
-		for i in 65:
-			var u := float(i)/64
-			var a := (u-.5)*TAU
-			var front := cos(a)
-			var y: float = ring[0]
-			if ring.size() > 4:
-				y = lerpf(y,ring[4 if front > 0 else 5],front*front)
-			var x: float = sin(a)*ring[1]
-			var z: float = ring[3]+front*ring[2]
-			if neck:
-				vertex(Vector3(x,y,z),SKIN,u,v,65)
-				continue
-			var chin := (1.-smoothstep(1582.,1654.,y))*smoothstep(-.75,.55,front)
-			x *= 1.+fit*chin*.15
-			if fit>0:
-				y -= 10.*chin
-				z += chin*8.*front
-			if front > 0:
-				z += 12.0*sin(2*a)*sin(2*a)*smoothstep(1580,1640,y)*(1.0-smoothstep(1740,1820,y))
-				z += (7.+fit*3.)*exp(-pow(x/12.0,2)-pow((y-1652)/11.0,2))
-				z += maxf(fit,0)*4.*exp(-pow((y-1706.)/13.,2))
-			vertex(Vector3(x,y,z),FACE,u,v,65)
-	close_ring(count-65,64,Vector3(0,1868,-13),FACE,true)
+	var neck := [[1484,78+fit*6,73,-42,1.],[1523,64+fit*7,63,-38,1.],
+		[1545,56+fit*7,56,-36,.97],[1559,50+fit*6,52,-34,.76],
+		[1574,46+fit*5,49,-31,.48],[1586,45+fit*4,50,-29,.16],[1615,57,73,-26,0.]]
+	second = CHEST
+	for j in neck.size():
+		blend = neck[j][4]
+		for i in 33:
+			var a := i*TAU/32.
+			vertex(Vector3(sin(a)*neck[j][1],neck[j][0],neck[j][3]+cos(a)*neck[j][2]),SKIN,i/32.,float(j)/6.,33)
+	second = -1
+	blend = 0.
+	var cage: Array = Cages.parts.face_cage[0]
+	chart(cage,1)
+	var points: PackedVector3Array = cage[Mesh.ARRAY_VERTEX]
+	var uv: PackedVector2Array = cage[Mesh.ARRAY_TEX_UV]
+	var base := count
+	for i in points.size():
+		var q := points[i]*3200.
+		var t := clampf(q.y/292.+.5,0.,1.)
+		var chin := 1.-smoothstep(.06,.35,t)
+		q.x *= 1.+fit*chin*.13
+		q.y = 1576.+218.*t+74.*smoothstep(.49,1.,t)-maxf(0.,fit)*chin*10.
+		q.z += -9.+chin*(5.+fit*4.)+.035*q.x*q.x/125.
+		vertex(q,FACE,uv[i].x,uv[i].y,0)
+	for index in cage[Mesh.ARRAY_INDEX]:
+		tool.add_index(base+index)
 	for s in [-1,1]:
+		bead(Vector3(51*s,1680,98),Vector3(26,19,18),Color(1,1,1,.9),22)
+		cord([Vector4(s*26,1680,113,1.4),Vector4(s*41,1691,118,2.4),
+			Vector4(s*58,1691,114,2.8),Vector4(s*75,1680,103,1.7)],SKIN,10)
 		# Tilt the helix out from the cheek, with the lobe tucked below.
 		bead(Vector3(s*119,1662,-2),Vector3(18,30,15),SKIN,22)
 		cord([Vector4(s*113,1680,8,2),Vector4(s*122,1688,8,4),
@@ -217,6 +199,17 @@ func beard(style: int, length: float) -> void:
 			Vector4(x*.78+5.*wave,lerpf(root,y,.49),108.+47.*full+32.*sweep-30.*side,r*.91),
 			Vector4(x*.53,lerpf(root,y,.81),z+8.,r*.56),
 			Vector4(x*.41+6.*wave,y,z,0.)],.74)
+		if absi(i)>=3:
+			var strip := count
+			for j in 7:
+				var u := j/6.
+				var p := Vector3(x*(1.17-.46*u)+wave*6.*sin(PI*u),lerpf(root,y-8.,u),lerpf(74.,z,u)+7.*sin(u*4.))
+				var offset := Vector3(2.1*(1.-u*.93),0.,.7)
+				vertex(p-offset,HAIR,0.,u,0)
+				vertex(p+offset,HAIR,1.,u,0)
+				if j:
+					for k in [-2,0,1,-2,1,-1]:
+						tool.add_index(strip+2*j+k)
 	if not braided:
 		return
 	var tie := lerpf(1586.,bottom,.49)

@@ -5,7 +5,16 @@ extends RefCounted
 const SIDE := [Vector3.BACK, Vector3.RIGHT, Vector3.FORWARD, Vector3.LEFT]
 const LIP := .022
 const NOSE := .014
-const MIN_PIXELS := .55
+const REFINE := 1.2
+const MERGE := .7
+var wanted := {}
+var pending := {}
+var direction := Vector3.FORWARD
+var last_dir := Vector3.ZERO
+var selected := Vector3.INF
+var retiring := {}
+var stamp := 0
+var reclaim := true
 var meshes := {}
 var enabled := true
 var eye := Vector3.ZERO
@@ -83,13 +92,7 @@ static func solid(half: Vector3, mask: int, radius: float) -> Array:
 	return faces
 
 
-func mesh_for(key: String, mask: int, size: Vector3, library) -> Mesh:
-	if not mask:
-		return library.meshes[key]
-	var variant := [key, mask, size]
-	if meshes.has(variant):
-		return meshes[variant]
-	var source: Vector3 = library.sizes[key]
+func generate(key: String, mask: int, size: Vector3, source: Vector3) -> Dictionary:
 	var count := int(source.x) if key == "steps" else 1
 	var half := size * .5 / Vector3(count, count, 1)
 	var radius := minf(NOSE if key == "steps" else LIP, half[half.min_axis_index()] * .85)
@@ -109,76 +112,169 @@ func mesh_for(key: String, mask: int, size: Vector3, library) -> Mesh:
 				if normal.length_squared() < 1e-16:
 					continue
 				builder.set_normal((normal / scale).normalized())
+				var axis := normal.abs().max_axis_index()
 				for p: Vector3 in [a,b,c]:
 					# Uncut corner for continuous subpixel collapse. Sharing its
 					# world position keeps adjacent blocks and shadow passes in sync.
 					var anchor := (center + p.sign()*half)*scale
 					builder.set_custom(0, Color(anchor.x, anchor.y, anchor.z, radius))
-					builder.set_uv(Vector2(-radius, (center.y+p.y)/size.y))
+					# U stays negative for the anchor. Its variation is zero
+					# on a flat side and one across a full bevel.
+					var inset := (half[axis]-absf(p[axis]))/radius
+					builder.set_uv(Vector2(-1.-inset, (center.y+p.y)/size.y))
 					builder.add_vertex((center+p)*scale)
 	builder.index()
-	var mesh := builder.commit()
-	mesh.surface_set_material(0, library.shader)
-	mesh.resource_name = "bevel_%s_%d" % [key, mask]
+	var arrays := builder.commit_to_arrays()
+	return {"streams":[arrays],"flags":0,"format":Mesh.ARRAY_CUSTOM_RGBA_FLOAT<<Mesh.ARRAY_FORMAT_CUSTOM0_SHIFT,
+		"bytes":arrays[Mesh.ARRAY_VERTEX].size()*48+arrays[Mesh.ARRAY_INDEX].size()*4}
+
+
+func install(packet: Dictionary, variant: Array, shader: ShaderMaterial) -> void:
+	var mesh: ArrayMesh = packet.meshes.front()
+	mesh.surface_set_material(0,shader)
+	mesh.resource_name = "bevel_%s_%d" % [variant[0],variant[1]]
+	preload("res://scripts/ray_scene.gd").install_geometry(mesh,packet.geometry[0])
 	meshes[variant] = mesh
-	return mesh
+	pending.erase(variant)
 
 
-# Keep the original MultiMesh for distance views. Only split batches into
-# visible masks when at least one brush can cover a fraction of a pixel.
 func register(base: MultiMeshInstance3D, key: String, variants: Dictionary, bounds: AABB, library) -> void:
 	var holder := Node3D.new()
+	holder.visible = false
 	base.add_sibling(holder)
 	base.set_meta(&"edge_set",holder)
-	var group := {"key":key, "parts":variants, "near":holder, "box":bounds, "library":weakref(library)}
-	base.tree_entered.connect(func():
-		active[base] = group
-		select(base, group))
-	base.tree_exiting.connect(func(): active.erase(base))
+	var group := {"key":key,"parts":variants,"near":holder,"box":bounds,"library":weakref(library),
+		"loaded":false,"shown":false,"next":0,"ray":[]}
+	base.tree_entered.connect(enter.bind(base,group))
+	base.tree_exiting.connect(leave.bind(base))
 	if base.is_inside_tree():
-		active[base] = group
-		select(base,group)
+		enter(base,group)
+
+
+func enter(base: MultiMeshInstance3D, group: Dictionary) -> void:
+	active[base] = group
+	select(base,group)
+
+
+func leave(base: MultiMeshInstance3D) -> void:
+	active.erase(base)
+	wanted.erase(base)
+	retiring.erase(base)
+
+
+func swap_detail(base: MultiMeshInstance3D, group: Dictionary, high: bool) -> void:
+	if group.shown==high:
+		return
+	group.shown = high
+	base.visible = not high
+	group.near.visible = high
+	base.multimesh.set_meta(&"detail_batches",group.ray if high else [])
+	var owner := base.get_parent()
+	owner.set_meta(&"joint_revision",int(owner.get_meta(&"joint_revision",0))+1)
+	stamp += 1
 
 
 func select(base: MultiMeshInstance3D, group: Dictionary) -> void:
 	var box: AABB = group.box
-	var distance := 1.0 if ortho else eye.distance_to(eye.clamp(box.position,box.end))
-	var near := enabled and focal > 0.0 and focal * (NOSE if group.key == "steps" else LIP) > MIN_PIXELS * (distance if ortho else maxf(.001, distance-1.1))
-	if near and not group.parts.is_empty():
-		var detail: Node3D = group.near
+	var nearest := eye.distance_to(eye.clamp(box.position,box.end))
+	var axial := (box.get_center()-eye).dot(direction)-.5*box.size.dot(direction.abs())
+	var depth := 1. if ortho else maxf(.001,maxf(axial,nearest*.45))
+	var projected: float = focal*(NOSE if group.key=="steps" else LIP)/depth if enabled else 0.
+	var strict := selected.is_finite() and box.grow(.51).has_point(selected)
+	if projected>(.75 if strict else REFINE):
+		retiring.erase(base)
+		if group.loaded:
+			swap_detail(base,group,true)
+		else:
+			wanted[base] = nearest
+	elif projected<(.45 if strict else MERGE):
+		wanted.erase(base)
+		if group.shown:
+			retiring.get_or_add(base,Time.get_ticks_msec()+350)
+	else:
+		retiring.erase(base)
+
+
+func publish(budget, deadline: int) -> void:
+	var now := Time.get_ticks_msec()
+	for base in retiring.keys():
+		if now>=retiring[base]:
+			swap_detail(base,active[base],false)
+			reclaim = true
+			retiring.erase(base)
+	if budget.pressure:
+		if not reclaim and meshes.is_empty():
+			return
+		reclaim = false
+		for base in active:
+			var group: Dictionary = active[base]
+			if group.shown or not group.next:
+				continue
+			for node in group.near.get_children():
+				node.queue_free()
+			group.ray = []
+			group.next = 0
+			group.loaded = false
+		meshes.clear()
+		return
+	reclaim = true
+	if wanted.is_empty() or Time.get_ticks_usec()>=deadline:
+		return
+	var order := wanted.keys()
+	order.sort_custom(func(a,b):return wanted[a]<wanted[b])
+	for base: MultiMeshInstance3D in order:
+		var group: Dictionary = active[base]
 		var library = group.library.get_ref()
-		for variant in group.parts:
+		var variants: Array = group.parts.keys()
+		while group.next<variants.size():
+			if Time.get_ticks_usec()>=deadline:
+				return
+			var variant: Array = variants[group.next]
+			var key: String = group.key
+			var spec := [key,variant[0],variant[1]]
+			if variant[0] and not meshes.has(spec):
+				if not pending.has(spec):
+					pending[spec] = true
+					library.resident.jobs.enqueue("bevel/"+str(spec),generate.bind(key,variant[0],variant[1],library.sizes[key]),install.bind(spec,library.shader))
+				break
+			var data: PackedFloat32Array = group.parts[variant]
+			if not budget.reserve(data.size()*4,data.size()*4,2):
+				return
 			var mm := MultiMesh.new()
 			mm.transform_format = MultiMesh.TRANSFORM_3D
 			mm.use_custom_data = true
-			mm.mesh = mesh_for(group.key, variant[0], variant[1], library)
-			var data: PackedFloat32Array = group.parts[variant]
-			mm.instance_count = data.size()/16
+			mm.mesh = meshes[spec] if variant[0] else library.meshes[key]
+			mm.instance_count = data.size()>>4
 			mm.buffer = data
 			var child := MultiMeshInstance3D.new()
 			child.layers = base.layers
 			child.cast_shadow = base.cast_shadow
 			child.multimesh = mm
-			detail.add_child(child)
-		group.parts.clear()
-	base.visible = not near
-	group.near.visible = near
+			group.near.add_child(child)
+			preload("res://scripts/ray_scene.gd").batch(mm,key,data)
+			group.ray.append(mm)
+			group.next += 1
+		if group.next==variants.size():
+			group.loaded = true
+			wanted.erase(base)
+			swap_detail(base,group,true)
 
 
-func update(camera: Camera3D, shader: ShaderMaterial) -> void:
-	var viewport := camera.get_viewport()
+func update(camera: Camera3D, shader: ShaderMaterial, height: float, selection: Variant) -> void:
 	eye = camera.global_position
+	direction = -camera.global_basis.z
+	var next := Vector3.INF if selection==null else Vector3(selection.x+.5,selection.z+.5,selection.y+.5)
 	var projection := camera.get_camera_projection()
-	ortho = camera.projection == Camera3D.PROJECTION_ORTHOGONAL
-	var height := viewport.get_texture().get_size().y
-	if height <= 0.0 or DisplayServer.get_name() == "headless":
-		height = viewport.get_visible_rect().size.y
-	focal = absf(projection.y.y) * height * viewport.scaling_3d_scale * .5
-	shader.set_shader_parameter("bevel_view", Vector4(eye.x,eye.y,eye.z,-focal if ortho else focal))
+	ortho = camera.projection==Camera3D.PROJECTION_ORTHOGONAL
+	focal = absf(projection.y.y)*height*.5
+	shader.set_shader_parameter("bevel_view",Vector4(eye.x,eye.y,eye.z,-focal if ortho else focal))
+	shader.set_shader_parameter("bevel_axis",direction)
 	var zoom := -focal if ortho else focal
-	if eye.distance_squared_to(last) < 1.0 and is_equal_approx(last_zoom, zoom):
+	if next==selected and eye.distance_squared_to(last)<.0625 and last_dir.dot(direction)>.997 and is_equal_approx(last_zoom,zoom):
 		return
 	last = eye
+	last_dir = direction
 	last_zoom = zoom
+	selected = next
 	for base in active:
-		select(base, active[base])
+		select(base,active[base])

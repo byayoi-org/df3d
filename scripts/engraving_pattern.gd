@@ -174,14 +174,14 @@ func glyph_outline(tile: int) -> String:
 
 
 # When no outline is available, use the engraving's own CP437 display tile.
-func glyph_image(tile: int) -> Image:
+func glyph_image(tile: int, resolution: int) -> Image:
 	if tile < 33 or tile == 255:
 		return null
 	var code := tile if tile < 128 else Catalog.EXTENDED.unicode_at(tile - 128)
 	var server := TextServerManager.get_primary_interface()
 	var font := ThemeDB.fallback_font.find_variation({})
-	var size := Vector2i(SIZE, 0)
-	var glyph := server.font_get_glyph_index(font, SIZE, code, 0)
+	var size := Vector2i(resolution, 0)
+	var glyph := server.font_get_glyph_index(font, resolution, code, 0)
 	if not glyph:
 		return null
 	server.font_render_glyph(font, size, glyph)
@@ -190,23 +190,23 @@ func glyph_image(tile: int) -> Image:
 		return null
 	var rect := Rect2i(server.font_get_glyph_uv_rect(font, size, glyph))
 	var src := server.font_get_texture_image(font, size, idx).get_region(rect)
-	var fit := Vector2(rect.size) * (.61 * SIZE / maxi(rect.size.x, rect.size.y))
-	src.resize(roundi(fit.x), roundi(fit.y), Image.INTERPOLATE_LANCZOS)
+	var glyph_size := Vector2(rect.size) * (.61 * resolution / maxi(rect.size.x, rect.size.y))
+	src.resize(roundi(glyph_size.x), roundi(glyph_size.y), Image.INTERPOLATE_LANCZOS)
 	src.convert(Image.FORMAT_RGBA8)
 	return src
 
 
-func raster(outline_data: String, tile: int) -> Image:
+func raster(outline_data: String, tile: int, resolution := SIZE) -> Image:
 	if not outline_data:
 		outline_data = glyph_outline(tile)
-	var svg := '<svg xmlns="http://www.w3.org/2000/svg" width="%d" height="%d" viewBox="0 0 1024 1024">' % [SIZE,SIZE]
+	var svg := '<svg xmlns="http://www.w3.org/2000/svg" width="%d" height="%d" viewBox="0 0 1024 1024">' % [resolution,resolution]
 	svg += '<rect width="1024" height="1024" fill="black"/><g fill="none" stroke="white" stroke-linecap="round" stroke-linejoin="round">'
 	var mask := Image.new()
 	if mask.load_svg_from_string(svg + FRAME + outline_data + '</g></svg>') != OK:
 		return null
 	if not outline_data:
-		var glyph := glyph_image(tile)
+		var glyph := glyph_image(tile,resolution)
 		if glyph:
-			mask.blend_rect(glyph, Rect2i(Vector2i.ZERO, glyph.get_size()), (mask.get_size()-glyph.get_size())/2)
+			mask.blend_rect(glyph, Rect2i(Vector2i.ZERO, glyph.get_size()), Vector2i(Vector2(mask.get_size()-glyph.get_size())*.5))
 	mask.convert(Image.FORMAT_R8)
 	return mask

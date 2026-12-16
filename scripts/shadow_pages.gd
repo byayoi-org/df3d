@@ -12,6 +12,7 @@ const BYTES := TILES*(16+64*4)
 const OFFSET := 93
 const WORDS := (OFFSET+LAMPS+CASCADES)*4
 var owners := {}
+var lens := {}
 var stamps := PackedInt32Array()
 var centers := PackedVector3Array()
 var prior_sun := Vector3.ZERO
@@ -67,14 +68,14 @@ func commit(rows: Array, pool: Dictionary, clipped: Array) -> void:
 			track(row[6],1)
 		if row[3]&(Sources.MOVING|Sources.EMITTER):
 			continue
-		var id: int = row[5]
-		if casters.has(id):
-			current[id] = casters[id]
-			casters.erase(id)
-		else:
-			var bounds: AABB = row[6]
-			current[id] = bounds
+		var id: Variant = row[5]
+		var bounds: AABB = row[6]
+		current[id] = bounds
+		if casters.get(id)!=bounds:
+			if casters.has(id):
+				mark(casters[id])
 			mark(bounds)
+		casters.erase(id)
 	for bounds: AABB in casters.values():
 		mark(bounds)
 	casters = current
@@ -86,7 +87,7 @@ func refresh(slot: int, center: Vector3) -> void:
 	centers[slot] = center
 
 
-func prepare(data: PackedFloat32Array, reset: bool) -> void:
+func prepare(data: PackedFloat32Array, reset: bool, identities: Array) -> void:
 	ready = false
 	var origin := Vector3i(int(data[0])>>2,int(data[1]),int(data[2])>>2)
 	# One 16-bit horizontal coverage row per 4x4 run and storey.
@@ -98,30 +99,24 @@ func prepare(data: PackedFloat32Array, reset: bool) -> void:
 	var power := data[7]
 	var sun := Vector3(data[4],data[5],data[6])
 	var focus := Vector3(data[12],data[13],data[14])
-	var current := {}
-	var count := int(data[3])
-	for i in count:
-		var at := (4+i*2)*4
-		current[Vector3(data[at],data[at+1],data[at+2])] = i
 	var free := []
-	var used := {}
-	for pos: Vector3 in owners.keys():
-		if current.has(pos):
-			used[owners[pos]] = true
-		else:
-			owners.erase(pos)
+	for id in owners.keys():
+		if not identities.has(id):
+			lens.erase(id)
+			owners.erase(id)
 	for i in LAMPS:
-		if not used.has(i):
+		if i not in owners.values():
 			free.append(i)
-	# A light can change its rank in Forward+ without changing its atlas slot.
-	for pos: Vector3 in current:
-		var i: int = current[pos]
-		var fresh := not owners.has(pos)
-		if fresh:
-			owners[pos] = free.pop_back()
-		var slot: int = owners[pos]
-		var reach := data[19+i*8]
-		var dirty := fresh or reset
+	for i in identities.size():
+		var id: Vector4i = identities[i]
+		var at := (4+i*2)*4
+		var pos := Vector3(data[at],data[at+1],data[at+2])
+		var reach := data[at+3]
+		if not owners.has(id):
+			owners[id] = free.pop_back()
+		var slot: int = owners[id]
+		var dirty: bool = reset or lens.get(id)!=Vector4(pos.x,pos.y,pos.z,reach)
+		lens[id] = Vector4(pos.x,pos.y,pos.z,reach)
 		if not dirty:
 			for bounds: AABB in changed_cells.values():
 				var d := pos-pos.clamp(bounds.position,bounds.end)

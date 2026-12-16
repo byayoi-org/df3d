@@ -2,27 +2,40 @@ shader_type spatial;
 render_mode specular_schlick_ggx;
 
 #include "res://shaders/surface.gdshaderinc"
+#include "res://shaders/heat.gdshaderinc"
 #include "res://shaders/df_material.gdshaderinc"
 
 uniform float ambient_scale = .5;
-uniform sampler2DArray pigment_map : source_color, filter_linear_mipmap_anisotropic, repeat_enable;
-uniform sampler2DArray orientation_map : filter_linear_mipmap_anisotropic, repeat_enable;
-uniform sampler2DArray finish_map : filter_linear_mipmap_anisotropic, repeat_enable;
-uniform float first_finish;
-uniform float flame_time;
+#include "res://shaders/resident_material.gdshaderinc"
+uniform sampler2DArray baked_relief : filter_linear_mipmap, repeat_disable;
+uniform sampler2DArray baked_occlusion : filter_linear_mipmap, repeat_disable;
+uniform int sculpt_slots[512];
+#include "res://shaders/surface_pages.gdshaderinc"
+uniform bool portal_active = false;
+uniform bool chalice_active = false;
+uniform sampler2DArray portal_trim : filter_linear_mipmap, repeat_disable;
+uniform sampler2DArray chalice_trim : filter_linear_mipmap, repeat_disable;
+varying vec3 cut_position;
+
+
 varying vec3 point;
 varying vec3 sun_path;
 varying flat vec4 tint;
 varying flat vec4 response;
 varying flat vec2 workmanship;
 varying flat float emission;
+varying vec4 baked;
+varying vec4 seams;
 
 void vertex() {
+	cut_position = VERTEX;
+	baked = CUSTOM1;
+	seams = CUSTOM2;
 	int x = int(INSTANCE_CUSTOM.x);
 	int y = int(INSTANCE_CUSTOM.y);
 	int host = ((x>>5)&63) | (((y>>5)&63)<<6);
 	bool textile = abs(CUSTOM0.a-.8)<.02;
-	bool emitter = abs(CUSTOM0.a-.9)<.02;
+	bool emitter = (y&131072)!=0 && abs(CUSTOM0.a-.9)<.02;
 	bool hardware = abs(CUSTOM0.a-.6)<.02;
 	bool body = CUSTOM0.a<.1 || (hardware && (y&31)!=0);
 	bool stone = body && (x&31)!=0;
@@ -63,14 +76,7 @@ void vertex() {
 	response = vec4(params,raw.a);
 	emission = 0.;
 	if (emitter) {
-		emission = 1.25;
-		if ((y&131072)!=0) {
-			float phase = dot(MODEL_MATRIX[3].xz,vec2(3.1,5.7));
-			float power = 1.0+.047*sin(flame_time*8.3+phase)+.029*sin(flame_time*13.7-phase);
-			VERTEX.x += .006*sin(phase+flame_time*6.5)*smoothstep(.0,.08,VERTEX.y);
-			VERTEX.y *= power;
-			emission = 2.6*power;
-		}
+		emission = fort_heat.w*flame_pulse(MODEL_MATRIX[3].xz)/(PI*.065*.065);
 	}
 	point = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz;
 }
@@ -80,14 +86,30 @@ void fragment() {
 	vec3 geometric = normalize(mat3(INV_VIEW_MATRIX)*NORMAL);
 	vec2 st = UV*2.;
 	vec2 du = dFdx(st), dv = dFdy(st);
-	vec3 address = vec3(st,first_finish+response.z-23.);
-	vec4 pigment = textureGrad(pigment_map,address,du,dv);
+	ResidentSample layer = material_sample(int(response.z),st,du,dv);
+	vec4 pigment = layer.pigment;
 	vec3 pattern = pigment.rgb*2.;
-	vec2 xy = textureGrad(orientation_map,address,du,dv).rg*2.-1.;
-	vec2 finish = textureGrad(finish_map,address,du,dv).rg;
+	float close_detail = 1.-smoothstep(.035,.18,max(length(du),length(dv)));
+	vec2 xy = layer.normal*2.-1.;
+	int style_id = int(round(UV2.y));
+	int page = sculpt_slots[clamp(style_id>>2,0,511)]-1;
+	float has_bake = 0.;
+	vec4 relief = vec4(.5,.5,0.,1.);
+	float cavity = 1.;
+	if (page>=0 && seams.a>.5 && close_detail>0.) {
+		// A two-texel island gutter permits filtering through mip one.
+		float lod = log2(max(1.,512.*length(fwidth(baked.xy))));
+		has_bake = close_detail*(1.-smoothstep(.8,2.,lod));
+		vec3 chart = vec3(baked.xy,float(page));
+		relief = textureLod(baked_relief,chart,min(1.,lod));
+		cavity = mix(1.,textureLod(baked_occlusion,chart,min(1.,lod)).r,has_bake);
+		xy += (relief.xy*2.-1.)*has_bake;
+	}
+	xy *= inversesqrt(max(1.,dot(xy,xy)));
+	vec2 finish = layer.finish;
 	float reference = response.z==28. ? .32 : (response.z==27. ? .52 :
 		(response.z==26. ? .88 : (response.z==25. ? .76 : .61)));
-	float close = 1.-smoothstep(.035,.18,max(length(du),length(dv)));
+	float close = close_detail;
 	vec3 dx = dFdx(VERTEX), dy = dFdy(VERTEX);
 	if (response.z==25. && response.w>=0.) {
 		pattern *= df_pattern(point,df_pattern_weights(int(response.w)),pigment.a-.5,max(length(dx),length(dy)));
@@ -96,18 +118,50 @@ void fragment() {
 	vec3 u = a*du.x+b*dv.x, v = a*du.y+b*dv.y;
 	float handed = sign(dot(a,dx));
 	vec3 bump = u*xy.x/max(length(u),1e-10)+v*xy.y/max(length(v),1e-10);
+	if (seams.a>.5) {
+		bump = TANGENT*xy.x+BINORMAL*xy.y;
+		handed = 1.;
+	}
+	float chasing = 0.;
+	if ((style_id&3)==1 && portal_active && abs(cut_position.z)>.021) {
+		vec2 local = vec2(cut_position.x+.5,1.-cut_position.y);
+		chasing = surface_page(portal_trim,local,7.,dFdx(local),dFdy(local))-.502;
+	}
+	if ((style_id&3)==2 && chalice_active) {
+		vec2 radial = cut_position.xz;
+		vec2 local = vec2(.5+atan(radial.y,radial.x)/6.2831853,1.-cut_position.y/.184);
+		vec2 around = vec2(-radial.y,radial.x)/max(.0001,6.2831853*dot(radial,radial));
+		vec2 ddx = vec2(dot(around,dFdx(radial)),dFdx(local.y));
+		vec2 ddy = vec2(dot(around,dFdy(radial)),dFdy(local.y));
+		chasing = surface_page(chalice_trim,local,1.,ddx,ddy)-.502;
+	}
+	chasing *= close_detail*(.5+.5*workmanship.x);
+	vec3 chisel = (a*dFdx(chasing)+b*dFdy(chasing))*.00032/max(abs(dot(a,dx)),1.e-10);
+	bump -= chisel;
+	pattern *= 1.+.49*chasing;
 	float wear = workmanship.y*clamp(1.+close*(finish.y-.94)*2.,.4,1.15);
 	ALBEDO = df_output(tint.rgb)*tint.a;
 	METALLIC = response.y;
 	ROUGHNESS = clamp(response.x+finish.x-reference+.08*wear-.12*workmanship.x,.1,.99);
 	if (emission>0.) {
-		EMISSION = ALBEDO*emission;
+		EMISSION = fort_heat.rgb*emission;
 		ROUGHNESS = .75;
 	} else {
 		ALBEDO *= pattern*(1.-.16*wear);
-		AO = finish.y;
+		
+		float edge = relief.b*has_bake;
+		float grime = has_bake*clamp((1.-cavity)+.42*seams.b,0.,1.);
+		AO = finish.y*cavity;
+		ALBEDO *= 1.-.19*grime;
+		ROUGHNESS = clamp(ROUGHNESS+.15*grime-.09*edge*(1.+workmanship.x),.09,.99);
+		if (response.y>.45) {
+			float oxide = smoothstep(.33,.75,finish.x*.72+grime*.45+.17*(1.-edge));
+			ALBEDO = mix(ALBEDO,ALBEDO*vec3(.75,.51,.33),oxide);
+			METALLIC *= 1.-oxide;
+			ROUGHNESS = mix(ROUGHNESS,.76,oxide);
+		}
 		NORMAL = normalize(NORMAL*sqrt(max(.01,1.-dot(xy,xy))) + handed*bump*close);
-		if (response.z==26.) { RIM=.16; RIM_TINT=.72; }
+		if (response.z==26.) { RIM=.11+.11*(1.-relief.a); RIM_TINT=.72; }
 		if (response.z==28.) { METALLIC *= 1.-.6*smoothstep(.46,.72,finish.x); }
 	}
 	vec3 n = mat3(INV_VIEW_MATRIX)*NORMAL;
@@ -121,7 +175,7 @@ void fragment() {
 	vec4 field = irradiance(receiver,geometric);
 
 	weather(point,n,field.a,TIME,ALBEDO,ROUGHNESS);
-	ROUGHNESS = df_filtered_roughness(ROUGHNESS,NORMAL);
+	ROUGHNESS = df_filtered_roughness(ROUGHNESS,NORMAL,0.);
 	IRRADIANCE = surface_diffuse(SCREEN_UV,fortress_ambient(field,n,ambient_scale));
 	RADIANCE = surface_gloss(SCREEN_UV,room_reflection(point,n,CAMERA_POSITION_WORLD,ROUGHNESS,field));
 	EMISSION += local_direct(SCREEN_UV,ALBEDO,METALLIC,SPECULAR);

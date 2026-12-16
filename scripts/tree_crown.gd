@@ -25,12 +25,13 @@ const POD := [
 func loft(origin: Vector3, scale: Vector3, profile: Array, pigment: Color, lean := Vector3.ZERO) -> void:
 	var start := points.size()
 	var phase := rng.randf() * TAU
+	var sides := 96 if profile==CAP else 16
 	var tilt := Basis(radial(phase), rng.randf_range(-.25, .25)) if profile == CAP else Basis.IDENTITY
 	for row in profile.size():
 		var v: Vector3 = profile[row]
 		var tangent: Vector3 = profile[mini(row+1,profile.size()-1)] - profile[maxi(0,row-1)]
-		for j in 16:
-			var a := TAU*j/16.0
+		for j in sides:
+			var a := TAU*j/sides
 			var wave := sin(3*a+phase) + .4*cos(5*a-phase)
 			var dir := radial(a)
 			var local := dir * v.x * (1.0 + .057*wave) + UP * (v.y + .063*wave*v.x)
@@ -38,22 +39,26 @@ func loft(origin: Vector3, scale: Vector3, profile: Array, pigment: Color, lean 
 			var color := pigment * v.z
 			if profile == CAP and row <= 3:
 				color = color.lerp(Color("ffe6ad"), .59 if row < 3 else .36)
+				var amplitude := sin(PI*v.x)*.077
+				var spoke := 24.*a+phase*.32
+				local.y -= amplitude*(.5+.5*cos(spoke))
+				n += dir.cross(UP)*12.*amplitude*sin(spoke)/maxf(.01,v.x)*scale.y/(scale.x*scale.z)
 			vertex(origin + tilt*(local*scale + lean*v.y), tilt*n, color, SKIN, cos(a)*v.x, sin(a)*v.x)
 	for lod in 3:
 		var indices := PackedInt32Array()
-		var step := 1 << lod
+		var step := (1 if lod==0 else (6 if lod==1 else 12)) if profile==CAP else 1<<lod
 		for row in profile.size()-1:
-			for j in range(0,16,step):
-				var i := start + row*16 + j
-				var k := start + row*16 + (j+step)%16
-				indices.append_array([i,k,i+16,k,k+16,i+16])
+			for j in range(0,sides,step):
+				var i := start + row*sides + j
+				var k := start + row*sides + (j+step)%sides
+				indices.append_array([i,k,i+sides,k,k+sides,i+sides])
 		match lod:
 			0: near.append_array(indices)
 			1: middle.append_array(indices)
 			2: far.append_array(indices)
 
 
-func bud(key: String, stipe: Color, cap: Color) -> void:
+func grow_bud(key: String, stipe: Color, cap: Color) -> void:
 	if key == "tubes":
 		loft(UP*.025, Vector3(.24,.48,.24), CUP, stipe, Vector3(.096,0,.03))
 		return

@@ -1,5 +1,7 @@
 extends RefCounted
 
+const FORMAT := Mesh.ARRAY_CUSTOM_RG_FLOAT<<Mesh.ARRAY_FORMAT_CUSTOM0_SHIFT
+
 const PUDDLE_HEIGHT := .055
 const PUDDLE_INSET := .27
 const DEPTH_STEP := .13
@@ -50,9 +52,11 @@ class Surface:
 	var previous := PackedVector2Array()
 	var hot: bool
 	var z: int
+	var origin: Vector3
 
-	func _init(level: int, magma: bool) -> void:
-		z = level
+	func _init(anchor: Vector3i, magma: bool) -> void:
+		origin = Vector3(anchor)
+		z = anchor.y
 		hot = magma
 
 	func matches(code: int) -> bool:
@@ -104,7 +108,7 @@ class Surface:
 		# Missing neighbours follow the local surface, so a level pool has no outflow.
 		var slope := (offsets * mean - weighted) * DEPTH_STEP
 		previous.append(Vector2(prior*DEPTH_STEP/count-h,stamp))
-		points.append(Vector3(top.x, z + h, top.y))
+		points.append(Vector3(top.x-origin.x,h,top.y-origin.z))
 		normals.append(Vector3(slope.x, 1.0, slope.y).normalized())
 		uv.append(Vector2(h, count * .25))
 		flow.append(slope)
@@ -134,7 +138,7 @@ class Surface:
 				normals.append(normals[index] if low else outward)
 				uv.append(uv[index])
 				flow.append(flow[index])
-				points.append(Vector3(p.x, z - (.05 if low else .02), p.y))
+				points.append(Vector3(p.x-origin.x,-.05 if low else -.02,p.y-origin.z))
 				normals.append(Vector3.UP if low else outward)
 				uv.append(Vector2.ZERO)
 				flow.append(Vector2.ZERO)
@@ -144,16 +148,17 @@ class Surface:
 	# same interpolation, flow and shoreline weights as the water mesh.
 	func depth_vertices() -> PackedByteArray:
 		var values := PackedFloat32Array()
-		values.resize(points.size()*11)
+		values.resize(points.size()*12)
 		for i in points.size():
 			for j in 3:
-				values[i*11+j] = points[i][j]
-				values[i*11+3+j] = normals[i][j]
-			values[i*11+6] = flow[i].x
-			values[i*11+7] = flow[i].y
-			values[i*11+8] = uv[i].y
-			values[i*11+9] = previous[i].x
-			values[i*11+10] = previous[i].y
+				values[i*12+j] = points[i][j]
+				values[i*12+3+j] = normals[i][j]
+			values[i*12+6] = flow[i].x
+			values[i*12+7] = flow[i].y
+			values[i*12+8] = uv[i].y
+			values[i*12+9] = previous[i].x
+			values[i*12+10] = previous[i].y
+			values[i*12+11] = uv[i].x
 		return values.to_byte_array()
 
 	func mesh() -> ArrayMesh:
@@ -166,25 +171,70 @@ class Surface:
 		arrays[Mesh.ARRAY_INDEX] = indices
 		arrays[Mesh.ARRAY_CUSTOM0]=previous.to_byte_array().to_float32_array()
 		var result := ArrayMesh.new()
-		result.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays,[],{},Mesh.ARRAY_CUSTOM_RG_FLOAT<<Mesh.ARRAY_FORMAT_CUSTOM0_SHIFT)
+		result.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays,[],{},FORMAT)
 		return result
 
 
-func add_to(section: Node3D, key: Vector3i, terrain, quadrant: int) -> void:
+func prepare(key: Vector3i, terrain, quadrant: int) -> Array:
+	var liquids := []
 	var cells: PackedInt32Array = terrain.blocks[key]
-	for hot: bool in [false, true]:
-		var surface := Surface.new(key.z, hot)
-		for local in 64:
-			var i := (quadrant&1)*8+(quadrant>>1)*128+(local&7)+(local>>3)*16
-			if surface.matches(cells[i]):
-				surface.add_tile(terrain, Vector2i(key.x * 16 + i % 16, key.y * 16 + (i >> 4)))
-		if surface.points.is_empty():
+	var anchor := Vector3i(key.x*16+(quadrant&1)*8,key.z,key.y*16+(quadrant>>1)*8)
+	var offset := (quadrant&1)*8+(quadrant>>1)*128
+	var wet := PackedByteArray()
+	wet.resize(64)
+	for local in 64:
+		var code := cells[offset+(local&7)+(local>>3)*16]
+		if code & (7<<16):
+			wet[local] = 2 if code & (1<<19) else 1
+	# Separate pools can lie on opposite sides of a pane. Each needs its own
+	# depth key, even if both are water and share the same terrain quadrant.
+	for start_cell in 64:
+		var kind := wet[start_cell]
+		if not kind:
 			continue
+		var surface := Surface.new(anchor,kind==2)
+		var queue: Array[int] = [start_cell]
+		wet[start_cell] = 0
+		while not queue.is_empty():
+			var at: int = queue.pop_back()
+			var p := Vector2i(at&7,at>>3)
+			surface.add_tile(terrain,Vector2i(anchor.x,anchor.z)+p)
+			for step: Vector2i in SIDES:
+				var q := p+step
+				if q.x<0 or q.x>=8 or q.y<0 or q.y>=8:
+					continue
+				var index := q.x+8*q.y
+				if wet[index]==kind:
+					wet[index] = 0
+					queue.append(index)
+		liquids.append(surface)
+	return liquids
+
+
+func payload(liquids: Array) -> int:
+	var total := 0
+	for surface: Surface in liquids:
+		total += surface.points.size()*48 + surface.indices.size()*4
+	return total
+
+
+func install(section: Node3D, liquids: Array) -> void:
+	section.set_meta(&"liquid_bytes",payload(liquids))
+	var pools := []
+	for surface: Surface in liquids:
+		var hot := surface.hot
 		var node := MeshInstance3D.new()
 		node.mesh = surface.mesh()
-		if not hot:
-			section.set_meta(&"water_geometry",{"key":"water/%d" % node.get_instance_id(),"vertices":surface.points,
-				"indices":surface.indices,"depth_vertices":surface.depth_vertices(),"flags":0})
+		node.set_meta(&"liquid",true)
+		node.position = surface.origin
+		node.custom_aabb = node.mesh.get_aabb().grow(.06)
+		# Sort from the patch centre after applying the quadrant transform.
+		node.sorting_use_aabb_center = true
+		const Scene = preload("res://scripts/ray_scene.gd")
+		pools.append({"key":"liquid/%d" % node.get_instance_id(),"vertices":surface.points,"transform":node.transform,"bounds":node.transform*node.custom_aabb,
+			"indices":surface.indices,"depth_vertices":PackedByteArray() if hot else surface.depth_vertices(),"flags":Scene.MAGMA|Scene.EMITTER if hot else 0})
 		node.material_override = lava if hot else water
 		node.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 		section.add_child(node)
+	if not pools.is_empty():
+		section.set_meta(&"water_geometry",pools)

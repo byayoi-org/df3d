@@ -7,12 +7,14 @@ layout(set=0,binding=2,std430) buffer Histogram { uint bins[64]; };
 layout(push_constant,std430) uniform Meter { vec4 lens; };
 
 void main() {
-    ivec2 size=imageSize(scene);
+    ivec2 size=textureSize(depth_buffer,0);
     ivec2 pixel=ivec2(gl_GlobalInvocationID.xy)*4+1;
     if (any(greaterThanEqual(pixel,size))) return;
     float d=texelFetch(depth_buffer,pixel,0).r;
     if (d<=0.) return;
-    vec3 hdr=max(imageLoad(scene,pixel).rgb,vec3(0.));
+    vec4 sample_color=imageLoad(scene,pixel/4);
+    if (sample_color.a<=0.) return;
+    vec3 hdr=max(sample_color.rgb,vec3(0.));
     float value=dot(hdr,vec3(.2126,.7152,.0722));
     if (value<.00024 || max(hdr.r,max(hdr.g,hdr.b))>=4.) return;
     float z=lens.z>.5?mix(lens.y,lens.x,d):lens.x*lens.y/mix(lens.x,lens.y,d);

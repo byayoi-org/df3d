@@ -55,30 +55,33 @@ template<class T> using Table=std::unordered_map<Key,T,Hash>;
 constexpr Key steps[]={{0,1,0},{1,0,0},{0,-1,0},{-1,0,0},{0,0,1},{0,0,-1}};
 
 enum Access : uint8_t { Air=1, Shaft=2, Leaf=4, Shut=8, Sky=16, Glass=32, Grille=64, Hatch=128 };
-enum Recipe : uint8_t { Smooth=1, Cover=2, Mud=4, Woody=8, Scatter=16, Process=32 };
+enum Recipe : uint8_t { Smooth=1, Cover=2, Mud=4, Woody=8, Scatter=16, Process=32, Fittings=64, Solid=128 };
 struct Type {
-    uint8_t form, cap, side, tint, recipe, access, outline;
+    uint8_t form, cap, side, tint, recipe, access;
 };
-struct Footprint {
-    uint16_t material;
-    uint8_t cap,side,shape,hue,liquid,x,y,w,h;
+struct PageStats {
+    uint16_t ground=0, outside=0;
+    std::array<uint64_t,4> exposed{};
 };
 struct Page {
     std::array<uint32_t,256> cells{};
     std::array<uint16_t,256> materials{};
     std::array<uint16_t,16> hidden{};
     std::array<int32_t,256> plants{};
-    std::array<uint16_t,4> cost{};
+    PageStats stats;
     uint32_t flags=0;
-    std::array<uint16_t,5> ranges{};
-    std::vector<Footprint> outlines;
     bool known(int i) const {return !(hidden[i/16] & (1u<<(i%16)));}
 };
 using Snapshot=std::shared_ptr<const Page>;
+enum Effect : uint16_t {
+    Reveal=1, Occupancy=2, Surface=4, Material=8, Instance=16, Joint=32, Lamp=64, Medium=128, Water=256
+};
+using Effects=std::array<uint16_t,4>;
 struct Change {
     Key key;
     Snapshot data;
     uint32_t dirty;
+    Effects effects;
 };
 struct Commit {
     uint64_t epoch, sequence;
@@ -86,52 +89,14 @@ struct Commit {
 };
 struct Catalog {
     voxel::Brushes brushes;
+    bool solid_floor=false,solid_wall=false;
+    voxel::Elevation height;
     std::vector<Type> types;
     Type type(uint32_t cell) const {
         uint16_t id=cell;
         return id<types.size()?types[id]:Type{};
     }
 };
-
-// Each child owns disjoint runs. The decoder reduces equal floor and wall
-// cells before publication. No geometry is inferred inside hidden intervals.
-inline void summarize(const Catalog &catalog,Page &page) {
-    page.outlines.clear();
-    for (int q=0;q<4;++q) {
-        page.ranges[q]=uint16_t(page.outlines.size());
-        std::array<uint64_t,64> mask{};
-        for (int i=0;i<64;++i) {
-            int j=(q&1)*8+(q>>1)*128+(i&7)+(i>>3)*16;
-            const auto code=page.cells[j];
-            if (!page.known(j)||!(code&0xfffff)) continue;
-            auto t=catalog.type(code);
-            auto liquid=(code>>16)&15;
-            if (!t.outline && !liquid) continue;
-            mask[i]=(uint64_t(page.materials[j]&4095)<<32)|(liquid<<24)|(t.tint<<20)|
-                (t.outline<<16)|(t.side<<8)|t.cap;
-        }
-        for (int i=0;i<64;++i) {
-            auto value=mask[i];
-            if (!value) continue;
-            int x=i%8,y=i/8,w=1,h=1;
-            int shape=int(value>>16)&15;
-            if (shape<3) {
-                while (x+w<8&&mask[i+w]==value) ++w;
-                while (y+h<8) {
-                    int j=0;
-                    while (j<w&&mask[i+8*h+j]==value) ++j;
-                    if (j<w) break;
-                    ++h;
-                }
-            }
-            for (int v=0;v<h;++v) for (int u=0;u<w;++u) mask[i+v*8+u]=0;
-            page.outlines.push_back({uint16_t(value>>32),uint8_t(value),uint8_t(value>>8),
-                uint8_t(shape),uint8_t((value>>20)&15),uint8_t(value>>24),
-                uint8_t(x+8*(q&1)),uint8_t(y+8*(q>>1)),uint8_t(w),uint8_t(h)});
-        }
-    }
-    page.ranges[4]=uint16_t(page.outlines.size());
-}
 
 // One producer owns partial records and the latest decoded facts. Only a
 // validated End transfers references to the consumer. The producer can be
@@ -163,6 +128,8 @@ struct Decoder {
         uint8_t left=15,top=15,right=0,bottom=0;
         uint8_t changed=mode==wire::Patch&&!fresh?0:3;
         uint32_t dirty=fresh||mode!=wire::Patch?15:0;
+        Effects effects{};
+        if (dirty) effects.fill(Reveal|Occupancy|Surface|Material|Instance|Lamp|Medium|Water);
         if (mode==wire::Erase) {
             changed|=4;
             left=top=0; right=bottom=15;
@@ -183,37 +150,67 @@ struct Decoder {
                 bool hidden=h.hidden[y]&(1u<<x);
                 require(hidden||supplied||mode==wire::Erase,"revealed cell without facts");
                 uint32_t raw=hidden||!supplied?0:take<uint32_t>(data);
-                if ((raw^page->cells[i])&0x10ffff) changed|=1;
+                // Only newly concealed data must disappear immediately. Other
+                // topology changes replace the old mesh at publication time.
+                if (hidden && !fresh && previous->second->known(i))
+                    changed|=16u<<((x>>3)+2*(y>>3));
+                uint32_t before=page->cells[i],diff=raw^before;
+                uint16_t material=hidden||!supplied?0:take<uint16_t>(data);
+                int32_t plant=(raw>>22)>=16?take<int32_t>(data):0;
+                auto &cause=effects[(x>>3)+2*(y>>3)];
+                if ((h.hidden[y]^old)&(1u<<x)) cause|=Reveal|Occupancy|Surface|Instance|Lamp|Medium|Water;
+                if (diff&0xffff) cause|=Surface|Instance;
+                if (diff&0x100000 || catalog.type(raw).access!=catalog.type(before).access ||
+                    catalog.type(raw).form!=catalog.type(before).form) {
+                    cause|=Occupancy|Lamp|Medium;
+                    changed|=1;
+                }
+                if (diff&0xf0000) {
+                    cause|=Water|Medium;
+                    if (bool(raw&0x70000)!=bool(before&0x70000)||(diff&0x80000))
+                        cause|=Surface|Instance;
+                    if ((before|raw)&0x80000) cause|=Lamp;
+                }
+                if ((diff&0xffe00000)||material!=page->materials[i]) cause|=Material|Surface;
+                if (plant!=page->plants[i]) cause|=Surface|Instance;
                 page->cells[i]=raw;
-                page->materials[i]=hidden||!supplied?0:take<uint16_t>(data);
-                page->plants[i]=(raw>>22)>=16?take<int32_t>(data):0;
+                page->materials[i]=material;
+                page->plants[i]=plant;
             }
         }
         require(data.empty(),"unexpected tile bytes");
         page->hidden=h.hidden;
-        page->cost={}; page->flags=0;
-        Buffer special;
+        page->stats={}; page->flags=0;
+        Buffer wood;
         for (int i=0;i<256;++i) {
             uint32_t cell=page->cells[i];
             if (cell) page->flags|=1;
             if (!(cell&0xfffff)) continue;
             page->flags|=2;
             auto type=catalog.type(cell);
-            page->cost[((i>>3)&1)+((i>>6)&2)]+=1+3*bool(type.recipe&Woody)+2*(type.form==15);
-            if (type.recipe&(Woody|Scatter)) special.push_back(i);
+            if (type.recipe&Woody) {
+                wood.push_back(i);
+                put(wood,page->plants[i]);
+            }
+            else if (type.form || (cell&(7<<16))) {
+                ++page->stats.ground;
+                if (cell&(1<<20)) {
+                    ++page->stats.outside;
+                    page->stats.exposed[i/64]|=uint64_t(1)<<(i%64);
+                }
+            }
         }
-        if (page->flags&2) summarize(catalog,*page);
         if (mode==wire::Erase) pages.erase(key);
         else pages[key]=page;
-        batch.edits.push_back({key,mode==wire::Erase?Snapshot{}:page,dirty});
+        batch.edits.push_back({key,mode==wire::Erase?Snapshot{}:page,dirty,effects});
         Buffer out;
         put(out,h.x); put(out,h.y); put(out,h.z);
         put(out,left); put(out,top); put(out,right); put(out,bottom);
         put(out,changed); put(out,uint8_t(page->flags)); put(out,uint8_t(dirty));
-        put(out,page->hidden);
+        put(out,page->hidden);put(out,effects);
         if (page->flags) put(out,page->cells);
         if (page->flags&2) put(out,page->materials);
-        append(out,special);
+        append(out,wood);
         return out;
     }
 

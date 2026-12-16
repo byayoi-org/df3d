@@ -2,9 +2,23 @@ extends RefCounted
 
 # Each brush uses a single GPU instancing buffer per block. Holds no scene nodes.
 const RANGE_SIZE := 64
+const FAMILIES := ["table","bed","chair","barrel","crate","door","building_box","building_cabinet"]
+const SILHOUETTES := 3
+const FITTINGS := 2
 var buffers := {}
+var plan := {}
+var ranges_due := []
+var uploaded := {}
+var target: Node3D
+var cost := Vector2i.ZERO
+var variant_key := ""
+var bearings := {}
+var suite: Variant
+var occupied := false
+var motif := 0
 var host_key: Variant = null
 var hosts := {}
+var selection := {}
 var craft_jobs := []
 var bevels := {}
 var bevel_bounds := {}
@@ -59,17 +73,31 @@ func put(
 	if bevel:
 		# Compute from source transforms. Reading a newly submitted GPU
 		# MultiMesh back here can stall, or return an empty AABB headless.
-		var box: AABB = Transform3D(transform,p+offset) * brushes.meshes[key].get_aabb()
+		var box: AABB = Transform3D(transform,p+offset) * brushes.prototypes.bounds(key)
 		bevel_bounds[key] = bevel_bounds[key].merge(box) if bevel_bounds.has(key) else box
 	put_basis(key, p, transform, mat, side, light, style)
 
 
 func put_basis(key: String, p: Vector3, transform: Basis, mat: int, side := -1, light := 1.0, style := 0) -> void:
+	if host_key!=null and int(host_key)>=0 and brushes.prototypes.directory.has(key):
+		var record: Dictionary = brushes.prototypes.directory[key]
+		if key.begins_with("resting_bed"):
+			bearings[host_key] = [[],Transform3D(transform,p),key]
+		elif record.anchors.has("faces"):
+			bearings[host_key] = [record.anchors.faces,Transform3D(transform,p),key]
 	p += offset
 	if obstacles != null:
-		var bounds: AABB = Transform3D(transform, p) * brushes.meshes[key].get_aabb()
+		var bounds: AABB = Transform3D(transform, p) * brushes.prototypes.bounds(key)
 		if bounds.end.y > offset.y + .12 and bounds.has_volume():
-			obstacles.append(bounds)
+			var model: Dictionary = brushes.prototypes.directory.get(key,{})
+			if model.has("contacts"):
+				var boxes: PackedVector3Array = model.contacts
+				for j in range(0,boxes.size(),2):
+					var shape := Transform3D(transform,p)*AABB(boxes[j]/3.2,(boxes[j+1]-boxes[j])/3.2)
+					if shape.end.y>offset.y+.12 and shape.has_volume():
+						obstacles.append(shape)
+			else:
+				obstacles.append(bounds)
 	if layers.x >= 0 and brushes.sizes.has(key):
 		mat = layers.x
 		side = layers.y
@@ -94,15 +122,25 @@ func put_basis(key: String, p: Vector3, transform: Basis, mat: int, side := -1, 
 				style = -1-(rgb<<1)-(style&1)
 			if key.begins_with("inlay_"):
 				side |= 1<<16
+			elif key.begins_with("auto_lamp_"):
+				side |= 1<<18
 			elif key.begins_with("wick_"):
 				side |= 1<<17
 			elif key=="anvil":
 				side |= 1
-	if not buffers.has(key):
-		buffers[key] = PackedFloat32Array()
 	if host_key!=null:
+		var shape: AABB = Transform3D(transform,p)*brushes.prototypes.bounds(key)
+		selection.get_or_add(host_key,[]).append(shape)
 		hosts.get_or_add(key,PackedInt32Array()).append(host_key)
-	buffers[key].append_array(
+	append_instance(buffers,key,p,transform,mat,side,strength,style)
+
+
+# The same instance layout is used by off-thread ground cover and scene batches.
+static func append_instance(instances: Dictionary, key: String, p: Vector3, transform: Basis,
+		mat: int, side: int, strength: float, style: int) -> void:
+	if not instances.has(key):
+		instances[key] = PackedFloat32Array()
+	instances[key].append_array(
 		PackedFloat32Array(
 			[
 				transform.x.x,
@@ -129,6 +167,7 @@ func put_basis(key: String, p: Vector3, transform: Basis, mat: int, side := -1, 
 # Host rows retain their local instance indices. Only the containing
 # template range changes when adjacent furniture is added or removed.
 func append_host(host, id: int) -> void:
+	selection[id] = host.selection.get(id,[])
 	for key in host.buffers:
 		if not buffers.has(key):
 			buffers[key] = PackedFloat32Array()
@@ -151,7 +190,7 @@ static func release_ranges(owner_id: int) -> void:
 
 
 static func articulated(key: String) -> bool:
-	return key in ["door","hatch"] or key.begins_with("inlay_")
+	return key.get_slice("@",0) in ["door","hatch"] or key.begins_with("inlay_")
 
 
 # A host ID and a template-local ordinal identify each static piece. The
@@ -164,6 +203,13 @@ func instance_ranges(group: Node3D) -> Dictionary:
 	var request := PackedInt64Array([owner_id]).to_byte_array()
 	request.append_array(PackedInt32Array([RANGE_SIZE]).to_byte_array())
 	for key: String in buffers:
+		# Forward+ sorts transparent draws back to front, never individual
+		# instances inside a MultiMesh. Give each pane its own depth key.
+		if key=="glazing":
+			var panes: PackedFloat32Array = buffers[key]
+			for i in range(0,panes.size(),16):
+				ranges[[key,i>>4]] = [key,panes.slice(i,i+16)]
+			continue
 		if not hosts.has(key) or bevels.has(key) or articulated(key):
 			ranges[key] = [key,buffers[key]]
 			continue
@@ -171,7 +217,7 @@ func instance_ranges(group: Node3D) -> Dictionary:
 		var name := key.to_utf8_buffer()
 		request.append_array(PackedInt32Array([name.size()]).to_byte_array())
 		request.append_array(name)
-		request.append_array(PackedInt64Array([brushes.meshes[key].get_instance_id()]).to_byte_array())
+		request.append_array(PackedInt64Array([brushes.prototypes.identity(key)]).to_byte_array())
 		request.append_array(PackedInt32Array([ids.size()]).to_byte_array())
 		request.append_array(ids.to_byte_array())
 		request.append_array(buffers[key].to_byte_array())
@@ -187,20 +233,102 @@ func instance_ranges(group: Node3D) -> Dictionary:
 	var cursor := 0
 	while cursor+12<=delta.size():
 		var slot := [keys[delta.decode_s32(cursor)],delta.decode_s32(cursor+4)]
-		var bytes := 64*delta.decode_s32(cursor+8)
+		var instance_count := delta.decode_s32(cursor+8)
+		var bytes := 64*instance_count
 		cursor += 12
 		ranges[slot][1] = delta.slice(cursor,cursor+bytes).to_float32_array()
 		cursor += bytes
+		var identities := PackedInt64Array()
+		var channels := PackedByteArray()
+		for j in instance_count:
+			identities.append(delta.decode_s64(cursor))
+			channels.append(delta[cursor+8])
+			cursor += 9
+		ranges[slot].append(identities)
+		ranges[slot].append(channels)
 	return ranges
 
 
+func plan_upload(group: Node3D, moving: bool) -> Vector2i:
+	target = group if group else Node3D.new()
+	plan = instance_ranges(target)
+	var templates: Dictionary = target.get_meta(&"templates",{})
+	for slot in plan:
+		var entry: Array = plan[slot]
+		var key: String = entry[0]
+		var count: int = entry[1].size()/16
+		if count==0:
+			continue
+		var draw: MultiMeshInstance3D = templates.get(slot)
+		var reuse: bool = draw and draw.multimesh.mesh==brushes.meshes[key] and not bevels.has(key) and not draw.has_meta(&"edge_set")
+		var before := draw.multimesh.instance_count if reuse else 0
+		var paint: bool = reuse and entry.size()>3 and draw.multimesh.get_meta(&"host_slots",PackedInt64Array())==entry[2]
+		var changed := 0
+		if paint:
+			for channel in entry[3]:
+				if channel&~2:
+					paint = false
+					break
+				changed += int(channel!=0)
+		if paint:
+			cost.x += changed*16
+			continue
+		var padded := key!="glazing" and (slot is Array or moving)
+		var n := maxi(before,ceili(count/8.)*8 if padded else count)
+		var bytes := Vector2i(n*64,(n-before)*64)
+		cost += bytes
+		if slot is Array and key!="glazing" and not bevels.has(key):
+			ranges_due.append([slot,bytes])
+	return cost
+
+
+# Oversized groups retain their last complete layout until the replacement
+# pools are ready. The eventual draw merely adopts the prefilled buffers.
+func stage_ranges(budget, category: int, primary: bool, deadline: int) -> bool:
+	while not ranges_due.is_empty():
+		var pending: Array = ranges_due.back()
+		var bytes: Vector2i = pending[1]
+		if not budget.reserve(bytes.x,bytes.x,category,primary):
+			return false
+		var slot: Array = pending[0]
+		var entry: Array = plan[slot]
+		var pool := MultiMesh.new()
+		pool.transform_format = MultiMesh.TRANSFORM_3D
+		pool.use_custom_data = true
+		pool.mesh = brushes.meshes[entry[0]]
+		var packed: PackedFloat32Array = entry[1].duplicate()
+		var n := packed.size()>>4
+		pool.instance_count = bytes.x>>6
+		packed.resize(pool.instance_count*16)
+		pool.buffer = packed
+		pool.visible_instance_count = n
+		uploaded[slot] = pool
+		cost -= bytes
+		ranges_due.pop_back()
+		if Time.get_ticks_usec()>=deadline:
+			return false
+	return true
+
+
+func abort_upload() -> void:
+	if not target:
+		return
+	if target.has_meta(&"instance_owner"):
+		release_ranges(target.get_instance_id())
+	if not target.is_inside_tree():
+		target.free()
+	target = null
+
+
 func make(group: Node3D = null, handles: Variant = null) -> Node3D:
+	if target:
+		group = target
 	if not group:
 		group = Node3D.new()
 	var templates: Dictionary = group.get_meta(&"templates",{})
 	var entries := {}
 	var rays := []
-	var ranges := instance_ranges(group)
+	var ranges := plan if target else instance_ranges(group)
 	for slot in ranges:
 		var key: String = ranges[slot][0]
 		var rows: PackedFloat32Array = ranges[slot][1]
@@ -217,32 +345,55 @@ func make(group: Node3D = null, handles: Variant = null) -> Node3D:
 		else:
 			templates.erase(slot)
 		entries[slot] = draw
+		if uploaded.has(slot):
+			draw.multimesh = uploaded[slot]
 		var mm := draw.multimesh
-		var count := rows.size()/16
+		var count := rows.size()>>4
 		var movable := articulated(key)
-		if count:
+		var paint : bool = reuse and ranges[slot].size()>3 and mm.has_meta(&"host_slots") and mm.get_meta(&"host_slots")==ranges[slot][2]
+		if paint:
+			for channel in ranges[slot][3]:
+				if channel&~2:
+					paint = false
+					break
+		if paint:
+			brushes.prototypes.repaint(draw,rows,ranges[slot][3])
+		elif count and not uploaded.has(slot):
 			if count>mm.instance_count:
-				mm.instance_count = ceili(count/8.)*8 if slot is Array or handles!=null else count
-			var packed := rows
+				# Padding a single pane with zero transforms pulls its AABB
+				# centre towards the world origin and breaks depth sorting.
+				var padded := key!="glazing" and (slot is Array or handles!=null)
+				mm.instance_count = ceili(count/8.)*8 if padded else count
+			var packed := rows.duplicate() if mm.instance_count!=count else rows
 			packed.resize(mm.instance_count*16)
 			mm.buffer = packed
 			mm.visible_instance_count = count
+		if count:
+			if ranges[slot].size()>2:
+				mm.set_meta(&"host_slots",ranges[slot][2])
+				mm.set_meta(&"changes",ranges[slot][3])
 			preload("res://scripts/ray_scene.gd").batch(mm,key,rows)
+			if not paint:
+				brushes.assets.track(draw,key,rows)
 		if mm.has_meta(&"ray_batch"):
 			rays.append(mm)
 		if handles!=null and movable:
 			handles[key] = mm
-		if key=="door" or key=="hatch":
+		if key.get_slice("@",0) in ["door","hatch"]:
 			draw.extra_cull_margin = .86
+		if key=="glazing":
+			draw.sorting_use_aabb_center = true
 		if key.begins_with("wick_") or key in ["auto_lamp_mushroom","auto_lamp_carpet","glazing"]:
 			draw.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+		if count and not paint:
+			brushes.prototypes.attach(draw,key,rows)
 		if bevels.has(key):
 			var parts := {}
 			for i in count:
-				var variant: Array = bevels[key].get(i,[0,Vector3.ZERO])
-				if not parts.has(variant):
-					parts[variant] = PackedFloat32Array()
-				parts[variant].append_array(rows.slice(16*i,16*i+16))
+				var edge_key: Array = bevels[key].get(i,[0,Vector3.ZERO])
+				if not parts.has(edge_key):
+					parts[edge_key] = PackedFloat32Array()
+				parts[edge_key].append_array(rows.slice(16*i,16*i+16))
 			brushes.bevels.register(draw,key,parts,bevel_bounds[key],brushes)
 	for draw: MultiMeshInstance3D in templates.values():
 		retire(draw.get_meta(&"edge_set",null) if draw.has_meta(&"edge_set") else null)
@@ -258,9 +409,30 @@ static func retire(node: Node3D) -> void:
 		node.queue_free()
 
 
+func variant(key: String) -> String:
+	var suite_key: Variant = suite if suite!=null else Vector3i(floori(offset.x*.125),floori(offset.z*.125),floori(offset.y))
+	var body := posmod(hash([brushes.world_seed,suite_key]),SILHOUETTES)
+	if key.trim_suffix("_carved")=="chair" and (craftsmanship&7)>=4:
+		body = (body+1)%SILHOUETTES
+	var joint := posmod(hash([brushes.world_seed,host_key,key.trim_suffix("_carved"),finish_id,craftsmanship,motif]),FITTINGS)
+	var index := body*FITTINGS+joint
+	return key+"@%d"%index if index else key
+
+
 # Fit only the instance. Door frames need to fill the opening even under a low ceiling.
 func prop(key:String,center:Vector3,limit:Vector3,turn:=0,state:=0,keep_width:=false) -> void:
-	var bounds: AABB = brushes.meshes[key].get_aabb()
+	if key.trim_suffix("_carved") in FAMILIES:
+		var resting := occupied and key.trim_suffix("_carved")=="bed"
+		key = variant(key)
+		if resting:
+			key = "resting_"+key
+	variant_key = key
+	var bounds: AABB = brushes.prototypes.bounds(key)
+	fitted = fit_prop(bounds,center,limit,turn,keep_width)
+	put_basis(key, fitted.origin, fitted.basis, 0, 0, 1, state)
+
+
+static func fit_prop(bounds:AABB,center:Vector3,limit:Vector3,turn:int,keep_width:=false) -> Transform3D:
 	var fit := limit / bounds.size
 	var width := minf(fit.x,fit.z)
 	var height := minf(width,fit.y)
@@ -271,5 +443,4 @@ func prop(key:String,center:Vector3,limit:Vector3,turn:=0,state:=0,keep_width:=f
 	# The AABB already includes the source voxel dimensions. Applying the
 	# nominal brush size again would shrink a loose stone below its slot.
 	var basis := Basis(Vector3.UP, turn * PI / 2).scaled(Vector3(width, height, width))
-	fitted = Transform3D(basis,center-basis*anchor)
-	put_basis(key, fitted.origin, basis, 0, 0, 1, state)
+	return Transform3D(basis,center-basis*anchor)

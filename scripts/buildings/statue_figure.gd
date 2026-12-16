@@ -38,15 +38,15 @@ func join_rings(rings: Array, paint: Color) -> void:
 
 # Cross sections of a draped garment or a face, from the hem/chin upward.
 # Each row is (height, half width, half depth, forward displacement).
-func sculpt(rows: Array, paint: Color, folds := 0.0, sides := 24) -> void:
+func sculpt(rows: Array, paint: Color, folds := 0.0, segments := 24) -> void:
 	var rings := []
 	if distant:
-		sides = 10
+		segments = 10
 	for j in rows.size():
 		var row: Array = rows[j]
 		var ring := PackedVector3Array()
-		for i in sides:
-			var a := TAU*i/sides
+		for i in segments:
+			var a := TAU*i/segments
 			var r := 1.+folds*cos(10*a+j*.21)*(1.-.6*j/rows.size()) if not distant else 1.
 			ring.append(Vector3(row[1]*sin(a)*r,row[0],row[3]+row[2]*cos(a)*r))
 		rings.append(ring)
@@ -57,10 +57,10 @@ func sculpt(rows: Array, paint: Color, folds := 0.0, sides := 24) -> void:
 
 # A swept taper for locks, piping and fingers. Carry the previous cross
 # section along the curve to avoid twisting at vertical tangents.
-func sweep(path: Array, radii: Array, paint: Color, sides := 9) -> void:
+func sweep(path: Array, radii: Array, paint: Color, segments := 9) -> void:
 	if distant and radii[0]<1.3:
 		return
-	var n := 5 if distant else sides
+	var n := 5 if distant else segments
 	var rings := []
 	var u := Z
 	for j in path.size():
@@ -85,7 +85,7 @@ func person(e: Dictionary, verb: int, copy: int) -> void:
 	# Unnamed groups have no individual IDs, so vary the secondary figures.
 	var identity: int = e.histfig if e.histfig >= 0 else 11+copy*7
 	var style := posmod(identity,6)
-	var cut := posmod(identity/6,6)
+	var cut := posmod(floori(identity/6.),6)
 	var kneel := verb in [23,36,40]
 	var breadth := (1.27 if dwarf else (1.38 if giant else 1.))*(.93 if female else 1.)
 	breadth *= .94 + cut*.024
@@ -113,8 +113,23 @@ func person(e: Dictionary, verb: int, copy: int) -> void:
 	sculpt([[39,12.6*w,9.5,0],[41,12.5*w,9.3,0],[44,12*w,9,0]],DARK)
 	box(Vector3(0,41.7,9.5),Vector3(5,5,1.7),TRIM,.6,Basis(Z,PI*.25))
 	var cloak_end := maxf(hem-4,drop+2)
-	sculpt([[cloak_end,18*w,5,-13],[cloak_end+3,19*w,5,-13],[36,16*w,6,-11],
-		[54,17*w,6,-8],[64,19*w,8,-5],[69,15*w,7,-3],[72,8,5,-2]],DARK,.09,40)
+	var cages: Array = preload("res://scripts/cages.gd").parts.figure_cloak
+	var cloak: Array = cages[mini(level,cages.size()-1)]
+	var points: PackedVector3Array = cloak[Mesh.ARRAY_VERTEX]
+	var normals: PackedVector3Array = cloak[Mesh.ARRAY_NORMAL]
+	var uv: PackedVector2Array = cloak[Mesh.ARRAY_TEX_UV]
+	var start := count
+	surface(DARK,Y)
+	var cloth_scale := Vector3(18*w/.31,(72.-cloak_end)/1.12,6.5/.22)
+	for i in points.size():
+		var q := points[i]*3.2
+		var t := clampf(q.y/1.12+.5,0.,1.)
+		set_normal((normals[i]/cloth_scale).normalized())
+		curved_uv = uv[i]
+		vertex(q*cloth_scale+Vector3(0.,(cloak_end+72.)*.5,lerpf(-13.,-4.,t*t)))
+	curved_uv = Vector2.INF
+	for index in cloak[Mesh.ARRAY_INDEX]:
+		tool.add_index(start+index)
 	rod(Y*66,Y*79,6.7,BODY,14,5.8)
 	for s in BOTH:
 		sweep([Vector3(10*s*w,69,1),Vector3(9*s*w,66,6),Vector3(5*s*w,62,9),
@@ -142,6 +157,27 @@ func person(e: Dictionary, verb: int, copy: int) -> void:
 	else:
 		portrait(e.token,cut,female,dwarf)
 	pose = standing
+
+
+func carve_cage(name: String, center: Vector3, orientation: Basis, scale: Vector3, jaw := 1.) -> void:
+	var chain: Array = preload("res://scripts/cages.gd").parts[name]
+	var mesh: Array = chain[mini(level,chain.size()-1)]
+	var coords: PackedVector3Array = mesh[Mesh.ARRAY_VERTEX]
+	var normals: PackedVector3Array = mesh[Mesh.ARRAY_NORMAL]
+	var uv: PackedVector2Array = mesh[Mesh.ARRAY_TEX_UV]
+	var base := count
+	surface(BODY,orientation.y,center)
+	for i in coords.size():
+		var p := coords[i]*3.2
+		var shape := scale
+		if name=="face_cage":
+			shape.x *= lerpf(jaw,1.,smoothstep(-.133,-.041,p.y))
+		set_normal((orientation*(normals[i]/shape)).normalized())
+		curved_uv = uv[i]
+		vertex(center+orientation*(shape*p))
+	curved_uv = Vector2.INF
+	for index in mesh[Mesh.ARRAY_INDEX]:
+		tool.add_index(base+index)
 
 
 func arm(s: int, shoulder: float, style: int, verb: int) -> void:
@@ -188,7 +224,7 @@ func arm(s: int, shoulder: float, style: int, verb: int) -> void:
 	rod(cuff-aim*2,cuff,4.8,TRIM,16)
 	rod(cuff,fist,3.3,BODY,12,2.7)
 	var palm := frame(aim)
-	oval(fist,Vector3(3.4,2.65,4.3),BODY,12,palm)
+	carve_cage("hand_cage",fist-aim*.9,Basis(palm.x*s,aim,-palm.y*s),Vector3(76,67,89))
 	if not distant:
 		for i in 4:
 			var joint := fist+palm.x*(i-1.5)*1.32
@@ -199,10 +235,8 @@ func arm(s: int, shoulder: float, style: int, verb: int) -> void:
 
 func portrait(token: String, style: int, female: bool, dwarf: bool) -> void:
 	var single := token=="CYCLOPS"
-	var jaw := (6. if female else 7.5)+style*.13
-	sculpt([[-11,2,3,5],[-9,jaw*.72,6,3],[-6,jaw,8,1],[-2,9.3,9,1],
-		[1,9.7,9.5,0],[3,9.8,10,0],[7,9.3,9.8,0],[10,8,8.6,-.5],
-		[12,5.5,6,-1],[13,2,3,-1]],BODY)
+	var jaw := (.84 if female else .96)+style*.021
+	carve_cage("face_cage",Y*.95,Basis.IDENTITY,Vector3(78.,82.,70. if dwarf else 72.),jaw)
 	for s in BOTH:
 		oval(Vector3(s*9.1,-.8,0),Vector3(1.7,3.2,2.2),BODY,12)
 		if token in ["ELF","GOBLIN","KOBOLD"]:
@@ -213,8 +247,10 @@ func portrait(token: String, style: int, female: bool, dwarf: bool) -> void:
 		eye(Vector3(0,1.8,9.5),0,1.86)
 	# Bridge, wings of the nose, lips and the cut between them.
 	var bridge := Vector3(0,1 if not single else -1,9.2)
-	rod(Vector3(0,-3.8,10.7),bridge,1.8 if female else 2.3,BODY,12,.98)
-	oval(Vector3(0,-3.6,11.1),Vector3(1.9,1.45,1.8),BODY,12)
+	if single:
+		rod(Vector3(0,-3.8,10.7),bridge,2.3,BODY,12,.98)
+	for side in BOTH:
+		oval(Vector3(side*1.32,-3.4,10.3),Vector3(.87,.59,.75),BODY,10)
 	oval(Vector3(0,-6.45,9.1),Vector3(3.24,.55,.78),RECESS,12)
 	oval(Vector3(0,-7,9.25),Vector3(2.6,.62,.81),TRIM,12)
 	for s in BOTH:

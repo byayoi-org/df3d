@@ -59,8 +59,8 @@ func receive_histogram(bytes:PackedByteArray,stamp:int) -> void:
 	var total:=0
 	for count in bins:
 		total+=count
-	var lower:=total/5
-	var upper:=total*4/5
+	var lower:=floori(total*.2)
+	var upper:=floori(total*.8)
 	var cumulative:=0
 	var average:=0.
 	var highlight:=0.
@@ -125,7 +125,7 @@ func _render_callback(kind:int,data:RenderData) -> void:
 	# Use the same physical clipping distances as the illumination pass.
 	var lens: PackedFloat32Array = optics.frame.params
 	var constants := PackedFloat32Array([lens[20],lens[21],lens[23],bias]).to_byte_array()
-	var textures := [buffers.get_color_layer(0),buffers.get_depth_layer(0),histogram]
+	var textures := [optics.maps.physical,buffers.get_depth_layer(0),histogram]
 	rd.buffer_clear(histogram,0,64*4)
 	var uniforms: Array[RDUniform] = []
 	for binding in textures.size():
@@ -145,7 +145,7 @@ func _render_callback(kind:int,data:RenderData) -> void:
 	rd.compute_list_bind_compute_pipeline(list,pipeline)
 	rd.compute_list_bind_uniform_set(list,bindings,0)
 	rd.compute_list_set_push_constant(list,constants,constants.size())
-	rd.compute_list_dispatch(list,(size.x+31)/32,(size.y+31)/32,1)
+	rd.compute_list_dispatch(list,(size.x+31)>>5,(size.y+31)>>5,1)
 	rd.compute_list_end()
 	if rd.buffer_get_data_async(histogram,receive_histogram.bind(stamp),0,64*4)!=OK:
 		mutex.lock()

@@ -5,14 +5,48 @@ const PEOPLE := ["DWARF","HUMAN","ELF","GOBLIN","KOBOLD","GIANT","CYCLOPS","TROL
 const MAX_SUBJECTS := 6
 var art: Dictionary
 var quality: int
-var animal_indices: Array[PackedInt32Array] = []
-var animal_index := 0
+var subjects_geometry := {}
 
 
 func _init(design: Dictionary) -> void:
 	super()
 	art = design.get("image",{})
 	quality = design.get("quality",0)
+	for e: Dictionary in art.get("elements",[]):
+		if e.kind==0 and not is_person(e) and e.token and e.token not in ["MUSSEL","OYSTER"]:
+			var model := Animals.model_for(e.token)
+			if model.is_empty():
+				continue
+			var resource: ArrayMesh = load("res://models/animals/"+model+".res")
+			subjects_geometry[e.token] = [resource.surface_get_arrays(0),resource.get_aabb()]
+
+
+func carve() -> Dictionary:
+	var streams := []
+	var shapes := PackedByteArray()
+	var bytes := 0
+	var prior := 2147483647
+	for step in [0,1,2,3,5]:
+		tool = SurfaceTool.new()
+		tool.begin(Mesh.PRIMITIVE_TRIANGLES)
+		tool.set_custom_format(0,SurfaceTool.CUSTOM_RGBA8_UNORM)
+		count = 0
+		level = step
+		distant = step>=3
+		pose = Transform3D.IDENTITY
+		draw("statue")
+		var data := tool.commit_to_arrays()
+		var faces: int = data[Mesh.ARRAY_INDEX].size()
+		if step and faces>prior*.70:
+			continue
+		prior = faces
+		bytes += data[Mesh.ARRAY_VERTEX].size()*44+faces*4
+		streams.append(data)
+		shapes.append_array(PackedInt32Array([data[Mesh.ARRAY_VERTEX].size(),faces]).to_byte_array())
+		shapes.append_array(data[Mesh.ARRAY_VERTEX].to_byte_array())
+		shapes.append_array(data[Mesh.ARRAY_INDEX].to_byte_array())
+	var distances: PackedByteArray = ClassDB.class_call_static(&"FortressScene",&"sculpture_error",shapes)
+	return {"bytes":bytes,"streams":streams,"errors":distances.to_float32_array()}
 
 
 func plinth(width: float, depth: float) -> void:
@@ -39,7 +73,6 @@ func plinth(width: float, depth: float) -> void:
 
 
 func draw(_kind: String) -> bool:
-	animal_index = 0
 	var subjects := []
 	var focus := -1
 	var actions := {}
@@ -85,10 +118,10 @@ func draw(_kind: String) -> bool:
 				size = .28
 		elif n>1:
 			var cols := mini(n,3)
-			var row := i/cols
+			var row := floori(float(i)/cols)
 			var row_size := mini(cols,n-row*cols)
 			offset.x = (i%cols-(row_size-1)*.5)*61./cols
-			offset.z = (row-.5)*27 if n>3 else (-3 if i%2 else 3)
+			offset.z = (row-.5)*27 if n>3 else (-3. if i%2 else 3.)
 			size = minf(.54,1.02/cols)
 			if n>3:
 				size *= .78 if row else .9
@@ -145,7 +178,7 @@ func subject(e: Dictionary, verb: int, copy: int) -> void:
 				person(e,verb,copy)
 			elif e.token in ["MUSSEL","OYSTER"]:
 				shell()
-			elif e.token:
+			elif subjects_geometry.has(e.token):
 				animal(e.token)
 		1,2:
 			plant(e.token,e.kind==2)
@@ -159,17 +192,10 @@ func subject(e: Dictionary, verb: int, copy: int) -> void:
 func animal(token: String) -> void:
 	# Bake the project's animal geometry into the same surface as the plinth.
 	# Keep the sculpt's normals, without carrying across fur colours or shaders.
-	if distant:
-		# The simplified base can reference the already fitted vertices.
-		for index in animal_indices[animal_index]:
-			tool.add_index(index)
-		animal_index += 1
-		return
-	var mesh: ArrayMesh = load("res://models/animals/"+Animals.model_for(token)+".res")
-	var arrays := mesh.surface_get_arrays(0)
+	var arrays: Array = subjects_geometry[token][0]
 	var points: PackedVector3Array = arrays[Mesh.ARRAY_VERTEX]
 	var normals: PackedVector3Array = arrays[Mesh.ARRAY_NORMAL]
-	var rect := mesh.get_aabb()
+	var rect: AABB = subjects_geometry[token][1]
 	var anchor := rect.get_center()
 	anchor.y = rect.position.y
 	# Fit broad or long species within a group, including the rotation of
@@ -181,9 +207,7 @@ func animal(token: String) -> void:
 	surface(BODY,Y)
 	var indices: PackedInt32Array = arrays[Mesh.ARRAY_INDEX]
 	for i in indices.size():
-		indices[i] += count
-		tool.add_index(indices[i])
-	animal_indices.append(indices)
+		tool.add_index(indices[i]+count)
 	for i in points.size():
 		set_normal(normals[i])
 		vertex((points[i]-anchor)*scale)

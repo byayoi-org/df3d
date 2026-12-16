@@ -16,8 +16,8 @@ func loop_at(center: Vector3, axis: Vector3, radius: float, wire: float, stretch
 			vertex(mid+wire*(radial*cos(b)+normal*sin(b)),POLISHED,i/10.,j/32.,11)
 
 
-func build(item: Dictionary, material: ShaderMaterial, slot: int, skin: Skin,
-		hat: bool, beard: bool, hair: bool, shape: Vector4) -> ArrayMesh:
+func build(item: Dictionary, slot: int,
+		hat: bool, beard: bool, hair: bool, shape: Vector4) -> Dictionary:
 	var part: String = item.part
 	var parent: String = item.get("parent","")
 	var side := 1 if part.begins_with("L") or parent=="LH" or parent=="LF" else -1
@@ -49,8 +49,8 @@ func build(item: Dictionary, material: ShaderMaterial, slot: int, skin: Skin,
 			var finger := clampi(int(part.trim_prefix("FINGER"))-1,0,4)
 			var base := shoulder(side)+3+3*finger
 			joint = base
-			var pivot := skin.get_bind_pose(base).affine_inverse().origin*1000.
-			var end := skin.get_bind_pose(base+1).affine_inverse().origin*1000.
+			var pivot := digit(side,finger,0)
+			var end := digit(side,finger,1)
 			var center := pivot.lerp(end,(.84 if finger==0 else .43)+slot*.2)
 			loop_at(center,end-pivot,16. if finger==0 else 13.,4.)
 		"item_bracelet":
@@ -88,5 +88,5 @@ func build(item: Dictionary, material: ShaderMaterial, slot: int, skin: Skin,
 			bead(Vector3(side*219,985,64),Vector3(71,109,65),CLOTH)
 			loft([[1079,34,34,64,side*219],[1124,32,32,64,side*219]],SEAM)
 	if count==0:
-		return null
-	return finish(item.type,material)
+		return {"bytes":0,"streams":[]}
+	return prepare()

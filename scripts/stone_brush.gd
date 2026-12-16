@@ -55,11 +55,3 @@ func initialize(brushes, source: PackedByteArray) -> bool:
 		fields[form] = grid
 		source.append_array(grid)
 	return true
-
-
-static func proxy(batch, p: Vector3, entry: int, mat: int, side: int, tint: int) -> void:
-	var turn := (entry >> 4) & 3
-	for part: Vector4 in PARTS[entry & 15]:
-		var offset := Vector3(part.x - 4, part.y, part.z - 4).rotated(Vector3.UP, turn * PI / 2)
-		var size: Vector3 = batch.brushes.sizes.stone * (part.w / 8)
-		batch.put("stone", p + offset / 8, size, mat, side, 1, tint, turn)

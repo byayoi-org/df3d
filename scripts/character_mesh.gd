@@ -1,6 +1,9 @@
 extends RefCounted
 
+const FORMAT := Mesh.ARRAY_CUSTOM_RGB_FLOAT<<Mesh.ARRAY_FORMAT_CUSTOM0_SHIFT
+
 # Geometry in millimetres, in the resident rig's model space.
+const Cages = preload("res://scripts/cages.gd")
 const HEAD := 12
 const CHEST := 11
 const HIP := 1
@@ -19,6 +22,7 @@ var joint := HEAD
 var second := -1
 var blend := 0.0
 var fit := 0
+var charts := []
 
 
 static func shoulder(side: int) -> int:
@@ -35,6 +39,7 @@ static func digit(side: int, finger: int, segment: int) -> Vector3:
 
 func begin(bone: int) -> void:
 	count = 0
+	charts.clear()
 	joint = bone
 	second = -1
 	tool.begin(Mesh.PRIMITIVE_TRIANGLES)
@@ -42,7 +47,7 @@ func begin(bone: int) -> void:
 
 # Preserve the dominant bones and the face/cloth/hair partition in each
 # reduction. All index ranges address the same skinned vertices and UVs.
-func simplify(arrays: Array, step: float) -> PackedInt32Array:
+func simplify(arrays: Array, step: float) -> Array:
 	var vertices: PackedVector3Array = arrays[Mesh.ARRAY_VERTEX]
 	var joints: PackedInt32Array = arrays[Mesh.ARRAY_BONES]
 	var weights: PackedFloat32Array = arrays[Mesh.ARRAY_WEIGHTS]
@@ -53,15 +58,22 @@ func simplify(arrays: Array, step: float) -> PackedInt32Array:
 	var errors := {}
 	for i in vertices.size():
 		var region := roundi(paint[i].a*10.)
-		var scale := step*(.62 if region==3 else 1.)
+		var scale := step*(.45 if region in [3,9] or joints[4*i]>=16 else 1.)
 		var bin := (vertices[i]/scale).round()
-		var pair := joints[4*i]+64*joints[4*i+1]+4096*region+65536*roundi(weights[4*i+1]*4.)
-		var cell := Vector4i(bin.x,bin.y,bin.z,pair)
+		var pair := joints[4*i]+64*joints[4*i+1]+4096*region+65536*roundi(weights[4*i+1]*8.)
+		var uv: Vector2 = arrays[Mesh.ARRAY_TEX_UV][i]
+		pair |= int(uv.x>.995)<<21 | int(uv.x<.005)<<22
+		var cell := Vector4i(int(bin.x),int(bin.y),int(bin.z),pair)
 		var err := vertices[i].distance_squared_to(bin*scale)
 		if err<errors.get(cell,INF):
 			slots[cell] = i
 			errors[cell] = err
 		keys.append(cell)
+	var error_squared := 0.
+	for i in vertices.size():
+		var important := roundi(paint[i].a*10.) in [3,9] or (joints[4*i]>=16 and joints[4*i]<31) or joints[4*i]>=34
+		var loss := vertices[i].distance_squared_to(vertices[slots[keys[i]]])
+		error_squared = maxf(error_squared,loss*(2.56 if important else 1.))
 	var faces := PackedInt32Array()
 	for i in range(0,source.size(),3):
 		var a: int = slots[keys[source[i]]]
@@ -71,27 +83,52 @@ func simplify(arrays: Array, step: float) -> PackedInt32Array:
 			faces.append(a)
 			faces.append(b)
 			faces.append(c)
-	return faces
+	return [faces,sqrt(error_squared)]
 
 
-func finish(key: String, material: ShaderMaterial) -> ArrayMesh:
+func chart(surface: Array, tag: int) -> void:
+	charts.append([count,tag,surface[Mesh.ARRAY_CUSTOM1]])
+
+
+func prepare() -> Dictionary:
 	tool.generate_normals()
 	var arrays := tool.commit_to_arrays()
-	var mesh := ArrayMesh.new()
+	var coords := PackedFloat32Array()
+	coords.resize(count*3)
+	for span: Array in charts:
+		var raw: PackedByteArray = span[2]
+		for i in raw.size()/4:
+			var j := 3*(int(span[0])+i)
+			coords[j] = raw.decode_half(i*4)
+			coords[j+1] = raw.decode_half(i*4+2)
+			coords[j+2] = span[1]
+	arrays[Mesh.ARRAY_CUSTOM0] = coords
 	var lods := {}
 	var previous: int = arrays[Mesh.ARRAY_INDEX].size()
 	if previous>600:
-		for step: float in [.014,.039]:
-			var reduced := simplify(arrays,step)
-			if reduced.size()>=36 and reduced.size()<previous*.92:
-				lods[step*(.7 if key=="face" else 1.)] = reduced
+		var bound := 0.
+		for step: float in [.008,.015,.028,.052,.092]:
+			var level := simplify(arrays,step)
+			var reduced: PackedInt32Array = level[0]
+			if reduced.size()>=36 and reduced.size()<previous*.7:
+				bound = maxf(bound,level[1])
+				lods[bound] = reduced
 				previous = reduced.size()
-	mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES,arrays,[],lods)
-	mesh.surface_set_material(0,material)
+	var size: int = arrays[Mesh.ARRAY_VERTEX].size()*84+arrays[Mesh.ARRAY_INDEX].size()*4
+	for indices in lods.values():
+		size += indices.size()*4
+	return {"format":FORMAT,"arrays":arrays,"lods":lods,"bytes":size}
+
+
+static func upload(key: String, material: ShaderMaterial, packet: Dictionary) -> ArrayMesh:
+	var mesh: ArrayMesh = packet.meshes[0]
+	var arrays: Array = packet.arrays
+	for i in mesh.get_surface_count():
+		mesh.surface_set_material(i,material)
 	mesh.resource_name = key
-	if key=="face" or "|" in key:
+	if key!="detail":
 		# Keep only the inputs needed to deform the same garment for a ray.
-		mesh.set_meta(&"ray_skin",{"id":mesh.get_instance_id(),"points":arrays[Mesh.ARRAY_VERTEX],
+		mesh.set_meta(&"ray_skin",{"id":mesh.get_instance_id(),"points":arrays[Mesh.ARRAY_VERTEX],"tags":arrays[Mesh.ARRAY_COLOR],
 			"bones":arrays[Mesh.ARRAY_BONES],"weights":arrays[Mesh.ARRAY_WEIGHTS],"faces":arrays[Mesh.ARRAY_INDEX]})
 	return mesh
 
@@ -102,7 +139,18 @@ func vertex(p: Vector3, paint: Color, u: float, v: float, stride: int) -> void:
 	# Face coordinates stay attached to the sculpt under skinning.
 	tool.set_uv2(Vector2(p.x,p.y-1680) * .01)
 	var weight := blend if second >= 0 else 0.0
-	tool.set_bones(PackedInt32Array([joint,maxi(second,0),0,0]))
+	var other := second
+	if joint in [13,31] and p.y>1320.:
+		other = CHEST
+		weight = .56*(1.-smoothstep(165.,266.,absf(p.x)))
+	if joint in [14,32] and p.y>1160.:
+		other = joint-1
+		weight = .47*smoothstep(1160.,1232.,p.y)
+	if joint in [3,7] and p.y>460.:
+		other = joint-1
+		weight = .5*smoothstep(460.,552.,p.y)
+
+	tool.set_bones(PackedInt32Array([joint,maxi(other,0),0,0]))
 	tool.set_weights(PackedFloat32Array([1.0-weight,weight,0,0]))
 	tool.add_vertex(p * .001)
 	if stride > 0 and u > 0 and v > 0:

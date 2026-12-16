@@ -7,7 +7,10 @@ const MODELS := "res://models/animals/"
 
 func _initialize() -> void:
 	DirAccess.make_dir_recursive_absolute(ProjectSettings.globalize_path(MODELS))
+	var requested := OS.get_cmdline_user_args()
 	for name in DirAccess.get_files_at(STAGE):
+		if requested.size() and not name.get_basename() in requested:
+			continue
 		if name.get_extension() != "mesh":
 			continue
 		var data := FileAccess.open(STAGE + name, FileAccess.READ)
@@ -23,11 +26,16 @@ func _initialize() -> void:
 			colors.append(Color8(rgba[i], rgba[i+1], rgba[i+2], rgba[i+3]))
 		arrays[Mesh.ARRAY_COLOR] = colors
 		arrays[Mesh.ARRAY_INDEX] = data.get_buffer(4*indices).to_int32_array()
+		var rig: Dictionary = preload("res://tools/fauna/skeleton.gd").new().bind(name.get_basename(),arrays)
 		var importer := ImporterMesh.new()
 		importer.add_surface(Mesh.PRIMITIVE_TRIANGLES, arrays)
-		importer.generate_lods(60, 90, [])
+		var rest: Array[Transform3D] = []
+		for pivot in rig.origins:
+			rest.append(Transform3D(Basis.IDENTITY,-pivot))
+		importer.generate_lods(60,90,rest)
 		var mesh := importer.get_mesh()
 		mesh.resource_name = name.get_basename()
+		mesh.set_meta(&"skeleton",rig)
 		print(mesh.resource_name, "  ", n, " vertices   ", indices/3, " triangles   ", importer.get_surface_lod_count(0), " LODs")
 		if ResourceSaver.save(mesh, MODELS + mesh.resource_name + ".res", ResourceSaver.FLAG_COMPRESS) != OK:
 			quit(1)

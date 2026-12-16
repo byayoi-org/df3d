@@ -40,10 +40,11 @@ float df_roughness(int family) {
 	return .76;
 }
 
-// Average the squared GGX slope over the pixel. The box filter's
-// variance is 1/12 on each axis, independent of camera orientation.
-float df_filtered_roughness(float rough, vec3 n) {
-	vec3 dx = dFdx(n), dy = dFdy(n);
+// Normal derivatives stay inside the triangle. A unit ramp across a
+// narrow face adds the missing turn at its edges to the same box filter.
+float df_filtered_roughness(float rough, vec3 n, float face_coord) {
+	vec4 surface = vec4(n,face_coord);
+	vec4 dx = dFdx(surface), dy = dFdy(surface);
 	float variance = min(.12,(dot(dx,dx)+dot(dy,dy))/12.);
 	float alpha = rough*rough;
 	return min(.99,sqrt(sqrt(alpha*alpha+variance)));

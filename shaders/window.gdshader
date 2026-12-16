@@ -31,12 +31,12 @@ void fragment() {
 	NORMAL = normalize(NORMAL + mat3(VIEW_MATRIX)*mat3(MODEL_MATRIX)*vec3(slope*fine,0.));
 	float cosine = clamp(dot(NORMAL,VIEW),0.,1.);
 	float fresnel = .04+.96*pow(1.-cosine,5.);
-	vec2 uv = clamp(SCREEN_UV+NORMAL.xy*.006,vec2(.001),vec2(.999));
+	vec2 uv = SCREEN_UV+NORMAL.xy*.006;
 	float d = textureLod(depth_map,uv,0.).r;
 	vec4 other = INV_PROJECTION_MATRIX*vec4(uv*2.-1.,mix(CLIP_SPACE_FAR,1.,d),1.);
 	if (other.z/other.w>VERTEX.z) { uv = SCREEN_UV; }
 	vec3 trans = pow(transmission,vec3(1./max(.35,cosine)));
-	EMISSION = interface_light(SCREEN_UV,uv,VERTEX,trans*(1.-fresnel),textureLod(behind,uv,.24+gem*.18).rgb);
+	EMISSION = interface_light(SCREEN_UV,uv,VERTEX,trans*(1.-fresnel),textureLod(behind,uv,.24+gem*.18).rgb,INV_PROJECTION_MATRIX,use_probes?irradiance(point,normalize(mat3(INV_VIEW_MATRIX)*NORMAL)).rgb:vec3(.04),0.);
 	ALBEDO = transmission*.021;
 	SPECULAR = .54+.13*gem;
 	ROUGHNESS = mix(.17,.1,gem);

@@ -144,9 +144,9 @@ def livestock(m, kind):
     sheep, goat, pig = kind == "sheep", kind == "goat", kind in ("pig","boar")
     wool = sheep or kind == "alpaca"
     shaggy = kind == "yak"
-    small = sheep or goat or kind == "alpaca"
+    small = sheep or goat or kind in ("alpaca","llama")
     base = {"sheep":"eee1c7", "goat":"bf8e58", "pig":"e49c8a", "boar":"705344",
-            "yak":"483631", "cow":"f4ead5", "buffalo":"594e4b", "alpaca":"cca477"}[kind]
+            "yak":"483631", "cow":"f4ead5", "buffalo":"594e4b", "alpaca":"cca477","llama":"9f6941"}[kind]
     h = .594 if pig else .79
     width = .276 if small else .338
     end = .57 if small else .64
@@ -186,7 +186,7 @@ def livestock(m, kind):
                                  np.maximum((x-1)*3,(.3-y)*4)),.012,7900,.71)
         return
     if small:
-        chin = 1.64 if kind == "alpaca" else 1.188
+        chin = 1.83 if kind=="llama" else 1.64 if kind == "alpaca" else 1.188
         m.limb([(.50,.876,0,.23),(.716,chin-.10,0,.142),(.81,chin,0,.12)],.084)
         m.mass((.856,chin,0),(.204,.158,.146),-28,.05)
         m.mass((1.012,chin-.104,0),(.182,.104,.093),-38,.028)
@@ -194,7 +194,7 @@ def livestock(m, kind):
         for s in SIDES:
             m.eye((.941,chin+.006,.121*s),.026,"c39051",.52)
             m.ear((.809,chin+.067,.093*s),
-                  (.714,chin+(.255 if not sheep else .018),.264*s),.062,base,"925d4c",True)
+                  (.816 if kind=="llama" else .714,chin+(.361 if kind=="llama" else .255 if not sheep else .018),.264*s),.062,base,"925d4c",True)
             if goat:
                 m.stroke([(.80,chin+.079,.078*s,.051),(.753,1.472,s*.165,.039),
                           (.57,1.62,s*.219,.026),(.395,1.653,s*.25,.002)],("98785e","392923"))

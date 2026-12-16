@@ -9,9 +9,16 @@ const MATRIX_WORD := Shadows.WORDS+32*4+48
 const EDIT_WORD := MATRIX_WORD+48
 const MASK_WORDS := 3*64*4
 const TREE_WORD := EDIT_WORD+3*MASK_WORDS
-const LIGHT_WORDS := TREE_WORD+128*4
+const ROOM_WORD := TREE_WORD+128*4
+const CONTACT_WORD := ROOM_WORD+8+64
+const RASTER_WORD := CONTACT_WORD+64*4
+const LIGHT_WORDS := RASTER_WORD+24
+var emitter_index := {}
+var capture_mask := 0
+var outstanding := 0
 var optics
 var previous_clip := Projection()
+var previous_exposure := 1.
 const MAX_PROBES := 65536
 const STRIDE := 208
 const PROBE_RAYS := 48
@@ -28,12 +35,17 @@ var water_map := Texture2DRD.new()
 var room_visible := false
 var water_enabled := false
 var lamp_positions := {}
+var prior_table
+var cached_inputs := PackedFloat32Array()
+var material_revision := -1
+var paint_cache := PackedVector4Array()
 var stamp := 1
 var domain := Vector3i(-1,-1,-1)
 var session := 0
 var supported := false
 var ready := false
 var status := "正在初始化"
+var last_readback := -10000
 var measured := PackedInt32Array()
 var statistics_id := -1
 var active := 0
@@ -71,6 +83,10 @@ var staging := 0
 var capture_key := Vector3.INF
 var face := -1
 var room_slot := -1
+var anchor_key := []
+var anchor_slots := {}
+var anchor_owners := {}
+var nearby_anchors := []
 
 
 func _init() -> void:
@@ -122,8 +138,8 @@ func initialize() -> void:
 	stats = rd.storage_buffer_create(64)
 	# Every primary may request visibility. Allocate before the secondary
 	# budget is applied so scheduling order cannot discard a request.
-	work = rd.storage_buffer_create(64+256*12+12288*(16+48)+MAX_SAMPLES*16+(MAX_SAMPLES/64+1)*8)
-	dispatches = rd.storage_buffer_create(32,PackedByteArray(),RenderingDevice.STORAGE_BUFFER_USAGE_DISPATCH_INDIRECT)
+	work = rd.storage_buffer_create(64+256*24+12288*(16+48)+MAX_SAMPLES*16+((MAX_SAMPLES>>6)+1)*12)
+	dispatches = rd.storage_buffer_create(48,PackedByteArray(),RenderingDevice.STORAGE_BUFFER_USAGE_DISPATCH_INDIRECT)
 	shadows = rd.storage_buffer_create(Shadows.BYTES)
 	samples = rd.storage_buffer_create(MAX_SAMPLES*128*2)
 	atlas = rd.storage_buffer_create((MAX_PROBES+256)*STRIDE)
@@ -165,7 +181,15 @@ func clear_scene(viewer) -> void:
 		material.set_shader_parameter("room_atlas",null)
 		material.set_shader_parameter("use_room_atlas",false)
 	water_enabled = false
-	lamp_positions.clear()
+	lamp_positions = {}
+	prior_table = null
+	cached_inputs = PackedFloat32Array()
+	paint_cache = PackedVector4Array()
+	emitter_index.clear()
+	anchor_key.clear()
+	anchor_owners.clear()
+	anchor_slots.clear()
+	nearby_anchors.clear()
 	session += 1
 	stamp += 1
 	pending = []
@@ -193,8 +217,6 @@ func retire_world() -> void:
 	previous_size = Vector2i.ZERO
 	last_stamp = -1
 	rd.texture_clear(environment,Color(0,0,0,0),0,1,0,1)
-	if accel.pool.is_empty() and accel.queue.is_empty():
-		return
 	accel.dispose()
 	accel = Acceleration.new()
 	accel.initialize(rd)
@@ -210,17 +232,23 @@ func invalidate(box: AABB) -> void:
 
 func summary() -> String:
 	mutex.lock()
-	var text := status
-	if ready and not viewing:
-		text = "硬件查询 · 等待场景光场"
-	elif ready and active>0:
-		text = "硬件查询 · %d 实例%s" % [active," · 显存受限" if limited else (" · 构建中" if partial else "")]
-		if measured.size()>=8:
-			text += "\n间接 %d  可见性 %d\n反射 %d  接触 %d\n命中 %d  贡献采样 %d" % [
-				measured[0],measured[1],measured[2]+measured[4],measured[3],measured[5],measured[6]]
-			text += "\n静态阴影补算 %d" % measured[7]
-		else:
-			text += "\n等待 GPU 返回查询计数"
+	var text := "不可用 · "+status
+	var fresh := measured.size()>=8 and Time.get_ticks_msec()-last_readback<1500
+	var queries := 0
+	if fresh:
+		for i in 5:
+			queries += measured[i]
+	if ready:
+		text = "构建中 · 等待场景光场"
+		if viewing:
+			var state := "资源受限" if limited else ("构建中" if active<=0 or queries<=0 else ("局部覆盖" if partial else "运行中"))
+			text = "硬件查询 · %s · %d 实例"%[state,active]
+			if fresh:
+				text += "\n间接 %d  可见性 %d\n反射 %d  接触 %d\n命中 %d  贡献采样 %d" % [
+					measured[0],measured[1],measured[2]+measured[4],measured[3],measured[5],measured[6]]
+				text += "\n静态阴影补算 %d" % measured[7]
+			else:
+				text += "\n等待 GPU 返回本轮查询计数"
 	mutex.unlock()
 	return text
 
@@ -234,6 +262,90 @@ func write4(data: PackedFloat32Array, index: int, p: Vector3, w: float) -> void:
 
 # Capture only stable, small scene facts. Geometry arrays are published
 # once and never mutated while the render thread is using the snapshot.
+func anchor_slot(identity: Array) -> int:
+	if anchor_slots.has(identity):
+		return anchor_slots[identity]
+	var slot := hash(identity)&16383
+	var first := slot
+	while anchor_owners.has(slot):
+		slot = (slot+1)&16383
+		if slot==first:
+			# Only recycle keys outside the active working set.
+			while anchor_owners[slot] in nearby_anchors:
+				slot = (slot+1)&16383
+			anchor_slots.erase(anchor_owners[slot])
+			break
+	anchor_owners[slot] = identity
+	anchor_slots[identity] = slot
+	return slot
+
+
+func warm_probes(viewer, focus: Vector3, data: PackedFloat32Array, table) -> void:
+	var probes = viewer.probes
+	var key := [Vector3i(focus.floor()),probes.accent_serial,viewer.terrain.rooms.generation,table.anchors,table.shadow_ids]
+	if anchor_key!=key:
+		anchor_key = key
+		var priority := []
+		for item in probes.accent:
+			var p: Vector3 = item[0]
+			if not probes.accepts_lamp(p) or p.distance_squared_to(focus)>144.:
+				continue
+			priority.append([p.distance_squared_to(focus)+item[2]*10.,p,item[1],0])
+		for p: Vector3 in viewer.terrain.rooms.exits:
+			priority.append([p.distance_squared_to(focus)+2.,p,0,0])
+		for p: Vector3 in table.anchors:
+			priority.append([p.distance_squared_to(focus)*.65,p,4,table.sources[p].id])
+		priority.sort_custom(func(a,b):return a[1]<b[1] if a[0]==b[0] else a[0]<b[0])
+		nearby_anchors = []
+		for row in priority:
+			var identity := [row[1],row[2],row[3]]
+			if not nearby_anchors.has(identity):
+				nearby_anchors.append(identity)
+			if nearby_anchors.size()>=32:
+				break
+	for i in nearby_anchors.size():
+		var identity: Array = nearby_anchors[i]
+		write4(data,52+i,identity[0],anchor_slot(identity)+1)
+	write4(data,3,focus,nearby_anchors.size())
+
+
+func lighting_inputs(viewer, table) -> PackedFloat32Array:
+	var paint: PackedVector4Array = viewer.terrain.trees.palette
+	if is_same(prior_table,table) and paint_cache==paint and material_revision==viewer.brushes.assets.revision:
+		return cached_inputs.duplicate()
+	var data := PackedFloat32Array()
+	data.resize(LIGHT_WORDS)
+	paint_cache = paint
+	material_revision = viewer.brushes.assets.revision
+	for i in paint.size():
+		var pigment := paint[i]
+		write4(data,(TREE_WORD>>2)+i,Vector3(pigment.x,pigment.y,pigment.z),pigment.w)
+	var layers: PackedVector4Array = viewer.brushes.assets.surfaces
+	for i in mini(32,layers.size()):
+		var layer := layers[i]
+		write4(data,(Shadows.WORDS>>2)+i,Vector3(layer.x,layer.y,layer.z),layer.w)
+	# Only a changed physical emitter invalidates indirect illumination.
+	# Reordering or moving a shadow slot leaves its history intact.
+	var mean: PackedFloat32Array = table.physical
+	for i in table.points.size():
+		var p: Vector3 = table.points[i]
+		if lamp_positions.get(p)!=table.sources[p]:
+			invalidate(AABB(p,Vector3.ZERO).grow(table.sources[p].radius))
+		var identity: Vector4i = table.ids[i]
+		data[ROOM_WORD+8+i] = emitter_index.get_or_add(identity,emitter_index.size()+2)
+		write4(data,(CONTACT_WORD>>2)+i,p,mean[i*8+3])
+		if i<table.shadow_ids.size():
+			for k in 8:
+				data[16+i*8+k] = mean[i*8+k]
+	for p: Vector3 in lamp_positions:
+		if not table.sources.has(p):
+			invalidate(AABB(p,Vector3.ZERO).grow(lamp_positions[p].radius))
+	lamp_positions = table.sources
+	prior_table = table
+	cached_inputs = data
+	return cached_inputs.duplicate()
+
+
 func submit(viewer) -> void:
 	mutex.lock()
 	var enabled_now := ready
@@ -266,7 +378,6 @@ func submit(viewer) -> void:
 	focus.y = viewer.lighting_level()+.45
 	var section := Vector3i(viewer.terrain.lower,viewer.terrain.upper,int(viewer.immersion))
 	if domain!=section:
-		stamp += 1
 		domain = section
 	var next := source.collect(viewer,focus)
 	var motion := source.actors(viewer.entities,focus,viewer.frame_budget.pressure)
@@ -275,58 +386,27 @@ func submit(viewer) -> void:
 	if not enabled_now:
 		pending.clear()
 		return
-	var data := PackedFloat32Array()
-	data.resize(LIGHT_WORDS)
-	var tree_paint: PackedVector4Array = viewer.terrain.trees.palette
-	for i in tree_paint.size():
-		var paint := tree_paint[i]
-		write4(data,TREE_WORD/4+i,Vector3(paint.x,paint.y,paint.z),paint.w)
-	var light_count := mini(Shadows.LAMPS,viewer.pool.size())
-	write4(data,0,Vector3(probes.origin),light_count)
+	var table = viewer.lamp_table
+	var data := lighting_inputs(viewer,table)
+	write4(data,0,Vector3(probes.origin),table.shadow_ids.size())
 	var sun: DirectionalLight3D = viewer.sun
 	var color := sun.light_color.srgb_to_linear()
 	write4(data,1,sun.global_basis.z,sun.light_energy if sun.visible else 0.0)
 	write4(data,2,Vector3(color.r,color.g,color.b),viewer.flame_time)
-	var anchors: Array = viewer.terrain.rooms.exits.duplicate()
-	var lights := {}
-	var index := 0
-	for p: Vector3 in viewer.pool:
-		var lamp: Dictionary = viewer.pool[p]
-		# A change in the twelve shadow slots is not a lamp switching off.
-		lights[p] = [lamp.light_color,lamp.power,lamp.radius]
-		if lamp_positions.get(p)!=lights[p]:
-			invalidate(AABB(p-Vector3.ONE*.5,Vector3.ONE))
-		if index>=light_count:
-			continue
-		color = lamp.light_color.srgb_to_linear()
-		write4(data,4+2*index,p,lamp.radius)
-		write4(data,5+2*index,Vector3(color.r,color.g,color.b),lamp.power)
-		anchors.append(p)
-		index += 1
-	for p: Vector3 in lamp_positions:
-		if not lights.has(p):
-			invalidate(AABB(p-Vector3.ONE*.5,Vector3.ONE))
-	lamp_positions = lights
-	var used := {}
-	for p: Vector3 in anchors:
-		var slot := hash(Vector3i((p*4).floor()))&16383
-		if not used.has(slot):
-			write4(data,52+used.size(),p,slot+1)
-			used[slot] = true
-		if used.size()==32:
-			break
-	write4(data,3,focus,used.size())
+	write4(data,(LIGHT_WORDS>>2)-1,Vector3(viewer.heat.x,viewer.heat.y,viewer.heat.z),viewer.heat.w)
+	warm_probes(viewer,focus,data,table)
 	var room: Vector3 = viewer.lighting.reflection_anchor
 	if not room.is_finite() or not probes.accepts_lamp(room):
 		room = Vector3(focus.floor())+Vector3(.5,.45,.5)
 	write4(data,84,room,1. if viewer.lighting.reflection_room else 0.)
+	var extent: PackedVector3Array = probes.capture_faces(room)
+	write4(data,(ROOM_WORD>>2),extent[0]-room,0.)
+	write4(data,(ROOM_WORD>>2)+1,extent[1]-room,0.)
 	write4(data,89,Vector3(maxf(15.,float(viewer.size)*1.7),float("--no-ssr" not in OS.get_cmdline_user_args()),0.),0.)
 	write4(data,92,Vector3(viewer.air.exchange.origin),1. if viewer.air.visible else 0.)
-	var layers: PackedVector4Array = viewer.brushes.assets.surfaces
-	for i in mini(32,layers.size()):
-		var layer := layers[i]
-		write4(data,Shadows.WORDS/4+i,Vector3(layer.x,layer.y,layer.z),layer.w)
-	var packet := {"light":data,"pigment":viewer.brushes.shader.get_shader_parameter("pigment_map"),"finish":viewer.brushes.shader.get_shader_parameter("finish_map"),"palette":viewer.terrain.materials.texture,"room":room,"stamp":stamp,"session":session,"textures":[probes.texture,probes.links,probes.surfaces],
+	var packet := {"lamp_ids":table.shadow_ids,"light":data,"pigment":viewer.brushes.shader.get_shader_parameter("pigment_map"),"finish":viewer.brushes.shader.get_shader_parameter("finish_map"),"palette":viewer.terrain.materials.texture,"room":room,"stamp":stamp,"session":session,"textures":[probes.texture,probes.links,probes.surfaces],
+		"tail_pigment":viewer.brushes.shader.get_shader_parameter("tail_pigment_map"),
+		"tail_finish":viewer.brushes.shader.get_shader_parameter("tail_finish_map"),
 		"large_pigment":viewer.brushes.shader.get_shader_parameter("large_pigment_map"),
 		"large_finish":viewer.brushes.shader.get_shader_parameter("large_finish_map"),
 		"metal_mask":viewer.brushes.shader.get_shader_parameter("metal_mask"),
@@ -366,7 +446,7 @@ func mark_regions(data: PackedFloat32Array, regions: Array[AABB], origin: Vector
 			continue
 		for y in range(lo.y,hi.y+1):
 			for z in range(lo.z,hi.z+1):
-				for chunk in range(lo.x/16,hi.x/16+1):
+				for chunk in range(lo.x>>4,(hi.x>>4)+1):
 					var word := EDIT_WORD+(y*64+z)*4+chunk
 					var a := maxi(0,lo.x-chunk*16)
 					var b := mini(15,hi.x-chunk*16)
@@ -421,18 +501,35 @@ func schedule_probes(data: PackedFloat32Array, origin: Vector3i, reset: bool, ed
 		write4(data,90,Vector3(next),data[90*4+3])
 
 
-func choose_room(center: Vector3, changed: bool, regions: Array[AABB]) -> void:
-	if changed:
+func affected_faces(point: Vector3, box: AABB) -> int:
+	var delta := box.get_center()-point
+	var half := box.size*.5+Vector3.ONE*.08
+	var distance := (delta.abs()-half).max(Vector3.ZERO)
+	if distance.length_squared()>144.:
+		return 0
+	var mask := 0
+	for i in 3:
+		var edge := maxf(distance[(i+1)%3],distance[(i+2)%3])
+		if half[i]+delta[i]>=edge:
+			mask |= 1<<(2*i)
+		if half[i]-delta[i]>=edge:
+			mask |= 2<<(2*i)
+	return mask
+
+
+func choose_room(center: Vector3, reset: bool, regions: Array[AABB]) -> void:
+	if reset:
 		rooms.clear()
 		capture_key = Vector3.INF
 		staging = 0
 		face = -1
-	for region: AABB in regions:
-		for key: Vector3 in rooms.keys():
-			if region.has_point(key):
-				rooms.erase(key)
-		if region.has_point(capture_key):
-			face = -1
+	for region in regions:
+		for key: Vector3 in rooms:
+			rooms[key].dirty |= affected_faces(key,region)
+		if capture_key.is_finite() and face>=0:
+			var new_mask := affected_faces(capture_key,region)
+			outstanding |= new_mask
+			capture_mask |= new_mask
 	var prior: Dictionary = rooms.get(center,{})
 	room_slot = prior.get("slot",-1)
 	if not prior.is_empty():
@@ -440,17 +537,28 @@ func choose_room(center: Vector3, changed: bool, regions: Array[AABB]) -> void:
 	if center!=capture_key:
 		capture_key = center
 		face = -1
-	if face<0 and (prior.is_empty() or tick-prior.baked>=120):
-		face = 0
+		outstanding = 0
+		capture_mask = 0
+	if not outstanding:
+		outstanding = prior.get("dirty",63)
+		if not outstanding and tick-prior.baked>=120:
+			outstanding = 63
+		capture_mask = outstanding
+	face = -1
+	for i in 6:
+		if outstanding&(1<<i):
+			face = i
+			break
 
 
 func finish_face() -> void:
 	if face<0:
 		return
-	face += 1
-	if face<6:
+	outstanding &= ~(1<<face)
+	if outstanding:
 		return
 	face = -1
+	capture_mask = 0
 	var next := 0
 	if rooms.has(capture_key):
 		next = rooms[capture_key].slot
@@ -469,7 +577,7 @@ func finish_face() -> void:
 			used[entry.slot] = true
 		while used.has(next):
 			next += 1
-	rooms[capture_key] = {"slot":staging,"baked":tick,"used":tick}
+	rooms[capture_key] = {"slot":staging,"baked":tick,"used":tick,"dirty":0}
 	staging = next
 
 
@@ -477,6 +585,7 @@ func read_stats(bytes: PackedByteArray, serial: int, generation: int, request: i
 	mutex.lock()
 	if not mailbox.is_empty() and mailbox.session==serial and mailbox.stamp==generation:
 		measured = bytes.to_int32_array()
+		last_readback = Time.get_ticks_msec()
 		statistics_id = request
 	waiting = false
 	mutex.unlock()
@@ -493,12 +602,17 @@ func bindings(buffers: RenderSceneBuffersRD, packet: Dictionary) -> RID:
 	resources.append(shadows)
 	resources.append(RenderingServer.texture_get_rd_texture(packet.palette.get_rid()))
 	resources.append_array([optics.maps.diffuse,optics.maps.clear_hdr,optics.maps.hierarchy,optics.maps.beam,optics.maps.local_light,
-		RenderingServer.texture_get_rd_texture(packet.pigment.get_rid(),true),RenderingServer.texture_get_rd_texture(packet.finish.get_rid()),
-		work,dispatches,optics.maps.clouds,optics.depth_pages.targets.front.color,optics.maps.interface_gloss,
+		RenderingServer.texture_get_rd_texture(packet.pigment.get_rid()),RenderingServer.texture_get_rd_texture(packet.finish.get_rid()),
+		work,dispatches,optics.maps.clouds,optics.layer("front"),optics.layer("interface_gloss"),
 		RenderingServer.texture_get_rd_texture(optics.frame.textures[4].get_rid()),optics.maps.bricks,
-		RenderingServer.texture_get_rd_texture(packet.large_pigment.get_rid(),true),RenderingServer.texture_get_rd_texture(packet.large_finish.get_rid()),
-		RenderingServer.texture_get_rd_texture(packet.metal_mask.get_rid()),RenderingServer.texture_get_rd_texture(packet.ice_glow.get_rid(),true),
-		RenderingServer.texture_get_rd_texture(packet.mineral_glow.get_rid(),true)])
+		RenderingServer.texture_get_rd_texture(packet.large_pigment.get_rid()),RenderingServer.texture_get_rd_texture(packet.large_finish.get_rid()),
+		RenderingServer.texture_get_rd_texture(packet.metal_mask.get_rid()),RenderingServer.texture_get_rd_texture(packet.ice_glow.get_rid()),
+		RenderingServer.texture_get_rd_texture(packet.mineral_glow.get_rid()),optics.distances.table,optics.distances.storage,RenderingServer.texture_get_rd_texture(optics.frame.aperture.get_rid()),optics.maps.signals,optics.maps.screen_blocks,
+		optics.depth_pages.targets.sun.color,optics.depth_pages.targets.lamps.color,
+		optics.depth_pages.targets.moving_sun.color,optics.depth_pages.targets.moving_lamps.color,optics.sky_buffer,
+		RenderingServer.texture_get_rd_texture(optics.frame.residual.get_rid()),
+		RenderingServer.texture_get_rd_texture(packet.tail_pigment.get_rid()),RenderingServer.texture_get_rd_texture(packet.tail_finish.get_rid()),
+		RenderingServer.texture_get_rd_texture(optics.frame.blade.get_rid())])
 	var uniforms: Array[RDUniform] = []
 	for index in resources.size():
 		if not resources[index].is_valid():
@@ -507,11 +621,11 @@ func bindings(buffers: RenderSceneBuffersRD, packet: Dictionary) -> RID:
 		descriptor.binding = index
 		if index==0:
 			descriptor.uniform_type = RenderingDevice.UNIFORM_TYPE_ACCELERATION_STRUCTURE
-		elif index in [2,12,17,20,21,28]:
+		elif index in [2,12,17,20,21,28,39,40]:
 			descriptor.uniform_type = RenderingDevice.UNIFORM_TYPE_IMAGE
-		elif (index>=3 and index<=7) or index==13 or index in [14,16,18,19,22,23,26,27,29,30,31,32,33,34,35]:
+		elif (index>=3 and index<=7) or index==13 or index in [14,16,18,19,22,23,26,27,29,30,31,32,33,34,35,38,41,42,43,44,46,47,48,49]:
 			descriptor.uniform_type = RenderingDevice.UNIFORM_TYPE_SAMPLER_WITH_TEXTURE
-			descriptor.add_id(linear_sampler if index in [22,23,31,32,33,34,35] else sampler)
+			descriptor.add_id(optics.filtered if index in [38,49] else (linear_sampler if index in [22,23,31,32,33,34,35,47,48] else sampler))
 		else:
 			descriptor.uniform_type = RenderingDevice.UNIFORM_TYPE_STORAGE_BUFFER
 		descriptor.add_id(resources[index])
@@ -538,7 +652,7 @@ func _render_callback(kind: int, render: RenderData) -> void:
 	tick += 1
 	rd.capture_timestamp("fort/accel/start")
 	accel.advance(packet.pressure,packet.busy,packet.budget)
-	rd.capture_timestamp("fort/accel/end")
+	rd.capture_timestamp("fort/accel/%d/%d/%d/end"%[accel.triangles,accel.submitted_instances,accel.built])
 	if accel.failed:
 		failed = true
 		report(true,false,"场景加速结构不可用")
@@ -551,18 +665,18 @@ func _render_callback(kind: int, render: RenderData) -> void:
 	limited = accel.limited
 	var readback := not waiting and tick%15==1
 	mutex.unlock()
-	if accel.active==0:
+	if accel.active==0 or accel.rebuild:
 		optics.ray_complete = not partial and not accel.rebuild
 		last_stamp = -1
 		return
 	var scene := render.get_render_scene_data()
 	var eye := scene.get_cam_transform()
 	var size := buffers.get_internal_size()
-	var changed: bool = packet.stamp!=last_stamp or packet.session!=last_session
-	var reuse: bool = optics.may_cull and previous_clip==optics.last and not changed and previous_size==size and previous.basis.z.dot(eye.basis.z)>.92 and previous.origin.distance_to(eye.origin)<1.
+	var scene_changed: bool = packet.stamp!=last_stamp or packet.session!=last_session
+	var reuse: bool = optics.reproject and previous_clip==optics.last and not scene_changed and previous_size!=Vector2i.ZERO and previous.basis.z.dot(eye.basis.z)>.92 and previous.origin.distance_to(eye.origin)<1.
 	var lights: PackedFloat32Array = packet.light.duplicate()
-	write4(lights,85,previous.origin,0.)
-	write4(lights,86,previous.basis.x,0.)
+	write4(lights,85,previous.origin,previous_exposure)
+	write4(lights,86,previous.basis.x,optics.frame.exposure)
 	write4(lights,87,previous.basis.y,0.)
 	write4(lights,88,previous.basis.z,0.)
 	# A recut mesh or a caster entering the ray radius changes the TLAS,
@@ -580,7 +694,7 @@ func _render_callback(kind: int, render: RenderData) -> void:
 	var update_probes := not regions.is_empty() or not refreshed.is_empty()
 	lights[90*4+3] = float(update_probes or not moving_changes.is_empty())
 	if packet.indirect:
-		schedule_probes(lights,grid_origin,changed,update_probes)
+		schedule_probes(lights,grid_origin,scene_changed,update_probes)
 	lights[91*4] = optics.frame.ceiling
 	lights[91*4+1] = optics.frame.params[17] if optics.frame.clouds else 0.
 	lights[91*4+2] = optics.frame.params[19]
@@ -588,7 +702,7 @@ func _render_callback(kind: int, render: RenderData) -> void:
 	var matrices := PackedFloat32Array()
 	optics.write_matrix(matrices,optics.current_inverse_clip)
 	optics.write_matrix(matrices,optics.current_clip)
-	optics.write_matrix(matrices,previous_clip)
+	optics.write_matrix(matrices,previous_clip*Projection(Transform3D(Basis.IDENTITY,eye.origin-previous.origin)))
 	for i in matrices.size():
 		lights[MATRIX_WORD+i] = matrices[i]
 	lights[88*4+3] = float(packet.ortho)
@@ -596,7 +710,15 @@ func _render_callback(kind: int, render: RenderData) -> void:
 	# Mark only cells whose replacement TLAS has not reached the GPU.
 	# They cannot contribute stale reflections or regenerate shadow pages.
 	accel.defer_changes(regions+refreshed,moving_changes)
-	accel.shadows.prepare(lights,changed)
+	accel.shadows.prepare(lights,scene_changed,packet.lamp_ids)
+	choose_room(packet.room,scene_changed,regions)
+	lights[ROOM_WORD+3] = rooms.get(packet.room,{}).get("dirty",63)
+	lights[ROOM_WORD+7] = capture_mask
+	var pages = optics.depth_pages
+	write4(lights,(RASTER_WORD>>2),pages.origin,pages.span if packet.shadows and not pages.fixed.dirty else 0.)
+	write4(lights,(RASTER_WORD>>2)+1,pages.prior_sun,float(pages.max_lights) if not pages.moving.dirty else -1.)
+	for i in pages.slots.size():
+		lights[RASTER_WORD+8+i] = pages.slots[i]
 	var bytes := lights.to_byte_array()
 	rd.buffer_update(light_data,0,bytes.size(),bytes)
 	rd.buffer_clear(stats,0,64)
@@ -611,25 +733,24 @@ func _render_callback(kind: int, render: RenderData) -> void:
 			accel.shadows.mark(bounds)
 		previous_size = Vector2i.ZERO
 		return
-	choose_room(packet.room,changed,regions)
 	var short_frame: bool = packet.busy or packet.pressure
-	var capture: bool = packet.reflect and face>=0 and (not short_frame or tick%3==0)
+	var capture: bool = packet.reflect and not packet.ortho and face>=0 and (not short_frame or tick%3==0)
 	if capture and accel.shadows.intersects_missing(packet.room,8.):
 		capture = false
 	var grid := Vector2i(256,176)
 	var constants := PackedFloat32Array([eye.origin.x,eye.origin.y,eye.origin.z,frame,
 		eye.basis.x.x,eye.basis.x.y,eye.basis.x.z,packet.near,eye.basis.y.x,eye.basis.y.y,eye.basis.y.z,packet.far,
-		eye.basis.z.x,eye.basis.z.y,eye.basis.z.z,0.]).to_byte_array()
+		eye.basis.z.x,eye.basis.z.y,eye.basis.z.z,8. if packet.pressure else 12.]).to_byte_array()
 	constants.append_array(PackedInt32Array([near_cursor,coarse_cursor,PROBE_RAYS,contact_cursor]).to_byte_array())
-	var limits := [12288,8192,20480,12288]
-	if packet.smooth:
-		limits = [8192,6144,32768,6144]
+	var limits := [9216,4096,12288,8192]
 	if packet.ortho:
 		limits = [4096,2048,0,0]
-	var weights: Vector3 = packet.weights*(.76 if short_frame else 1.)
+	var weights: Vector3 = packet.weights.min(Vector3.ONE)*(.76 if short_frame else 1.)
+	if capture:
+		limits[2] -= 4096
 	# Change the number of probe pairs visited, never the integration
 	# pattern of a stationary probe when frame time crosses the budget.
-	var pairs := int(limits[0]*weights.x)/(2*PROBE_RAYS) if packet.indirect else 0
+	var pairs := floori(limits[0]*weights.x/(2.*PROBE_RAYS)) if packet.indirect else 0
 	var quota := PackedInt32Array([grid.x,grid.y,0,packet.stamp,staging,face if capture else -1,room_slot,int(reuse),
 		pairs*2*PROBE_RAYS,
 		int(limits[1]*weights.y) if packet.indirect and packet.shadows else 0,
@@ -639,11 +760,13 @@ func _render_callback(kind: int, render: RenderData) -> void:
 	var list := -1
 	var group := ""
 	var phases := {-3:"paths",0:"probe",2:"secondary",3:"cache",6:"gloss",8:"resolve"}
-	var last_stage := 9 if capture and face==5 else 8
-	for stage in range(-3,last_stage+1):
+	var last_stage := 9 if capture and outstanding==(1<<face) else 8
+	var stages := range(-3,last_stage+1)
+	stages.insert(4,10)
+	for stage in stages:
 		if stage==-2 and (not packet.shadows or not accel.shadows.ready):
 			continue
-		if stage==-1 and (not update_probes or changed):
+		if stage==-1 and (not update_probes or scene_changed):
 			continue
 		if stage==7 and quota[10]==0:
 			continue
@@ -662,18 +785,19 @@ func _render_callback(kind: int, render: RenderData) -> void:
 			-3: rd.compute_list_dispatch(list,4,24,1)
 			-2: rd.compute_list_dispatch(list,16 if short_frame or packet.ortho else 32,1,1)
 			-1: rd.compute_list_dispatch(list,32,32,1)
-			0,3: rd.compute_list_dispatch(list,2,2,1)
+			0: rd.compute_list_dispatch(list,1,1,1)
+			3,10: rd.compute_list_dispatch_indirect(list,dispatches,32)
 			1,5: rd.compute_list_dispatch(list,1,1,1)
 			2,6: rd.compute_list_dispatch_indirect(list,dispatches,0 if stage==2 else 16)
-			4,7: rd.compute_list_dispatch(list,grid.x/8,grid.y/8,1)
-			8: rd.compute_list_dispatch(list,(size.x+7)/8,(size.y+7)/8,1)
+			4,7: rd.compute_list_dispatch(list,grid.x>>3,grid.y>>3,1)
+			8: rd.compute_list_dispatch(list,(size.x+7)>>3,(size.y+7)>>3,1)
 			9: rd.compute_list_dispatch(list,4,4,6)
-		if stage<last_stage and not phases.has(stage+1):
+		if stage==10 or (stage<last_stage and not phases.has(stage+1)):
 			rd.compute_list_add_barrier(list)
 	rd.compute_list_end()
 	rd.capture_timestamp("fort/"+group+"/end")
 	rd.capture_timestamp("fort/rays/end")
-	contact_cursor = (contact_cursor+quota[11])%MAX_SAMPLES
+	contact_cursor = (contact_cursor+quota[11])%0x40000000
 	# One near job and one interleaved coarse/anchor job per pair. The
 	# coarse schedule repeats after 9 groups of 128 (64 of 144 mid probes).
 	coarse_cursor = (coarse_cursor+pairs)%(9*128)
@@ -710,4 +834,5 @@ func _render_callback(kind: int, render: RenderData) -> void:
 	last_stamp = packet.stamp
 	last_session = packet.session
 	previous = eye
+	previous_exposure = optics.frame.exposure
 	previous_size = size

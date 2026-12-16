@@ -27,6 +27,7 @@ vec4 capture_lobe(int slot,vec3 p,int width) {
 		int face = 2*next_axis+int(ray[next_axis]<0.);
 		ivec2 coord = ivec2(capture_uv(ray,next_axis)*float(width));
 		ivec2 origin = ivec2(64*face,96*slot+(width==32?64:0));
+		if ((int(texelFetch(room_atlas,ivec2(1,864),0).w)&(1<<face))!=0) { continue; }
 		vec4 tap = texelFetch(room_atlas,origin+clamp(coord,ivec2(0),ivec2(width-1)),0);
 		sum += vec4(tap.rgb,1.)*(tap.a*w.x*w.y);
 	}
@@ -36,9 +37,10 @@ vec4 capture_lobe(int slot,vec3 p,int width) {
 vec4 room_capture(vec3 point, vec3 dir, float rough) {
 	vec4 source = texelFetch(room_atlas,ivec2(0,864),0);
 	int slot = int(source.w)-1;
-	vec3 extent = texelFetch(room_atlas,ivec2(1,864),0).xyz;
+	vec3 lower = texelFetch(room_atlas,ivec2(1,864),0).xyz;
+	vec3 upper = texelFetch(room_atlas,ivec2(2,864),0).xyz;
 	vec3 delta = point-source.xyz;
-	if (slot<0 || any(greaterThanEqual(abs(delta),extent))) { return vec4(0.0); }
+	if (slot<0 || any(lessThan(delta,lower)) || any(greaterThan(delta,upper))) { return vec4(0.0); }
 	// Do not project the capture across a partition or a closed hatch.
 	vec3 start = source.xyz-probe_origin;
 	ivec3 cell = ivec3(floor(start));
@@ -63,7 +65,7 @@ vec4 room_capture(vec3 point, vec3 dir, float rough) {
 		bits = other;
 	}
 	if (any(notEqual(cell,target))) { return vec4(0.); }
-	vec3 rays = (extent-delta*sign(dir))/max(abs(dir),vec3(.00001));
+	vec3 rays = abs(mix(lower,upper,greaterThanEqual(dir,vec3(0.)))-delta)/max(abs(dir),vec3(.00001));
 	vec3 p = delta+dir*min(rays.x,min(rays.y,rays.z));
 	vec4 color = mix(capture_lobe(slot,p,64),capture_lobe(slot,p,32),smoothstep(.1,.45,rough));
 	return vec4(color.rgb/max(.0001,color.a),color.a);

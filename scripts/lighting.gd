@@ -1,5 +1,6 @@
 extends RefCounted
 
+var pipeline_status: Callable
 const FOV := 48.0
 const WEATHER := {"clear":Vector3.ZERO,"overcast":Vector3(.12,0,.6),"rain":Vector3(1,0,.9),"snow":Vector3(.1,1,.55)}
 var high := false
@@ -91,16 +92,16 @@ func configure(v:Viewport, c:Camera3D, light:DirectionalLight3D, environment:Env
 	puddles=climate.x*climate.x
 	time = clampf(float(option("hour","13")),0,24)
 	camera.fov = FOV
-	var target_height := 1080.0 if fortress else float(v.get_visible_rect().size.y)
-	var scale := clampf(target_height/maxf(1.0,v.get_visible_rect().size.y),.5,1.0)
+	var scale := .75 if fortress else 1.
 	viewport.scaling_3d_scale = clampf(float(option("scale",str(scale))),.5,1.0)
 	if high:
+		viewport.scaling_3d_mode = Viewport.SCALING_3D_MODE_FSR if fortress else Viewport.SCALING_3D_MODE_BILINEAR
 		viewport.msaa_3d = Viewport.MSAA_DISABLED
 		viewport.use_taa = true
 		if RenderingServer.get_rendering_device():
 			var effects: Array[CompositorEffect] = []
 			if fortress:
-				optics = preload("res://scripts/optics.gd").new()
+				optics = preload("res://scripts/optics.gd").new(pipeline_status)
 				effects.append(optics)
 				rays = preload("res://scripts/ray_lighting.gd").new()
 				rays.optics = optics
@@ -141,6 +142,7 @@ func configure(v:Viewport, c:Camera3D, light:DirectionalLight3D, environment:Env
 	env.glow_enabled = high
 	env.glow_intensity = .28
 	env.glow_hdr_threshold = 1.35
+	env.glow_bloom = 0.
 	env.fog_enabled = world and "--no-fog" not in args
 	env.fog_density = .0006 + climate.z*.001
 	env.fog_height_density = .007
@@ -155,7 +157,7 @@ func configure(v:Viewport, c:Camera3D, light:DirectionalLight3D, environment:Env
 	sky.prepare(sun.transform.basis.z,daylight,climate.z)
 	env.sky.sky_material = sky
 	sun.light_color = Color("#ffb975").lerp(Color("#fff1d8"),daylight)
-	sun.light_energy = 1.34 * daylight * (1. if fortress else 1.0-.59*climate.z)
+	sun.light_energy = preload("res://scripts/lamp_table.gd").SUN_ENERGY * daylight * (1. if fortress else 1.0-.59*climate.z)
 	sun.shadow_enabled = shadows
 	sun.shadow_bias = .035
 	# Keep the GL shadow filter off the sunlit face of the fortress walls.
@@ -326,7 +328,8 @@ func invalidate() -> void:
 	if optics:
 		optics.invalidate()
 	reset = 2
-	viewport.use_taa = false
+	if not fortress:
+		viewport.use_taa = false
 	env.volumetric_fog_temporal_reprojection_enabled = false
 	env.ssr_enabled = false
 
@@ -401,7 +404,7 @@ func advance_weather(dt:float) -> void:
 		clouds.visible=climate.z>.001 and env.background_mode==Environment.BG_SKY
 		clouds.material_override.set_shader_parameter("cover",climate.z)
 	var daylight:=clampf(sin((time-6.)*PI/12.),0,1)
-	sun.light_energy=1.34*daylight*(1. if fortress else 1.-.59*climate.z)
+	sun.light_energy=preload("res://scripts/lamp_table.gd").SUN_ENERGY*daylight*(1. if fortress else 1.-.59*climate.z)
 	sky.prepare(sun.transform.basis.z,daylight,climate.z)
 	for id in bound.keys():
 		var mat=bound[id].get_ref()
@@ -432,7 +435,7 @@ func tick(span:float) -> void:
 	if field and env.background_mode==Environment.BG_SKY:
 		var sources:Array=nearby_lighting.local_lights if nearby_lighting else local_lights
 		field.refresh(eye.origin,sun.transform.basis.z,sun.light_energy,env.ambient_light_energy,
-			env.tonemap_exposure,climate,sources,ray_budget/4)
+			env.tonemap_exposure,climate,sources,ray_budget>>2)
 	if clouds:
 		var height:=eye.origin.y+36. if fortress else cloud_level
 		clouds.position=Vector3(eye.origin.x,height,eye.origin.z)
@@ -455,6 +458,10 @@ func tick(span:float) -> void:
 		distance = maxf(12,ceilf(span*.15)*8)
 	# Fortress cascades snap once per distance band.
 	var current:=sun.directional_shadow_max_distance
+	if fortress and current!=distance:
+		sun.directional_shadow_split_1 = clampf(2./distance,.025,.12)
+		sun.directional_shadow_split_2 = clampf(9./distance,.14,.33)
+		sun.directional_shadow_split_3 = clampf(26./distance,.4,.67)
 	sun.directional_shadow_max_distance=distance if fortress else maxf(span,move_toward(current,distance,maxf(1.,current*.03)))
 
 

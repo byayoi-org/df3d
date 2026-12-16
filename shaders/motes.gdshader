@@ -7,6 +7,10 @@ uniform sampler2D scene_depth : hint_depth_texture, repeat_disable, filter_neare
 uniform float simulation;
 uniform sampler2D air : filter_nearest, repeat_disable;
 uniform vec3 air_origin;
+uniform sampler2D sun_paths : filter_nearest,repeat_disable;
+uniform vec3 sun_origin;
+varying vec3 solar;
+varying float humidity;
 uniform float pixel_height = 1080.0;
 varying float energy;
 varying float phase;
@@ -19,14 +23,22 @@ void vertex() {
 	float heat = INSTANCE_CUSTOM.w<0. ? 0. : fract(INSTANCE_CUSTOM.w)*2.5;
 	anchor.y += heat*.008*sin(t*2.8+phase);
 	anchor += vec3(.021*sin(t+phase),.027*cos(t*.73+phase),.016*sin(t*.8-phase));
+	humidity = 0.;
+	solar = vec3(0.);
 	ivec3 q = ivec3(floor(anchor-air_origin));
 	if (INSTANCE_CUSTOM.w>=0. && all(greaterThanEqual(q,ivec3(0))) && all(lessThan(q,ivec3(32,7,32)))) {
 		vec3 breeze = texelFetch(air,ivec2(q.x,q.z+32*q.y+224),0).xyz;
-		anchor += breeze*.12*sin(phase+t*.6);
+		humidity = smoothstep(.0021,.0108,texelFetch(air,ivec2(q.x,q.z+32*q.y),0).g);
+		anchor += breeze*(.12-.05*humidity)*sin(phase+t*.6);
+	}
+	ivec3 sun_cell = ivec3(floor(anchor-sun_origin))+ivec3(0,2,0);
+	if (fort_optics && all(greaterThanEqual(sun_cell,ivec3(0))) && all(lessThan(sun_cell,ivec3(64,7,64)))) {
+		vec4 path = texelFetch(sun_paths,ivec2(sun_cell.x,sun_cell.z+64*sun_cell.y),0);
+		solar = path.rgb*exp(-abs(path.a));
 	}
 	vec3 center = (VIEW_MATRIX * vec4(anchor,1.0)).xyz;
 	float depth = max(.001,-center.z);
-	float pixels = .0011 * PROJECTION_MATRIX[1][1] * pixel_height / depth;
+	float pixels = (.0011+.00025*humidity) * PROJECTION_MATRIX[1][1] * pixel_height / depth;
 	float radius = clamp(pixels,.65,1.45);
 	float size = 2.0*radius*depth/(pixel_height*PROJECTION_MATRIX[1][1]);
 	energy = min(1.0,pixels*pixels/(radius*radius)) * smoothstep(.125,.26,depth)
@@ -50,7 +62,7 @@ void fragment() {
 }
 
 void light() {
-	float g = .36;
+	float g = mix(.35,.60,humidity);
 	float hg = (1.0-g*g)/pow(max(.01,1.0+g*g+2.0*g*dot(VIEW,LIGHT)),1.5);
-	DIFFUSE_LIGHT += ALBEDO*LIGHT_COLOR*ATTENUATION*hg*.24;
+	DIFFUSE_LIGHT += ALBEDO*LIGHT_COLOR*ATTENUATION*hg*(LIGHT_IS_DIRECTIONAL?solar:vec3(1.))*.079577;
 }

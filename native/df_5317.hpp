@@ -12,5 +12,8 @@ constexpr Addr world_data = 0x11a668, underground_regions = 0x250;
 constexpr Addr global_feature = 0x3c, map_edge_distance = 0x15a0;
 // building_actual and building_civzonest both follow the 0x120-byte building base.
 constexpr Addr contents = 0x128, display_items = 0x148, furnace_kind = 0x162;
+// building_actual ends at 0x148. Both bed squad fields and the aligned
+// table/seat flag occupy eight bytes before building_users.unit and .mode.
+constexpr Addr furniture_users = 0x150, furniture_modes = furniture_users + 24;
 constexpr Addr zone_users = 0x120, zone_kind = 0x150;
 } // namespace df

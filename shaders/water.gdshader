@@ -4,6 +4,7 @@ shader_type spatial;
 render_mode cull_disabled, depth_draw_always, fog_disabled;
 #include "res://shaders/visibility.gdshaderinc"
 #include "res://shaders/surface.gdshaderinc"
+#include "res://shaders/heat.gdshaderinc"
 uniform sampler2D depth_map : hint_depth_texture, filter_nearest, repeat_disable;
 uniform sampler2D scene_map : hint_screen_texture, filter_linear_mipmap, repeat_disable;
 uniform bool magma;
@@ -47,10 +48,11 @@ void vertex() {
 		VERTEX.y+=CUSTOM0.x*(1.-smoothstep(0.,.2,snapshot_time-CUSTOM0.y));
 	}
 	// Advect two short, staggered intervals. Each wraps only while its weight is zero.
-	vec2 phase = fract(TIME * .5 + vec2(0.0, .5)) - .5;
+	vec2 phase = fract(max(0.,wave_clock) * .5 + vec2(0.0, .5)) - .5;
 	vec2 flow = UV2 / (1.0 + 2.0 * length(UV2));
-	sample_a = VERTEX.xz - flow * phase.x;
-	sample_b = VERTEX.xz - flow * phase.y;
+	vec2 surface_xz = (MODEL_MATRIX*vec4(VERTEX,1.)).xz;
+	sample_a = surface_xz - flow * phase.x;
+	sample_b = surface_xz - flow * phase.y;
 	blend = smoothstep(0.0, .5, abs(phase.x));
 	float waves = mix(swell(sample_a), swell(sample_b), blend);
 	VERTEX.y += waves * UV.y * .008;
@@ -67,18 +69,23 @@ void fragment() {
 	float deep = smoothstep(.06, .26, UV.x);
 	NORMAL = normalize(NORMAL + mat3(VIEW_MATRIX) * gradient * mix(.022, .075, deep));
 	if (!FRONT_FACING) { NORMAL=-NORMAL; }
-	float path = FRONT_FACING ? min(gap,UV.x/incidence) : (snapshot_time>=0. ? length(VERTEX) : 0.);
+	float path = FRONT_FACING ? min(gap*length(VERTEX)/max(.001,-VERTEX.z),UV.x/incidence) : (snapshot_time>=0. ? length(VERTEX) : 0.);
 	path*=smoothstep(0.,.09,length(VERTEX));
 	contact*=smoothstep(0.,.08,length(VERTEX));
 	vec2 uv = SCREEN_UV + NORMAL.xy * .021 * min(1.0, path) * contact;
 	if (view_depth(uv,INV_PROJECTION_MATRIX)<-VERTEX.z) { uv=SCREEN_UV; }
-	vec3 transmission=exp(-path*vec3(2.1,.78,.46));
-	float caustic=pow(.5+.25*wave,6.0)*.24*exp(-path)*contact;
+	vec3 transmission=exp(-path*3.2*vec3(.65625,.24375,.14375));
+	vec3 wet_point=(INV_VIEW_MATRIX*vec4(VERTEX,1.)).xyz;
+	vec3 ambient_water=use_probes?irradiance(wet_point,vec3(0.,1.,0.)).rgb:vec3(.04);
+	vec3 solar=fort_optics?textureLod(fort_sun_filter,SCREEN_UV,0.).rgb:vec3(0.);
+	float caustic=clamp(dot(solar,vec3(.21,.72,.07)),0.,1.)*pow(.5+.25*wave,6.0)*.24*exp(-path)*contact;
 	vec3 through=textureLod(scene_map,uv,clamp(path*.25,0.0,1.5)).rgb*(1.0+caustic);
 	float fresnel=pow(1.0-clamp(dot(NORMAL,VIEW),0.0,1.0),5.0);
 	float foam = (1.0 - smoothstep(.02, .32, min(gap, UV.y) + .04 * wave)) * deep;
-	EMISSION = interface_light(SCREEN_UV,uv,VERTEX,mix(vec3(1.0),transmission*(1.0-fresnel)*.84,contact),through);
-	ALBEDO = (vec3(.018,.105,.13) * (vec3(1.0) - transmission) + .3 * foam) * contact;
+	vec3 surface_pass=fort_optics?vec3(1.):transmission;
+	EMISSION = interface_light(SCREEN_UV,uv,VERTEX,mix(vec3(1.0),surface_pass*(1.0-fresnel)*.84,contact),through,INV_PROJECTION_MATRIX,ambient_water,caustic);
+	vec3 body=fort_optics?vec3(0.):vec3(.018,.105,.13)*(vec3(1.)-transmission);
+	ALBEDO = (body + .3 * foam) * contact;
 	ROUGHNESS = mix(.52, mix(.24, .105, deep) + .24 * foam, contact);
 	SPECULAR = .58 * contact;
 	if (has_surface && !magma) {
@@ -101,7 +108,7 @@ void fragment() {
 	ALPHA=1.0;
 	if (magma) {
 		ALBEDO = vec3(.38,.036,.008);
-		EMISSION = vec3(1.45,.22,.012) * (1.0+.24*wave);
+		EMISSION = hot_surface(wet_point.xz);
 		ROUGHNESS = .47;
 	}
 }

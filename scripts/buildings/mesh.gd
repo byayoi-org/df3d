@@ -31,6 +31,15 @@ var face_normal := Vector3.UP
 var curved_uv := Vector2.INF
 var shift := 0.0
 var distant := false
+var level := 0
+var family := 0
+var fitting := 0
+var parts := PackedInt32Array()
+var part_code := 0
+
+
+func resolution(n: int, minimum := 5) -> int:
+	return maxi(minimum,roundi(n*[1.65,1.,.82,.65,.5,.35,.24][level+1]))
 
 
 func _init() -> void:
@@ -44,29 +53,10 @@ func draw(_kind: String) -> bool:
 
 
 func finish(key: String, material: Material) -> ArrayMesh:
-	# Reuse the same design for both LODs. At distance omit the joinery
-	# bevels and small fittings, and use fewer segments on curved parts.
 	var arrays := tool.commit_to_arrays()
-	var lods := {}
-	if arrays[Mesh.ARRAY_INDEX].size() > 1800:
-		var first := count
-		distant = true
-		draw(key.trim_prefix("building_"))
-		var combined := tool.commit_to_arrays()
-		var near: PackedInt32Array = arrays[Mesh.ARRAY_INDEX]
-		var far: PackedInt32Array = combined[Mesh.ARRAY_INDEX].slice(near.size())
-		if count > first and far.size() < near.size():
-			arrays = combined
-			arrays[Mesh.ARRAY_INDEX] = near
-			lods[.014] = far
-	# Negative U is reserved for bevel anchors on structural brushes. The
-	# part-local grain projection belongs only to the furniture material.
-	if material is ShaderMaterial and material.shader==preload("res://shaders/voxel.gdshader"):
-		var coords: PackedVector2Array = arrays[Mesh.ARRAY_TEX_UV]
-		coords.fill(Vector2(0,1))
 	var mesh := ArrayMesh.new()
 	var format := Mesh.ARRAY_CUSTOM_RGBA8_UNORM << Mesh.ARRAY_FORMAT_CUSTOM0_SHIFT
-	mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays, [], lods, format)
+	mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays, [], {}, format)
 	mesh.surface_set_material(0, material)
 	const Rays = preload("res://scripts/ray_scene.gd")
 	Rays.retain(mesh,arrays,Rays.PAINTED if material is ShaderMaterial and material.shader==preload("res://shaders/building.gdshader") else 0)
@@ -83,6 +73,7 @@ func surface(paint: Color, axis: Vector3, center := Vector3.ZERO) -> void:
 	across = grain.cross(Y if absf(grain.y) < .95 else X).normalized()
 	transverse = grain.cross(across)
 	var part_id := hash([center,grain,paint])
+	part_code = part_id
 	shift = (part_id & 65535)/65536.
 
 
@@ -98,6 +89,7 @@ func vertex(p: Vector3) -> void:
 	tool.set_uv(uv+Vector2(shift,shift*.73))
 	tool.set_uv2(Vector2(float(end_cut),0.))
 	tool.add_vertex(p * .01)
+	parts.append(part_code)
 	count += 1
 
 
@@ -151,7 +143,12 @@ func corners(p: Vector3, r: Vector3, cut: float, basis: Basis) -> PackedVector3A
 func box(p: Vector3, size: Vector3, paint: Color, edge := .65, basis := Basis.IDENTITY) -> void:
 	surface(paint, basis[size.max_axis_index()],p)
 	var r := size * .5
-	edge = 0.0 if distant else minf(edge, r[r.min_axis_index()] * .52)
+	if level>=4 and size[size.max_axis_index()]<1.5*(level-2):
+		return
+	var stone := paint==SLATE
+	edge = minf(minf(edge,.78 if stone else .28), r[r.min_axis_index()] * .52)
+	if edge<.12*level or distant:
+		edge = 0.
 	var h := r - Y * edge
 	var lo := corners(p, Vector3(h.x, -h.y, h.z), edge, basis)
 	var hi := corners(p, h, edge, basis)
@@ -208,10 +205,9 @@ func mantle(lo: PackedVector3Array, hi: PackedVector3Array, radius: float, start
 
 
 func rod(a: Vector3, b: Vector3, r: float, paint: Color, n := 12, end_radius := -1.0) -> void:
-	if distant:
-		if r < 1.5:
-			return
-		n = mini(n, 7)
+	if level>=3 and r<.4*(level-1) and a.distance_to(b)<10.:
+		return
+	n = resolution(n)
 	var basis := frame(a.direction_to(b))
 	surface(paint, basis.z,(a+b)*.5)
 	var lo := circle(a, basis, r, n)
@@ -223,8 +219,9 @@ func rod(a: Vector3, b: Vector3, r: float, paint: Color, n := 12, end_radius := 
 
 
 func rim(p: Vector3, axis: Vector3, radius: float, width: float, depth: float, paint: Color, n := 24) -> void:
-	if distant:
-		n = mini(n, 12)
+	if level>=3 and radius<float(level-2):
+		return
+	n = resolution(n,6)
 	var basis := frame(axis)
 	surface(paint, basis.x,p)
 	var d := axis * depth * .5
@@ -239,10 +236,11 @@ func rim(p: Vector3, axis: Vector3, radius: float, width: float, depth: float, p
 
 
 func oval(p: Vector3, r: Vector3, paint: Color, n := 12, basis := Basis.IDENTITY) -> void:
-	if distant:
-		n = mini(n, 8)
+	if level>=3 and r[r.max_axis_index()]<level*.62:
+		return
+	n = resolution(n)
 	surface(paint, basis.y,p)
-	var rows := maxi(4, n / 2)
+	var rows := maxi(3, n >> 1)
 	# Duplicate the seam so the longitudinal UV never wraps inside a
 	# triangle. Latitude and longitude are independent of segment count.
 	var circumference := TAU*(r.x+r.z)*.005
@@ -267,3 +265,19 @@ func oval(p: Vector3, r: Vector3, paint: Color, n := 12, basis := Basis.IDENTITY
 
 func stud(p: Vector3, r := 1.25, paint := BRASS) -> void:
 	rod(p, p + Z * r * .75, r, paint, 8, r * .63)
+
+# Closed lathed cross section. The two sides of the lip never share
+# vertices or a projection cage.
+func turned(profile: Array, paint: Color, facets := 24) -> void:
+	var basis := frame(Y)
+	var n := resolution(facets,7)
+	var last := PackedVector3Array()
+	for i in profile.size():
+		var ring := circle(Y*profile[i].y,basis,profile[i].x,n)
+		surface(paint,Y,Y*profile[i].y+X*(.01*i))
+		if i:
+			mantle(last,ring,(profile[i].x+profile[i-1].x)*.5,profile[i-1].y,profile[i].y)
+		else:
+			cap(ring,-Y,false)
+		last = ring
+	cap(last,Y,true)

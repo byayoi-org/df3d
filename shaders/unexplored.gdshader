@@ -14,8 +14,7 @@ varying vec3 sun_path;
 
 void vertex() {
 	pos = (MODEL_MATRIX * vec4(VERTEX,1.)).xyz;
-	// Mask boxes are axis aligned, even when a whole page shares one box.
-	face = NORMAL;
+	face = normalize(MODEL_MATRIX[2].xyz);
 }
 
 void fragment() {

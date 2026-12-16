@@ -1,10 +1,9 @@
 extends RefCounted
 
-const Furniture = preload("res://scripts/buildings/furniture.gd")
 const Statue = preload("res://scripts/buildings/statue.gd")
 const Structures = preload("res://scripts/buildings/structures.gd")
 const MAX_HEIGHT := Structures.MAX_HEIGHT
-const TILED := ["bridge", "farmplot", "axle_horizontal", "rollers"]
+const TILED := ["farmplot", "axle_horizontal", "rollers"]
 # DF coordinates, in quarter turns from the model's +Z. The first two
 # enum values are also the turns of a horizontal shaft.
 const SIDES := [Vector3i.UP, Vector3i.RIGHT, Vector3i.DOWN, Vector3i.LEFT]
@@ -17,34 +16,46 @@ func _init() -> void:
 	material.shader = preload("res://shaders/building.gdshader")
 
 
-func mesh_key(kind: String, meshes: Dictionary, design := {}) -> String:
+var awaiting := {}
+
+
+func mesh_key(kind: String, directory: Dictionary, design := {}) -> String:
 	var key := "building_" + kind
-	if kind == "statue" and design:
+	if kind=="statue" and design:
 		var art: Dictionary = design.image
 		key += "_%d_%d" % [hash([art.get("elements",[]),art.get("relations",[])]),design.quality]
-	if meshes.has(key):
+	if kind=="statue" or directory.has(key):
 		return key
-	var model: RefCounted = Statue.new(design) if kind == "statue" else Furniture.new()
-	if not model.draw(kind):
-		model = Structures.new()
-		if not model.draw(kind):
-			if not missing.has(kind):
-				push_warning("未映射的建筑类型：" + kind)
-				missing[kind] = true
-			# Keep the footprint selectable without inventing walls or contents.
-			key = "building_unclassified"
-			if meshes.has(key):
-				return key
-			model.mark_corners()
-	meshes[key] = model.finish(key, material)
-	return key
+	if not missing.has(kind):
+		push_warning("未映射的建筑类型："+kind)
+		missing[kind] = true
+	return ""
 
 
-func mill_hub(at: Vector3i, span: Vector2i) -> Vector3i:
-	return at + Vector3i(span.x/2, span.y/2, 0)
+func request_statue(key: String, design: Dictionary, page: Vector3i, objects) -> void:
+	if not awaiting.has(key):
+		awaiting[key] = {}
+		var model := Statue.new(design)
+		objects.brushes.resident.jobs.enqueue(key,model.carve,publish_statue.bind(key,weakref(objects)))
+	awaiting[key][page] = true
 
 
-func index_drive(drives: Dictionary, kind: String, at: Vector3i, span: Vector2i) -> void:
+func publish_statue(packet: Dictionary, key: String, objects_ref: WeakRef) -> void:
+	var objects = objects_ref.get_ref()
+	if not objects:
+		return
+	objects.brushes.prototypes.sculpture(key,packet,objects.brushes.meshes,material)
+	for page in awaiting[key]:
+		if objects.pages.has(page):
+			objects.enqueue_page(page)
+	awaiting.erase(key)
+
+
+static func mill_hub(at: Vector3i, span: Vector2i) -> Vector3i:
+	return at + Vector3i(span.x>>1, span.y>>1, 0)
+
+
+static func index_drive(drives: Dictionary, kind: String, at: Vector3i, span: Vector2i) -> void:
 	match kind:
 		"building_gear_assembly":
 			drives[at] = Drive.GEAR
@@ -79,7 +90,7 @@ func axle_turn(drives: Dictionary, at: Vector3i) -> int:
 
 
 func gear_fittings(batch, at: Vector3i, drives: Dictionary) -> void:
-	var meshes: Dictionary = batch.brushes.meshes
+	var directory: Dictionary = batch.brushes.prototypes.directory
 	# Adjacent gears alternate by half a tooth. Only rotate the teeth,
 	# keeping the supports square to the floor and the pinions on axis.
 	var phase := ((at.x+at.y)&1) * Structures.TOOTH_PITCH / PI
@@ -87,9 +98,9 @@ func gear_fittings(batch, at: Vector3i, drives: Dictionary) -> void:
 		var neighbour: Vector3i = at+SIDES[side]
 		var drive: int = drives.get(neighbour, -1)
 		var teeth := "gear_teeth_long" if drive == Drive.GEAR else "gear_teeth"
-		batch.put(mesh_key(teeth, meshes), Vector3.ZERO, Vector3.ONE, 0, 0, 1, 0, side+phase)
+		batch.put(mesh_key(teeth, directory), Vector3.ZERO, Vector3.ONE, 0, 0, 1, 0, side+phase)
 		if drive in [Drive.NS, Drive.EW, Drive.SINGLE] and axle_turn(drives, neighbour) == side%2:
-			batch.put(mesh_key("gear_pinion", meshes), Vector3.ZERO, Vector3.ONE, 0, 0, 1, 0, side)
+			batch.put(mesh_key("gear_pinion", directory), Vector3.ZERO, Vector3.ONE, 0, 0, 1, 0, side)
 
 
 func vertical_fittings(batch, hub: Vector3i, drives: Dictionary, level: Array) -> void:
@@ -98,18 +109,18 @@ func vertical_fittings(batch, hub: Vector3i, drives: Dictionary, level: Array) -
 	var below: bool = drives.get(hub+Vector3i.FORWARD) in [Drive.GEAR, Drive.VERTICAL]
 	level.append([above, below])
 	if above:
-		batch.put(mesh_key("gear_upper", batch.brushes.meshes), Vector3.ZERO, Vector3.ONE, 0)
+		batch.put(mesh_key("gear_upper", batch.brushes.prototypes.directory), Vector3.ZERO, Vector3.ONE, 0)
 	if below:
-		batch.put(mesh_key("gear_lower", batch.brushes.meshes), Vector3.ZERO, Vector3.ONE, 0)
+		batch.put(mesh_key("gear_lower", batch.brushes.prototypes.directory), Vector3.ZERO, Vector3.ONE, 0)
 
 
-func model_scale(mesh: Mesh) -> Vector3:
+func model_scale(key: String, box: AABB) -> Vector3:
 	# Generated models are anchored at floor level. Include trim and both LODs.
-	var top := mesh.get_aabb().end.y
+	var top := box.end.y
 	if top <= MAX_HEIGHT:
 		return Vector3.ONE
 	var fit := MAX_HEIGHT / top
-	match mesh.resource_name:
+	match key:
 		"building_grate_wall", "building_bars_vertical", "building_floodgate", "building_support", \
 		"building_axle_vertical", "building_windmill", "building_tradedepot":
 			# These structures must still span their opening or meet neighbouring parts.
@@ -118,8 +129,12 @@ func model_scale(mesh: Mesh) -> Vector3:
 
 
 func place(batch, kind: String, span: Vector2, mat: int, turn := 0, at := Vector3i.ZERO, drives := {}) -> Vector3:
-	var key := mesh_key(kind, batch.brushes.meshes)
-	var scale := model_scale(batch.brushes.meshes[key])
+	var key := mesh_key(kind, batch.brushes.prototypes.directory)
+	if key.is_empty():
+		return Vector3.ZERO
+	if kind in ["cabinet","box"]:
+		key = batch.variant(key)
+	var scale := model_scale(key,batch.brushes.prototypes.bounds(key))
 	var stone := int(mat == 0)
 	if kind in TILED:
 		# Repeat modules along long runs, keeping the cross-section and spacing.
@@ -138,10 +153,10 @@ func place(batch, kind: String, span: Vector2, mat: int, turn := 0, at := Vector
 		"construction", "windmill", "tradedepot":
 			var width := 3.0 if kind=="windmill" else (5.0 if kind=="tradedepot" else 1.0)
 			scale *= Vector3(span.x/width, 1, span.y/width)
+		"siegeengine":
+			scale = Vector3.ONE*minf(minf(span.x/1.46,span.y/2.44),MAX_HEIGHT/1.01)
 		"wagon":
 			turn = int(span.x > span.y)
-	if key == "building_unclassified":
-		scale *= Vector3(span.x, 1, span.y)
 	# Grilles have no separate frame material. Their bars are the main body.
 	var grille := kind in ["grate_floor", "grate_wall", "bars_floor", "bars_vertical"]
 	batch.put(key, Vector3.ZERO, scale, stone, int(grille), 1, 0, turn)

@@ -32,9 +32,11 @@ func load_data(folder:String, data:Dictionary, start:Vector3) -> bool:
 	for field in [surface,normals,visibility]:
 		if field.size()!=dims.x*dims.y*dims.z*4:
 			return false
-	for i in COUNT:
-		order.append(Vector3i(i%WIDTH,(i/WIDTH)%WIDTH,i/(WIDTH*WIDTH)))
-	var center:=Vector3i.ONE*(WIDTH/2)
+	for z in WIDTH:
+		for y in WIDTH:
+			for x in WIDTH:
+				order.append(Vector3i(x,y,z))
+	var center:=Vector3i.ONE*(WIDTH>>1)
 	order.sort_custom(func(a,b):return a.distance_squared_to(center)<b.distance_squared_to(center))
 	return true
 
@@ -90,7 +92,7 @@ func inherit_field(previous,dirty:AABB) -> void:
 
 
 func refresh(eye:Vector3,sun:Vector3,power:float,ambient:float,gain:float,climate:Vector3,lights:Array,budget:int) -> void:
-	var next:=Vector3i((eye/2).floor())*2-Vector3i.ONE*(WIDTH/2)
+	var next:=Vector3i((eye/2).floor())*2-Vector3i.ONE*(WIDTH>>1)
 	if next!=anchor or not is_equal_approx(gain,exposure) or lamps!=lights:
 		var reset:=not is_equal_approx(gain,exposure) or lamps!=lights
 		var offset:=next-anchor

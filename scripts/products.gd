@@ -9,7 +9,7 @@ var images := {}
 var installed_on := {}
 
 
-func host(data: PackedByteArray, pos: int) -> int:
+static func host(data: PackedByteArray, pos: int) -> int:
 	var id := data.decode_s32(pos)
 	return ~id if data.decode_u32(pos+4) else id
 
@@ -26,14 +26,12 @@ func remove_host(id: int) -> void:
 	parts.erase(id)
 
 
-func receive(data: PackedByteArray, mode: int) -> Array:
-	var changed := []
-	if mode == 2:
+static func decode(data: PackedByteArray, mode: int) -> Array:
+	var changes := []
+	if mode==2:
 		for pos in range(0,data.size(),8):
-			var id := host(data,pos)
-			remove_host(id)
-			changed.append(id)
-		return changed
+			changes.append([host(data,pos),null])
+		return changes
 	var pos := 0
 	while pos+18 <= data.size():
 		var end := pos+4+data.decode_u32(pos)
@@ -45,7 +43,7 @@ func receive(data: PackedByteArray, mode: int) -> Array:
 		while pos+25 <= end:
 			var limit := pos+4+data.decode_u32(pos)
 			if limit > end or limit < pos+25:
-				return changed
+				return changes
 			pos += 4
 			var row := {"item":data.decode_s32(pos),"author":data.decode_s32(pos+4),
 				"quality":data.decode_s16(pos+12),"wear":data.decode_s16(pos+14),
@@ -54,11 +52,11 @@ func receive(data: PackedByteArray, mode: int) -> Array:
 			pos += 21
 			for i in count:
 				if pos+31 > limit:
-					return changed
+					return changes
 				var length := data.decode_u16(pos)
 				var off := pos+2
 				if length<29 or off+length>limit:
-					return changed
+					return changes
 				var ref := Vector2i(data.decode_s32(off+7),data.decode_s16(off+5))
 				var trim := {"type":data[off],"material":data.decode_u16(off+1),
 					"quality":data.decode_s16(off+3),"ref":ref,"shape":data.decode_s32(off+11),
@@ -69,7 +67,19 @@ func receive(data: PackedByteArray, mode: int) -> Array:
 			installed.append(row)
 			pos = limit
 		pos = end
+		changes.append([id,installed])
+	return changes
+
+
+func receive(changes: Array) -> Array:
+	var changed := []
+	for edit in changes:
+		var id: int = edit[0]
+		changed.append(id)
 		remove_host(id)
+		if edit[1]==null:
+			continue
+		var installed: Array = edit[1]
 		parts[id] = installed
 		for part in installed:
 			if id>=0:
@@ -77,11 +87,10 @@ func receive(data: PackedByteArray, mode: int) -> Array:
 			for trim in part.trim:
 				if trim.ref.x>=0 and trim.ref.y>=0:
 					images.get_or_add(trim.ref,{})[id] = true
-		changed.append(id)
 	return changed
 
 
-func receive_uses(data: PackedByteArray) -> Array:
+static func decode_uses(data: PackedByteArray) -> Array:
 	var next := {}
 	var mounts := {}
 	var pos := 0
@@ -103,12 +112,28 @@ func receive_uses(data: PackedByteArray) -> Array:
 	while pos+8<=data.size():
 		mounts[~data.decode_s32(pos)] = data.decode_s32(pos+4)
 		pos += 8
+	return [next,mounts]
+
+
+func receive_uses(snapshot: Array) -> Array:
+	if snapshot.is_empty():
+		return []
+	var next: Dictionary = snapshot[0]
+	var mounts: Dictionary = snapshot[1]
 	var changed := []
+	for id in next:
+		if next[id]!=uses.get(id):
+			changed.append(id)
+	for id in uses:
+		if not next.has(id):
+			changed.append(id)
 	for id in mounts:
 		if mounts[id] != mounted.get(id):
+			changed.append(mounts[id])
 			changed.append(id)
 	for id in mounted:
-		if not mounts.has(id):
+		if mounts.get(id)!=mounted[id]:
+			changed.append(mounted[id])
 			changed.append(id)
 	mounted = mounts
 	uses = next

@@ -1,8 +1,12 @@
 extends RefCounted
 
+const Fixtures = preload("res://scripts/fixture_catalog.gd")
+
 # DF tiles, not the signed values used to extract the smooth mesh.
-const SIDE := 64
-const AREA := SIDE*SIDE
+const SIDE_BITS := 6
+const AREA_BITS := SIDE_BITS*2
+const SIDE := 1<<SIDE_BITS
+const AREA := 1<<AREA_BITS
 const LEVELS := 3
 const CELLS := AREA*LEVELS
 const SLAB := 1
@@ -46,8 +50,14 @@ var sources := PackedByteArray()
 # Byte fields remain readable by diagnostics. Transport and GPU storage are HDR.
 var injected := PackedVector3Array()
 var direct := PackedVector3Array()
+var paths := {}
+var direct_shares := {}
+var aperture_map: Texture2DArray
+var accent := []
+var accent_serial := 0
 var hdr := PackedFloat32Array()
 var first_leg := PackedFloat32Array()
+var connectivity := PackedByteArray()
 var residual: ImageTexture
 var materials := []
 var roof:MultiMeshInstance3D
@@ -67,11 +77,14 @@ var surfaces: ImageTexture
 var transport := PackedByteArray() # R = open half-rays, GBA = incoming light direction
 var half_rays := {}
 var panes := {}
+var opening: Array[Image]
+var areas: Dictionary
 var door_shadows: MultiMeshInstance3D
 var lamp_color := preload("res://scripts/terrain_lights.gd").FIRE
 const FIRE_RANGE := 4.8
 const GLOW_RANGE := 3.6
-var lamp_power := 1.35
+const Photometry = preload("res://scripts/lamp_table.gd")
+var lamp_power := Photometry.FIRE_POWER
 const DIRECTIONS := [Vector3.RIGHT,Vector3.LEFT,Vector3.BACK,Vector3.FORWARD,Vector3.UP,Vector3.DOWN]
 const VALID := 64
 const CLEAR_PATCH := 128
@@ -129,7 +142,7 @@ func aperture(mask:int) -> Vector3:
 		for u in 8:
 			for v in 8:
 				# Rays skimming in front of or behind the frame belong to the adjacent air.
-				if mask&WINDOW and ((axis==0 and not mask&32 and v in [0,7]) or (axis==1 and (v if mask&32 else u) in [0,7]) or (axis==2 and mask&32 and u in [0,7])):
+				if mask&WINDOW and (mask>>16) not in [3,4] and ((axis==0 and not mask&32 and v in [0,7]) or (axis==1 and (v if mask&32 else u) in [0,7]) or (axis==2 and mask&32 and u in [0,7])):
 					continue
 				var ray:=Vector3.ZERO
 				ray[(axis+1)%3]=(u+.5)/8
@@ -141,6 +154,11 @@ func aperture(mask:int) -> Vector3:
 						clear_path=false
 						break
 				result[axis]+=float(clear_path)/64.
+	if mask&WINDOW:
+		var family := mask>>16
+		var axis := 1 if family in [3,4] else (0 if mask&32 else 2)
+		var panel: String = preload("res://scripts/brushes.gd").PANELS[family]
+		result[axis] = areas[panel]
 	apertures[key]=Vector3(sqrt(result.x),sqrt(result.y),sqrt(result.z))
 	return apertures[key]
 
@@ -149,11 +167,32 @@ func clear() -> void:
 	dirty=true
 	origin=Vector3i(-10000,-10000,-10000)
 	remaining=0
-	frontier.clear()
-	sources.clear()
+	refresh=false
+	moved=true
+	roof_min_y=INF
+	object_hash=0
+	light_hash=0
+	unexplored=null
+	for samples in [frontier,sources,field,base,surface,openings,occupancy,old_occupancy,old_surface,old_openings,
+			injected,direct,bounce,hdr,first_leg,connectivity,transport,depth_ready]:
+		samples.clear()
+	for cache in [paths,direct_shares,overhead,panes]:
+		cache.clear()
+	propagation.clear()
+	accent.clear()
+	accent_serial+=1
+	for material: ShaderMaterial in materials:
+		material.set_shader_parameter("use_probes",false)
+		for parameter in ["probes","probe_links","probe_surfaces"]:
+			material.set_shader_parameter(parameter,null)
+	texture=null
+	links=null
+	surfaces=null
+	residual=null
 	if roof:
-		roof.visible=false
-		door_shadows.visible=false
+		for caster: MultiMeshInstance3D in [roof,door_shadows]:
+			caster.visible=false
+			caster.multimesh=null
 
 
 func detail_blocked(mask:int,point:Vector3) -> bool:
@@ -161,7 +200,7 @@ func detail_blocked(mask:int,point:Vector3) -> bool:
 		# A centered approximation for probe rays through a partial tile.
 		var radius := .24 + (.16 * maxf(0.,1.-point.y*2.) if mask&SLAB else 0.)
 		return Vector2(point.x-.5,point.z-.5).length_squared() < radius*radius
-	if mask >> RAMP_CORNERS:
+	if mask&RAMP and mask >> RAMP_CORNERS:
 		return point.y <= Ramps.height(mask >> RAMP_CORNERS, point)
 	var x:=clampi(floori(point.x*8),0,7)
 	var y:=clampi(floori(point.y*8),0,7)
@@ -169,12 +208,17 @@ func detail_blocked(mask:int,point:Vector3) -> bool:
 	if mask&WINDOW:
 		var u := point.z if mask&32 else point.x
 		var depth := absf((point.x if mask&32 else point.z)-.5)
-		var h := point.y/(.76 if mask&64 else 1.)
-		if depth>=(.15 if mask&64 else .36) or h>1.:
+		var h := point.y/(preload("res://scripts/buildings.gd").MAX_HEIGHT if mask&64 else 1.)
+		var family := mask>>16
+		if family in [3,4]:
+			h = point.z
+			u = point.x
+			depth = absf(point.y-.04)
+		if depth>=(.04 if family in [1,2,3,4] else .15 if mask&64 else .36) or h>1.:
 			return false
-		if minf(minf(u,1.-u),minf(h,1.-h))<.1:
-			return true
-		return depth<(.072 if mask&64 else .17) and (absf(absf(u-.5)-.1667)<.019 or absf(h-.5)<.02)
+		if mask&32:
+			u = 1.-u
+		return opening[family].get_pixel(clampi(int(256*u),0,255),clampi(int(256*h),0,255)).r<.5
 	if mask&DENSITY:
 		var turn:=(mask>>5)&3
 		var col:int=[x,7-z,7-x,z][turn]
@@ -198,7 +242,6 @@ func clear_line(a:Vector3,b:Vector3) -> bool:
 
 func transmission(a: Vector3,b: Vector3) -> Vector3:
 	var throughput := Vector3.ONE
-	var layers := 0
 	# Traverse plane crossings in order, including the higher cell's bottom slab.
 	var cell := Vector3i(a.floor())
 	var end := Vector3i(b.floor())
@@ -219,10 +262,9 @@ func transmission(a: Vector3,b: Vector3) -> Vector3:
 		var axis := next.min_axis_index()
 		if mask&WINDOW:
 			var index := local_index(cell)
-			if panes.has(index):
-				layers += 1
-				if layers>2:
-					return Vector3.ZERO
+			var normal := 0 if mask&32 else 2
+			var crossing := (float(cell[normal])+.5-a[normal])/ray[normal] if absf(ray[normal])>.00001 else INF
+			if panes.has(index) and crossing>=entry and crossing<minf(1.,next[axis]):
 				var pane: Color = panes[index]
 				throughput *= Vector3.ONE*.82*.7+Vector3(pane.r,pane.g,pane.b)*.3
 		if mask&PARTIAL:
@@ -256,14 +298,14 @@ func update(terrain,entities,focus:Vector3,level:int,lights:Array,immersion:bool
 # Carry all bounce depths across an eight-tile pan. The fringe on both
 # sides is dirty because a neighbour can have entered or left the grid.
 func scroll(delta:Vector3i) -> bool:
-	if sources.is_empty() or delta.y or maxi(absi(delta.x),absi(delta.z))>=SIDE/2:
+	if sources.is_empty() or delta.y or maxi(absi(delta.x),absi(delta.z))>=(SIDE>>1):
 		return false
 	var offset:=delta.x+SIDE*delta.z
 	frontier.clear()
 	var direction:=1 if offset>0 else -1
 	for i in range(0 if offset>0 else CELLS-1,CELLS if offset>0 else -1,direction):
 		var x:=i%SIDE
-		var z:=(i%AREA)/SIDE
+		var z:=((i%AREA)>>SIDE_BITS)
 		if x+delta.x<0 or x+delta.x>=SIDE or z+delta.z<0 or z+delta.z>=SIDE:
 			old_occupancy[i]=-1
 			depth_ready[i]=BOUNCES
@@ -289,6 +331,9 @@ func scroll(delta:Vector3i) -> bool:
 
 
 func prepare(terrain, entities, focus:Vector3, level:int, immersion:bool) -> void:
+	aperture_map = terrain.brushes.aperture
+	opening = terrain.brushes.opening
+	areas = terrain.brushes.open_area
 	var start := Vector3i(floori(focus.x/8)*8-32,level-1,floori(focus.z/8)*8-32)
 	var signature := hash([entities.geometry_revision,terrain.canopy,terrain.upper,terrain.materials.revision,terrain.lower,filtered])
 	var delta:=start-origin
@@ -352,7 +397,7 @@ func shade_rock(cap: PackedInt32Array, shell: PackedInt32Array) -> void:
 		if h < 0:
 			continue
 		for box: AABB in unexplored.bounds[z]:
-			var patch := Rect2i(box.position.x, box.position.z, box.size.x, box.size.z).intersection(area)
+			var patch := Rect2i(Rect2(box.position.x, box.position.z, box.size.x, box.size.z)).intersection(area)
 			if not patch.has_area():
 				continue
 			patch.position -= area.position
@@ -399,6 +444,8 @@ func passage(mask: int) -> int:
 	if mask & CLOSED:
 		return 0
 	if mask&WINDOW:
+		if (mask>>16) in [3,4]:
+			return VALID | (31 if mask&SLAB else 63)
 		# Window bars are evaluated at the crossing, not at cell centre.
 		return VALID | (3 if mask&32 else 12)
 	if not mask & PARTIAL:
@@ -421,8 +468,8 @@ func passage(mask: int) -> int:
 		if side == 4 or side == 5:
 			end.y = 1.0 if side == 4 else 0.0
 		var free := true
-		for step in 8:
-			if detail_blocked(mask, center.lerp(end, (step+.5)/8.0)):
+		for sample_index in 8:
+			if detail_blocked(mask, center.lerp(end, (sample_index+.5)/8.0)):
 				free = false
 				break
 		if free:
@@ -502,7 +549,7 @@ func rebuild(terrain,entities) -> void:
 				var turn := (entry >> 4) & 3
 				mask |= (BOULDER if (entry & 15) == terrain.Stone.BOULDER else PEBBLES) | (turn << 5)
 			elif info[0]=="FORTIFICATION":
-				mask|=WINDOW
+				mask|=WINDOW|(5<<16)
 			var index := x+z*SIDE+h*AREA
 			if h<LEVELS:
 				occupancy[index]=mask
@@ -512,31 +559,42 @@ func rebuild(terrain,entities) -> void:
 				blockers[origin+Vector3i(x,h,z)]=mask
 	var doors := []
 	panes.clear()
+	accent.clear()
+	accent_serial += 1
 	for p:Vector3i in entities.details:
 		var pos := Vector3i(p.x,p.z,p.y)
 		var q := pos-origin
 		if q.y<0 or q.x<0 or q.z<0 or q.x>=SIDE or q.z>=SIDE:
 			continue
 		var details:Array=entities.details[p]
-		var kind:String=entities.objects[p]
-		if details[1]<=0:
+		var kind: String = entities.fixture_at(p)
+		if kind.is_empty():
 			continue
 		var mask := 0
 		var i := local_index(pos)
+		if i>=0 and kind in Fixtures.ACCENTS:
+			var vertical := kind=="building_hatch"
+			var across: bool = Fixtures.across(terrain,p)
+			var axis := Vector3.UP if vertical else (Vector3.RIGHT if across else Vector3.BACK)
+			var center := Vector3(pos)+Vector3(.5,.07 if vertical else .44,.5)
+			for side in [-1,1]:
+				var location: Vector3 = center+axis*(side*.62)
+				accent.append([location,2+side,0])
 		if kind=="building_hatch" and (details[2]&16)==0:
 			# An open hatch must not erase a real, unbroken supporting slab.
 			continue
 		if kind=="building_door" and (details[2]&16)==0:
 			continue
-		if kind in ["building_window_glass","building_window_gemstone","building_door","building_floodgate"]:
-			var rotated: bool = terrain.tile_info(p.x,p.y-1,p.z)[0] == "WALL" and terrain.tile_info(p.x,p.y+1,p.z)[0] == "WALL"
-			if kind.begins_with("building_window"):
-				mask = WINDOW | 64 | (32 if rotated else 0)
+		var panel := preload("res://scripts/brushes.gd").PANELS.find(kind)
+		if panel>0:
+			var across: bool = panel<3 and Fixtures.across(terrain,p)
+			mask = WINDOW | 64 | (32 if across else 0) | (panel<<16)
+		elif kind in Fixtures.WALL_OPENINGS:
+			var rotated: bool = Fixtures.across(terrain,p)
+			if kind in Fixtures.GLASS:
+				mask = WINDOW | 64 | (32 if rotated else 0) | (Fixtures.panel(kind)<<16)
 				if i>=0:
-					var row: PackedByteArray = entities.object_rows[details[0]]
-					var raw: Dictionary = terrain.materials.entries.get(row.decode_u16(row.size()-2),{})
-					var glass: Color = raw.get("color",Color(.79,.88,.92))
-					panes[i] = glass.srgb_to_linear()
+					panes[i] = Fixtures.pigment(entities,details[0])
 			else:
 				mask = CLOSED
 				# The display leaf can fade as a visitor walks through. Keep its
@@ -545,6 +603,8 @@ func rebuild(terrain,entities) -> void:
 					var size := Vector3(.12,1,1) if rotated else Vector3(1,1,.12)
 					doors.append(Transform3D(Basis.from_scale(size),Vector3(pos)+Vector3(.5,.5,.5)))
 		elif kind in ["building_support","building_statue"]:
+			mask=CLOSED
+		elif kind=="building_bridge" and details[2]&1:
 			mask=CLOSED
 		elif kind in ["building_hatch","building_bridge"]:
 			mask=SLAB
@@ -603,20 +663,26 @@ func rebuild(terrain,entities) -> void:
 			poses.append(Transform3D(Basis.from_scale(Vector3(1,scale_y,1)),center))
 	for i in range(AREA,CELLS):
 		if occupancy[i]&SLAB:
-			cap[i%AREA]=maxi(cap[i%AREA],i/AREA)
+			cap[i%AREA]=maxi(cap[i%AREA],(i>>AREA_BITS))
 	for i in CELLS:
 		if occupancy[i]&CLOSED:
 			continue
-		var local := Vector3i(origin.x+i%SIDE,origin.z+(i%AREA)/SIDE,origin.y+i/AREA)
+		var local := Vector3i(origin.x+i%SIDE,origin.z+((i%AREA)>>SIDE_BITS),origin.y+(i>>AREA_BITS))
 		if not terrain.known(local):
 			occupancy[i] |= CLOSED | SLAB
 			transport[4*i] = 0
 			continue
-		if cap[i%AREA]<=i/AREA and terrain.get_cell(local.x,local.y,local.z)&(1<<20):
+		if cap[i%AREA]<=(i>>AREA_BITS) and terrain.get_cell(local.x,local.y,local.z)&(1<<20):
 			base[4*i+3]=102 if occupancy[i]&LEAVES else 255
 			base[4*i]=18
 			base[4*i+1]=22
 			base[4*i+2]=29
+		elif i>=CELLS-AREA and transport[4*i]&16:
+			# At the top edge, distinguish a roof touching the room from a
+			# higher overhang. Only a known opening can pass a ray onward.
+			var above := local+Vector3i.BACK
+			if not terrain.known(above) or obstruction(Vector3i(above.x,above.z,above.y))&(SLAB|CLOSED):
+				transport[4*i] &= ~16
 	# A 4x4 horizontal run may skip interior boundaries only when every
 	# cell is revealed and contains no thin or partial obstruction. Always
 	# resolve floor crossings and the edge of the patch separately.
@@ -633,6 +699,23 @@ func rebuild(terrain,entities) -> void:
 				for k in 16:
 					transport[4*(start+(k>>2)*SIDE+(k&3))] |= CLEAR_PATCH
 	roof.multimesh=shadow_boxes(poses)
+	connectivity = ClassDB.class_call_static(&"FortressScene",&"light_regions",transport)
+	# Reserve a few angular samples on each side of an abrupt daylight
+	# boundary or stair, independent of the current view direction.
+	for i in range(AREA+SIDE+1,2*AREA-SIDE-1):
+		if occupancy[i]&CLOSED or i%SIDE<1 or i%SIDE>=SIDE-1:
+			continue
+		var sides := transport[4*i]&15
+		if sides not in [5,6,9,10] and occupancy[i]&SLAB:
+			continue
+		var corner := false
+		for d: int in [1,-1,SIDE,-SIDE]:
+			if absi(base[4*i+3]-base[4*(i+d)+3])>96 and not occupancy[i+d]&CLOSED:
+				corner = true
+				break
+		if corner:
+			var point := Vector3(origin)+Vector3(i%SIDE+.5,1.46,((i%AREA)>>SIDE_BITS)+.5)
+			accent.append([point,5,1])
 	# Preserve the colour of a surface even when it faces away from the
 	# camera. Unobserved cells have zero coverage and cannot return sky.
 	var faces := PackedByteArray()
@@ -640,7 +723,11 @@ func rebuild(terrain,entities) -> void:
 	for i in CELLS:
 		if panes.has(i) and not occupancy[i]&CLOSED:
 			var color: Color = panes[i]
-			faces.encode_u32(4*i,Color(color,.62 if occupancy[i]&32 else .38).to_abgr32())
+			faces.encode_u32(4*i,Color(color,(.76 if occupancy[i]&32 else .24) if occupancy[i]>>16==6 else (.62 if occupancy[i]&32 else .38)).to_abgr32())
+			continue
+		if occupancy[i]&WINDOW and not occupancy[i]&CLOSED:
+			var code := (occupancy[i]>>16) if occupancy[i]&64 else 5
+			faces.encode_u32(4*i,Color(.25,.23,.21,1.-code*.04 if occupancy[i]&32 else code*.04).to_abgr32())
 			continue
 		if surface[i]==Vector3.ZERO:
 			continue
@@ -671,14 +758,14 @@ func shadow_boxes(poses: Array) -> MultiMesh:
 
 func neighbour(i:int,delta:int) -> int:
 	var j:=i+delta
-	if j<0 or j>=CELLS or (absi(delta)==1 and i/SIDE!=j/SIDE) or (absi(delta)==SIDE and i/AREA!=j/AREA):
+	if j<0 or j>=CELLS or (absi(delta)==1 and (i>>SIDE_BITS)!=(j>>SIDE_BITS)) or (absi(delta)==SIDE and (i>>AREA_BITS)!=(j>>AREA_BITS)):
 		return -1
 	if absi(delta)==AREA and occupancy[maxi(i,j)]&SLAB:
 		return -1
 	return j
 
 
-func illuminate(lights:Array, colors := {}, active := [], flames := {}) -> void:
+func illuminate(lights:Array, colors := {}, active := [], flames := {}, shares := {}) -> void:
 	# Lamp order and decorative flicker are not changes of irradiance.
 	var ordered := lights.duplicate()
 	ordered.sort()
@@ -692,6 +779,8 @@ func illuminate(lights:Array, colors := {}, active := [], flames := {}) -> void:
 	light_hash=signature
 	var before:=sources
 	var last_injected:=injected
+	paths.clear()
+	direct_shares = shares.duplicate()
 	direct=PackedVector3Array()
 	direct.resize(CELLS)
 	injected=PackedVector3Array()
@@ -704,13 +793,20 @@ func illuminate(lights:Array, colors := {}, active := [], flames := {}) -> void:
 			var extent := ceili(lamp_range)
 			var color: Color = colors.get(p, lamp_color)
 			var linear := color.srgb_to_linear()
-			var flux := Vector3(linear.r,linear.g,linear.b) * (112.0*lamp_power/1.35)
+			var flux := Vector3(linear.r,linear.g,linear.b) * (Photometry.PROBE_UNITS*lamp_power)
+			var core2 := lamp_range*lamp_range/144.
+			var local := flux/(core2+.25)
 			# Unscattered paths are evaluated once per change, before diffuse
 			# exchange. Offset samples respect partial window and slab coverage.
-			injected[i]+=flux
+			injected[i]+=local
 			var explicit_light := active.has(p)
+			var share: float = shares.get(p,1.)
+			var indices := PackedInt32Array()
+			var legs := PackedVector3Array()
 			if explicit_light:
-				direct[i]+=flux
+				direct[i]+=local*share
+				indices.append(i)
+				legs.append(local)
 			var center:=Vector3i(p.floor())
 			for h in LEVELS:
 				for x in range(-extent,extent+1):
@@ -722,10 +818,14 @@ func illuminate(lights:Array, colors := {}, active := [], flames := {}) -> void:
 						var target:=Vector3(cell)+Vector3(.5,.46,.5)
 						var distance:=p.distance_to(target)
 						if distance<lamp_range:
-							var contribution := flux*transmission(p,target)*pow(1.-distance/lamp_range,2.)
+							var contribution := flux*transmission(p,target)*pow(1.-distance/lamp_range,2.)/(core2+distance*distance)
 							injected[j]+=contribution
 							if explicit_light:
-								direct[j]+=contribution
+								direct[j]+=contribution*share
+								indices.append(j)
+								legs.append(contribution)
+			if explicit_light:
+				paths[p] = [indices,legs]
 			for k in 3:
 				sources[i*4+k] = clampi(roundi(injected[i][k]),0,255)
 	var full := moved or before.is_empty()
@@ -751,7 +851,7 @@ func illuminate(lights:Array, colors := {}, active := [], flames := {}) -> void:
 			for d in STEPS:
 				var i:=changed[k]
 				var j:int=i+d
-				if (absi(d)==1 and i/SIDE!=j/SIDE) or (absi(d)==SIDE and i/AREA!=j/AREA):
+				if (absi(d)==1 and (i>>SIDE_BITS)!=(j>>SIDE_BITS)) or (absi(d)==SIDE and (i>>AREA_BITS)!=(j>>AREA_BITS)):
 					continue
 				if j>=0 and j<CELLS and not dirty_cells[j]:
 					dirty_cells[j]=1
@@ -779,6 +879,7 @@ func illuminate(lights:Array, colors := {}, active := [], flames := {}) -> void:
 	# Completed indirect RGB and direction remain visible while the next
 	# wave advances through the existing per-depth scratch arrays.
 	for i in CELLS:
+		first_leg[4*i+3] = connectivity.decode_u16(2*i)
 		for k in 3:
 			first_leg[4*i+k]=maxf(0.,injected[i][k]-direct[i][k])/255.
 	for i in changed:
@@ -815,12 +916,37 @@ func illuminate(lights:Array, colors := {}, active := [], flames := {}) -> void:
 	if seal:
 		while remaining:
 			advance_wave()
+	upload_residual()
+	upload()
+
+
+# Changing slot ownership only alters the first leg. Indirect energy and
+# visibility through the intervening apertures stay exactly the same.
+func redistribute(shares: Dictionary) -> void:
+	var changed := false
+	for p: Vector3 in shares:
+		var fraction: float = shares[p]-direct_shares.get(p,1.)
+		if fraction==0. or not paths.has(p):
+			continue
+		var cells: PackedInt32Array = paths[p][0]
+		var values: PackedVector3Array = paths[p][1]
+		for j in cells.size():
+			var i := cells[j]
+			direct[i] += fraction*values[j]
+			for k in 3:
+				first_leg[4*i+k] = maxf(0.,injected[i][k]-direct[i][k])/255.
+		direct_shares[p] = shares[p]
+		changed = true
+	if changed:
+		upload_residual()
+
+
+func upload_residual() -> void:
 	var weak := Image.create_from_data(SIDE,SIDE*LEVELS,false,Image.FORMAT_RGBAF,first_leg.to_byte_array())
 	if residual:
 		residual.update(weak)
 	else:
 		residual = ImageTexture.create_from_image(weak)
-	upload()
 
 
 func step() -> void:
@@ -909,5 +1035,32 @@ func upload() -> void:
 		material.set_shader_parameter("probes",texture)
 		material.set_shader_parameter("probe_links",links)
 		material.set_shader_parameter("probe_surfaces",surfaces)
+		material.set_shader_parameter("probe_openings",aperture_map)
 		material.set_shader_parameter("filtered_probes",filtered)
 		material.set_shader_parameter("probe_origin",Vector3(origin))
+
+
+# Intersect six room axes with paired transmission links. Opposite walls
+# can be different distances from the capture, especially by a doorway.
+func capture_faces(anchor: Vector3) -> PackedVector3Array:
+	var cell := Vector3i(anchor.floor())
+	var local := local_index(cell)
+	var lower := Vector3(cell)
+	var upper := lower+Vector3.ONE
+	if local<0 or transport.is_empty():
+		return PackedVector3Array([lower,upper])
+	for side in 6:
+		var axis: int = [0,0,2,2,1,1][side]
+		var i := local
+		for distance in 12:
+			if not transport[i*4]&(1<<side):
+				break
+			var j := neighbour(i,STEPS[side])
+			if j<0 or not transport[j*4]&(1<<(side^1)):
+				break
+			if side&1:
+				lower[axis] -= 1.
+			else:
+				upper[axis] += 1.
+			i = j
+	return PackedVector3Array([lower,upper])

@@ -13,6 +13,8 @@ var tlas := RID()
 var records := RID()
 var pool := {}
 var retiring := []
+var reusable := {}
+var published_poses := {}
 var membership := {}
 var moving := {}
 var actors := []
@@ -30,7 +32,13 @@ var rebuild := false
 var failed := false
 var limited := false
 var active := 0
+var published := []
+var record_updates := {}
+var records_by_slot := {}
+var material_only := false
 var triangles := 0
+var submitted_instances := 0
+var built := 0
 var motion_edits: Array[AABB] = []
 var motion_bounds := {}
 var joint_bounds := {}
@@ -58,9 +66,11 @@ func dispose() -> void:
 	if records.is_valid():
 		rd.free_rid(records)
 		records = RID()
-	for entry in pool.values()+retiring:
+	for entry in pool.values()+retiring+reusable.values():
 		release(entry)
 	pool.clear()
+	reusable.clear()
+	retiring.clear()
 	active = 0
 
 
@@ -73,7 +83,28 @@ func defer_changes(regions: Array[AABB], motions: Array[AABB]) -> void:
 			shadows.track(bounds,1)
 
 
+func refresh_materials(snapshot: Dictionary) -> bool:
+	if rebuild or not queue.is_empty() or snapshot.fixed.size()!=static_end or snapshot.actors!=actors:
+		return false
+	var next := {}
+	for row: Array in snapshot.fixed:
+		var slot: int = records_by_slot.get([row[5],row[0].key],-1)
+		if slot<0 or slot>=static_end or published[slot][1]!=row[1] or (published[slot][3]^row[3])&(Sources.EMITTER|Sources.MOVING):
+			return false
+		var old: Array = published[slot]
+		if old[2]!=row[2] or old[3]!=row[3] or (row.size()>7 and old[7]!=row[7]):
+			next[slot] = row
+	record_updates = next
+	revision = snapshot.revision
+	material_only = true
+	return true
+
+
 func commit(snapshot: Dictionary) -> void:
+	if refresh_materials(snapshot):
+		return
+	record_updates.clear()
+	material_only = false
 	# Keep stationary instance objects and their GPU records when only the
 	# actors move. Unbuilt shapes join the same table once their BLAS exists.
 	if revision!=snapshot.revision:
@@ -119,10 +150,14 @@ func commit(snapshot: Dictionary) -> void:
 	for row in actors:
 		var mesh: Dictionary = row[0]
 		moving[mesh.key] = true
-		# A slot names a pose, never writable memory. Keep the prior RID
-		# alive through TLAS replacement even when publications are skipped.
+		# The current TLAS and the next skinning pass must not share a
+		# writable range. Rotate through the retired slots for this actor.
 		if pool.has(mesh.key) and pool[mesh.key].pose!=mesh.pose:
-			retiring.append(pool[mesh.key])
+			var entry: Dictionary = pool[mesh.key]
+			if not published_poses.has(mesh.key) and entry.get("topology") == mesh.indices and entry.vertex_count==mesh.vertices.size():
+				reusable[mesh.key] = entry
+			else:
+				retiring.append(entry)
 			pool.erase(mesh.key)
 		if not pool.has(mesh.key):
 			queue.append(mesh)
@@ -135,13 +170,25 @@ func build_blas(mesh: Dictionary, cost: int) -> bool:
 	var indices: PackedByteArray = mesh.indices.to_byte_array()
 	# Godot computes the maximum index over the entire index buffer. Keep
 	# material words after the position range, outside the BLAS vertex count.
-	var material_offset := vertices.size()/4
+	var material_offset := vertices.size()>>2
 	if mesh.has("lookup"):
 		vertices.append_array(mesh.lookup)
 	elif mesh.has("colors"):
 		vertices.append_array(mesh.colors.to_byte_array())
 	else:
 		material_offset = 0
+	if reusable.has(mesh.key):
+		var spare: Dictionary = reusable[mesh.key]
+		reusable.erase(mesh.key)
+		if spare.topology==mesh.indices and spare.vertex_count==mesh.vertices.size():
+			# RenderingDevice exposes BLAS construction. Rebuild in the
+			# inactive allocation, preserving its geometry and index buffer.
+			if rd.buffer_update(spare.vertices,0,vertices.size(),vertices)==OK and rd.blas_build(spare.blas)==OK:
+				spare.pose = mesh.pose
+				spare.last = frame
+				pool[mesh.key] = spare
+				return true
+		release(spare)
 	var vertex := rd.vertex_buffer_create(vertices.size(),vertices,INPUT)
 	var index := rd.index_buffer_create(mesh.indices.size(),RenderingDevice.INDEX_BUFFER_FORMAT_UINT32,indices,false,INPUT)
 	var blas := RID()
@@ -153,10 +200,13 @@ func build_blas(mesh: Dictionary, cost: int) -> bool:
 		shape.vertex_count = mesh.vertices.size()
 		shape.index_buffer = index
 		shape.index_count = mesh.indices.size()
-		shape.flags = RenderingDevice.ACCELERATION_STRUCTURE_GEOMETRY_OPAQUE_BIT
+		shape.flags = 0 if mesh.flags&Sources.FOLIAGE else RenderingDevice.ACCELERATION_STRUCTURE_GEOMETRY_OPAQUE_BIT
 		var geometry: Array[RDAccelerationStructureGeometry] = [shape]
 		blas = rd.blas_create(geometry,RenderingDevice.ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT if mesh.flags&Sources.MOVING else RenderingDevice.ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT)
 	var entry := {"pose":mesh.get("pose",-1),"blas":blas,"vertices":vertex,"indices":index,"cost":cost,"last":frame}
+	if mesh.flags&Sources.MOVING:
+		entry.vertex_count = mesh.vertices.size()
+		entry.topology = mesh.indices
 	estimate += cost
 	if not blas.is_valid() or rd.blas_build(blas)!=OK:
 		release(entry)
@@ -184,30 +234,42 @@ func append_instance(row: Array, data: PackedByteArray, start: int) -> void:
 	# range with count one and SBT offset zero for a single geometry.
 	instance.hit_sbt_range = 1<<32
 	var offset := (instance.id-start)*STRIDE
+	pack_material(row,data,offset)
+	instances.append(instance)
+	published.append(row)
+	records_by_slot[[row[5],shape.key]] = instance.id
+
+
+func pack_material(row: Array, data: PackedByteArray, offset: int) -> void:
+	var entry: Dictionary = pool[row[0].key]
 	data.encode_u64(offset,entry.vertex_address)
 	data.encode_u64(offset+8,entry.index_address)
 	var base: Color = row[2]
 	data.encode_u32(offset+16,base.to_abgr32())
 	data.encode_u32(offset+20,row[3])
-	data.encode_u32(offset+24,row[5]&0xffffffff)
+	data.encode_u32(offset+24,hash(row[5])&0xffffffff)
 	data.encode_u32(offset+28,entry.material_offset)
 	if row[3]&(Sources.PAINTED|Sources.BRUSH|Sources.FOLIAGE):
 		for i in 4:
 			data.encode_float(offset+32+i*4,row[7][i])
-	instances.append(instance)
 
 
 func publish() -> void:
 	var start := static_end
 	instances.resize(start)
+	for i in range(start,published.size()):
+		records_by_slot.erase([published[i][5],published[i][0].key])
+	published.resize(start)
 	var data := PackedByteArray()
 	data.resize((additions.size()+actors.size())*STRIDE)
 	for row in additions:
 		append_instance(row,data,start)
 	additions.clear()
 	static_end = instances.size()
+	published_poses.clear()
 	for row in actors:
-		if pool.has(row[0].key):
+		if pool.has(row[0].key) and pool[row[0].key].pose==row[0].pose:
+			published_poses[row[0].key] = true
 			append_instance(row,data,start)
 	active = 0
 	if not instances.is_empty():
@@ -219,6 +281,7 @@ func publish() -> void:
 			failed = true
 			return
 		active = instances.size()
+		submitted_instances = active
 	for bounds in deferred:
 		shadows.track(bounds,-1)
 	deferred.clear()
@@ -226,22 +289,45 @@ func publish() -> void:
 
 
 func advance(pressure: bool, busy: bool, budget) -> void:
-	var limit := 16384 if busy or pressure or budget.ray_scale<1. or budget.idle_time<2. else 32768
+	var limit: int = mini(budget.build_triangles,16384 if busy or pressure or budget.idle_time<2. else 32768)
 	frame += 1
 	triangles = 0
+	submitted_instances = 0
+	built = 0
 	var bytes := 0
 	var groups := 0
-	var available := MAX_BYTES/2 if pressure else MAX_BYTES
+	var available := MAX_BYTES>>1 if pressure else 640*1024*1024
 	limited = false
+	if material_only:
+		for slot: int in record_updates.keys():
+			if not budget.reserve(STRIDE,0,1):
+				limited = true
+				break
+			var data := PackedByteArray()
+			data.resize(STRIDE)
+			pack_material(record_updates[slot],data,0)
+			if rd.buffer_update(records,slot*STRIDE,STRIDE,data)!=OK:
+				failed = true
+				return
+			published[slot] = record_updates[slot]
+			record_updates.erase(slot)
+		material_only = not record_updates.is_empty()
 	# Reserve the complete current publication before optional BLAS uploads.
 	# A refused reservation keeps the existing TLAS and all its RIDs alive.
 	var reserved := 0
 	if rebuild:
 		reserved = static_end*64+(additions.size()+actors.size())*(64+STRIDE)
-		if not budget.reserve(reserved,0,0,true):
+		if not budget.reserve(reserved,0,1,true):
 			limited = true
-			budget.prioritize_scene(reserved)
+			budget.prioritize_lighting(reserved)
 			return
+	# Dynamic actors can change every frame. Guarantee a static turn
+	# even if only one group fits the current command budget.
+	if frame%3==0 and not pending.is_empty() and not queue.is_empty() and queue.back().flags&Sources.MOVING:
+		for index in range(queue.size()-1,-1,-1):
+			if not queue[index].flags&Sources.MOVING:
+				queue.append(queue.pop_at(index))
+				break
 	while not queue.is_empty() and groups<(1 if busy else 12):
 		var shape: Dictionary = queue.back()
 		var input_bytes: int = shape.vertices.size()*12+shape.indices.size()*4
@@ -252,14 +338,18 @@ func advance(pressure: bool, busy: bool, budget) -> void:
 		var count: int = shape.indices.size()/3
 		# Include build scratch, device allocation alignment and the BVH.
 		var cost := 65536+input_bytes+count*160
+		var allocation := cost
+		if reusable.has(shape.key) and reusable[shape.key].topology==shape.indices and reusable[shape.key].vertex_count==shape.vertices.size():
+			input_bytes -= shape.indices.size()*4
+			allocation = 0
 		if triangles+count>limit or bytes+input_bytes>MAX_UPLOAD:
 			break
 		var extra := (pending.get(shape.key,[]) as Array).size()*(64+STRIDE)
 		if reserved==0:
 			extra += static_end*64+actors.size()*(64+STRIDE)
-		if estimate+cost>available or not budget.reserve(input_bytes+extra,cost,2):
-			if estimate+cost<=available:
-				budget.prioritize_scene(reserved+input_bytes+extra)
+		if (allocation>0 and estimate+allocation>available) or not budget.reserve(input_bytes+extra,allocation,1):
+			if estimate+allocation<=available:
+				budget.prioritize_lighting(reserved+input_bytes+extra)
 			limited = true
 			break
 		reserved += extra
@@ -273,6 +363,7 @@ func advance(pressure: bool, busy: bool, budget) -> void:
 			additions.append_array(pending[shape.key])
 			pending.erase(shape.key)
 		triangles += count
+		built += 1
 		bytes += input_bytes
 		groups += 1
 		rebuild = true
@@ -284,6 +375,10 @@ func advance(pressure: bool, busy: bool, budget) -> void:
 			retiring.clear()
 	# The replacement TLAS has dropped all old references before the
 	# corresponding input buffers retire on the engine's frame timeline.
+	for key in reusable.keys():
+		if not moving.has(key) or pressure:
+			release(reusable[key])
+			reusable.erase(key)
 	if (pressure or limited or frame%30==0) and pool.size()>moving.size()+membership.size()-queue.size():
 		for key in pool.keys():
 			var entry: Dictionary = pool[key]

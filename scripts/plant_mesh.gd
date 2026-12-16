@@ -24,6 +24,9 @@ func _init(key: String) -> void:
 
 
 func build(key: String, material: ShaderMaterial, ray_flags := -1) -> ArrayMesh:
+	var merged := PackedInt32Array()
+	if ray_flags>0 and far.size()>240:
+		merged = cluster_leaves()
 	var arrays := []
 	arrays.resize(Mesh.ARRAY_MAX)
 	arrays[Mesh.ARRAY_VERTEX] = points
@@ -38,14 +41,27 @@ func build(key: String, material: ShaderMaterial, ray_flags := -1) -> ArrayMesh:
 	# Stem-only and leaf-only clusters can repeat a level unchanged.
 	var lods := {}
 	var index_count := near.size()
-	if not middle.is_empty() and middle.size() < index_count:
+	if not middle.is_empty() and middle.size() <= index_count*.7:
 		lods[.005] = middle
 		index_count = middle.size()
-	if not far.is_empty() and far.size() < index_count:
+	if not far.is_empty() and far.size() <= index_count*.7:
 		lods[.017] = far
+		index_count = far.size()
+	if not merged.is_empty() and merged.size()<=index_count*.7:
+		lods[.046] = merged
 	mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays, [], lods, format)
 	mesh.surface_set_material(0, material)
+	if not lods.is_empty():
+		var buckets: Array[Mesh] = []
+		for stream in [near]+lods.values():
+			arrays[Mesh.ARRAY_INDEX] = stream
+			var fixed := ArrayMesh.new()
+			fixed.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES,arrays,[],{},format)
+			fixed.surface_set_material(0,material)
+			buckets.append(fixed)
+		mesh.set_meta(&"fixed_lods",buckets)
 	if ray_flags >= 0:
+		arrays[Mesh.ARRAY_INDEX] = far if not far.is_empty() else near
 		preload("res://scripts/ray_scene.gd").retain(mesh,arrays,ray_flags)
 	return mesh
 
@@ -312,3 +328,43 @@ func rock_cluster(key: String) -> void:
 				var shoulder := foot-UP*span*.28
 				stem(foot,shoulder,span*.18,span*.12,Color("82735f"))
 				stem(shoulder,foot-UP*span+d*.008,span*.12,.0006,Color("cab99d"))
+
+
+# Reduce subpixel foliage in the local frame of each shoot. Weight normals
+# and colours by actual two-sided leaf area and preserve total coverage.
+func cluster_leaves() -> PackedInt32Array:
+	var groups := {}
+	var result := PackedInt32Array()
+	for i in range(0,far.size(),3):
+		var a := far[i]
+		var b := far[i+1]
+		var c := far[i+2]
+		if colors[4*a+3]<120:
+			result.append_array([a,b,c])
+			continue
+		var center := (points[a]+points[b]+points[c])/3.
+		var area := (points[b]-points[a]).cross(points[c]-points[a]).length()*.5
+		if area<=.0000001:
+			continue
+		var id := Vector3i((center*4.).round())
+		var group: Array = groups.get_or_add(id,[0.,Vector3.ZERO,Vector3.ZERO,Color(0,0,0,0)])
+		group[0] += area
+		group[1] += center*area
+		var n := normals[a]
+		group[2] += (n if n.y>=0. else -n)*area
+		group[3] += Color8(colors[b*4],colors[b*4+1],colors[b*4+2])*area
+	if groups.is_empty():
+		return PackedInt32Array()
+	for group in groups.values():
+		var center: Vector3 = group[1]/group[0]
+		var n: Vector3 = group[2].normalized()
+		var u := n.cross(Vector3.UP if absf(n.y)<.92 else Vector3.RIGHT).normalized()
+		var v := n.cross(u)
+		var paint: Color = group[3]/group[0]
+		var radius := sqrt(group[0]*.5)
+		var start := points.size()
+		for j in 4:
+			var d := Vector2.from_angle(j*PI*.5)
+			vertex(center+radius*(u*d.x+v*d.y),n,paint,LEAF,d.x,.5+.5*d.y)
+		result.append_array([start,start+1,start+2,start,start+2,start+3])
+	return result
